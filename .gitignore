@@ -37,7 +37,7 @@ coverage/
 htmlcov/
 
 # Drizzle
-drizzle/meta/
+**/drizzle/meta/
 
 # E2B
 .e2b/

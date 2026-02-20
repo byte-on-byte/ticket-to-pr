@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 from src.pipeline.types import PipelineContext, PipelineStage
 from src.sandbox.factory import get_sandbox_provider
 from src.repo_registry.registry import RepoRegistry
@@ -52,7 +54,46 @@ class ContextAssemblyStage(PipelineStage):
             else:
                 repo_url = f"https://github.com/{repo_name}.git"
 
-            repos_to_clone.append((repo_url, default_branch))
+            # For follow-ups, clone the existing PR branch if it still exists
+            branch = default_branch
+            if (
+                ctx.is_follow_up
+                and ctx.previous_branch_name
+                and ctx.previous_target_repo
+                and repo_name in ctx.previous_target_repo.split(",")
+            ):
+                # Verify the branch still exists on the remote
+                try:
+                    check = await asyncio.create_subprocess_exec(
+                        "git", "ls-remote", "--heads", repo_url, ctx.previous_branch_name,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    stdout, _ = await check.communicate()
+                    if stdout.strip():
+                        branch = ctx.previous_branch_name
+                        log.info(
+                            "Using existing PR branch for follow-up",
+                            repo=repo_name,
+                            branch=branch,
+                        )
+                    else:
+                        # Branch deleted (PR merged/closed) — fall back to default
+                        log.info(
+                            "PR branch no longer exists, falling back to default branch",
+                            repo=repo_name,
+                            branch=default_branch,
+                        )
+                        ctx.is_follow_up = False
+                except Exception as e:
+                    log.warn(
+                        "Failed to check branch existence, falling back to default",
+                        repo=repo_name,
+                        error=str(e),
+                    )
+                    ctx.is_follow_up = False
+
+            repos_to_clone.append((repo_url, branch))
 
         log.info("Cloning repos into workspace", repos=ctx.target_repos)
         session = await provider.create_workspace(repos_to_clone)

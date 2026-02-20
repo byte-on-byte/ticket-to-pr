@@ -46,7 +46,8 @@ describe("mapZendeskToNormalized", () => {
     expect(ticket.id).toBeDefined();
     expect(ticket.tenantId).toBe("acme");
     expect(ticket.source).toBe("zendesk");
-    expect(ticket.externalId).toBe("12345");
+    expect(ticket.externalId).toMatch(/^12345:\d+$/);
+    expect(ticket.threadId).toBe("12345");
     expect(ticket.title).toBe("Login form broken");
     expect(ticket.description).toBe(
       "The login form throws an error on submit",

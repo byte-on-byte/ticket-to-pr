@@ -56,6 +56,15 @@ export class ZendeskNotifierChannel implements OutputChannel {
           `Classification: ${payload.classification}`,
         ].join("\n");
 
+      case "pr_updated":
+        return [
+          "**[Ticket-to-PR Agent] PR Updated**",
+          "",
+          `Additional changes pushed to: ${payload.prUrl ?? "(PR URL pending)"}`,
+          "",
+          `Classification: ${payload.classification}`,
+        ].join("\n");
+
       case "failed":
         return [
           "**[Ticket-to-PR Agent] Processing Failed**",

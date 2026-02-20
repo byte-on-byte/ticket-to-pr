@@ -125,6 +125,7 @@ export function mapGChatToNormalized(
       },
     ],
     tags: [],
+    threadId: message.thread?.name ?? undefined,
     replyMetadata: {
       gchat_space: space?.name,
       gchat_thread: message.thread?.name,

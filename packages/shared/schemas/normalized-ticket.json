@@ -61,6 +61,10 @@
       "format": "date-time",
       "description": "When the ticket was created in the source system"
     },
+    "threadId": {
+      "type": "string",
+      "description": "Thread identifier grouping messages in the same conversation"
+    },
     "rawPayload": {
       "type": "object",
       "description": "Original unmodified payload from source",

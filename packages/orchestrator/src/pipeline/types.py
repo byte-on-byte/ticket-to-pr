@@ -60,6 +60,13 @@ class PipelineContext:
     started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     stages_completed: list[str] = field(default_factory=list)
 
+    # Follow-up fields
+    is_follow_up: bool = False
+    previous_branch_name: str | None = None
+    previous_pr_number: int | None = None
+    previous_pr_url: str | None = None
+    previous_target_repo: str | None = None
+
     # Sandbox session (not serialized)
     sandbox_session: Any = None
 
@@ -67,8 +74,12 @@ class PipelineContext:
     repo_registry: Any = None
 
     @classmethod
-    def from_ticket(cls, ticket_data: dict[str, Any]) -> PipelineContext:
-        return cls(
+    def from_ticket(
+        cls,
+        ticket_data: dict[str, Any],
+        follow_up_context: dict[str, Any] | None = None,
+    ) -> PipelineContext:
+        ctx = cls(
             ticket_id=ticket_data.get("id", ""),
             tenant_id=ticket_data.get("tenantId", ""),
             source=ticket_data.get("source", ""),
@@ -80,6 +91,15 @@ class PipelineContext:
             reply_metadata=ticket_data.get("replyMetadata", {}),
         )
 
+        if follow_up_context:
+            ctx.is_follow_up = True
+            ctx.previous_branch_name = follow_up_context.get("branchName")
+            ctx.previous_pr_number = follow_up_context.get("prNumber")
+            ctx.previous_pr_url = follow_up_context.get("prUrl")
+            ctx.previous_target_repo = follow_up_context.get("targetRepo")
+
+        return ctx
+
     @property
     def has_files_changed(self) -> bool:
         return any(files for files in self.files_changed.values())
@@ -89,7 +109,7 @@ class PipelineContext:
         duration = (now - self.started_at).total_seconds()
 
         if self.has_files_changed:
-            status = "pr_created"
+            status = "pr_updated" if self.is_follow_up else "pr_created"
         elif self.config_resolution:
             status = "resolved"
         elif self.error:
@@ -97,7 +117,14 @@ class PipelineContext:
         else:
             status = "needs_human"
 
-        return {
+        pr_title = None
+        if self.has_files_changed:
+            if self.is_follow_up:
+                pr_title = f"follow-up: {self.title[:80]}"
+            else:
+                pr_title = f"fix: {self.title[:80]}"
+
+        result: dict[str, Any] = {
             "ticketId": self.ticket_id,
             "tenantId": self.tenant_id,
             "status": status,
@@ -108,13 +135,20 @@ class PipelineContext:
             "filesChanged": self.files_changed or None,
             "targetRepos": self.target_repos or None,
             "branchName": self.branch_name or None,
-            "prTitle": f"fix: {self.title[:80]}" if self.has_files_changed else None,
+            "prTitle": pr_title,
             "prBody": self._build_pr_body() if self.has_files_changed else None,
             "failureReason": self.error,
             "replyMetadata": self.reply_metadata,
             "durationSeconds": duration,
             "completedAt": now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
         }
+
+        if self.is_follow_up:
+            result["isFollowUp"] = True
+            result["previousPrUrl"] = self.previous_pr_url
+            result["previousPrNumber"] = self.previous_pr_number
+
+        return result
 
     def _build_pr_body(self) -> str:
         lines = [

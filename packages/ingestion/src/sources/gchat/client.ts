@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { GoogleAuth } from "google-auth-library";
+import { GoogleAuth, OAuth2Client } from "google-auth-library";
 import type { Config } from "../../config.js";
 import type { ThreadMessage } from "../types.js";
 import { logger } from "../../shared/logger.js";
@@ -39,16 +39,31 @@ export interface GChatThreadMessage extends ThreadMessage {
 }
 
 export class GChatClient {
-  private auth: GoogleAuth | null = null;
+  // Service account auth — used for posting replies (chat.bot scope)
+  private botAuth: GoogleAuth | null = null;
+
+  // OAuth2 user auth — used for reading messages (chat.messages.readonly scope)
+  private userAuth: OAuth2Client | null = null;
 
   constructor(private config: Config) {
     if (config.GCHAT_SERVICE_ACCOUNT_KEY_PATH) {
-      this.auth = new GoogleAuth({
+      this.botAuth = new GoogleAuth({
         keyFile: config.GCHAT_SERVICE_ACCOUNT_KEY_PATH,
-        scopes: [
-          "https://www.googleapis.com/auth/chat.bot",
-          "https://www.googleapis.com/auth/chat.app.messages.readonly",
-        ],
+        scopes: ["https://www.googleapis.com/auth/chat.bot"],
+      });
+    }
+
+    if (
+      config.GCHAT_OAUTH_CLIENT_ID &&
+      config.GCHAT_OAUTH_CLIENT_SECRET &&
+      config.GCHAT_OAUTH_REFRESH_TOKEN
+    ) {
+      this.userAuth = new OAuth2Client(
+        config.GCHAT_OAUTH_CLIENT_ID,
+        config.GCHAT_OAUTH_CLIENT_SECRET,
+      );
+      this.userAuth.setCredentials({
+        refresh_token: config.GCHAT_OAUTH_REFRESH_TOKEN,
       });
     }
   }
@@ -58,7 +73,7 @@ export class GChatClient {
     threadName: string,
     text: string,
   ): Promise<void> {
-    const token = await this.getAccessToken();
+    const token = await this.getBotToken();
     if (!token) {
       logger.warn("No GChat access token available, skipping reply");
       return;
@@ -92,7 +107,8 @@ export class GChatClient {
     spaceName: string,
     threadName: string,
   ): Promise<GChatThreadMessage[]> {
-    const token = await this.getAccessToken();
+    // Prefer user OAuth (doesn't require Developer Preview), fall back to bot auth
+    const token = await this.getUserToken() ?? await this.getBotToken();
     if (!token) {
       logger.warn("No GChat auth configured, skipping thread fetch");
       return [];
@@ -145,33 +161,69 @@ export class GChatClient {
       }));
   }
 
-  async downloadAttachment(attachmentUrl: string): Promise<Buffer> {
-    const token = await this.getAccessToken();
+  async downloadAttachment(attachmentName: string): Promise<Buffer> {
+    // Two-step download using the bot token (chat.bot scope):
+    // - attachments.get requires chat.bot scope
+    // - media.download supports chat.bot scope
+    // The user OAuth token (chat.messages.readonly) cannot access these endpoints.
+    const token = await this.getBotToken() ?? await this.getUserToken();
     if (!token) {
       throw new Error("No GChat auth configured, cannot download attachment");
     }
 
-    const response = await fetch(attachmentUrl, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
+    // Step 1: Get attachment metadata
+    const metadataUrl = `${CHAT_API_BASE}/${attachmentName}`;
+    const metadataRes = await fetch(metadataUrl, {
+      headers: { Authorization: `Bearer ${token}` },
     });
 
-    if (!response.ok) {
+    if (!metadataRes.ok) {
       throw new Error(
-        `Failed to download attachment: ${response.status} ${response.statusText}`,
+        `Failed to get attachment metadata: ${metadataRes.status} ${metadataRes.statusText}`,
       );
     }
 
-    const arrayBuffer = await response.arrayBuffer();
+    const metadata = (await metadataRes.json()) as {
+      attachmentDataRef?: { resourceName?: string };
+    };
+    const resourceName = metadata.attachmentDataRef?.resourceName;
+    if (!resourceName) {
+      throw new Error("Attachment metadata missing resourceName for download");
+    }
+
+    // Step 2: Download via Media API
+    const downloadUrl = `${CHAT_API_BASE}/media/${resourceName}?alt=media`;
+    const downloadRes = await fetch(downloadUrl, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+
+    if (!downloadRes.ok) {
+      throw new Error(
+        `Failed to download attachment: ${downloadRes.status} ${downloadRes.statusText}`,
+      );
+    }
+
+    const arrayBuffer = await downloadRes.arrayBuffer();
     return Buffer.from(arrayBuffer);
   }
 
-  private async getAccessToken(): Promise<string | null> {
-    if (!this.auth) return null;
+  private async getBotToken(): Promise<string | null> {
+    if (!this.botAuth) return null;
 
-    const client = await this.auth.getClient();
+    const client = await this.botAuth.getClient();
     const tokenResponse = await client.getAccessToken();
     return tokenResponse?.token ?? null;
+  }
+
+  private async getUserToken(): Promise<string | null> {
+    if (!this.userAuth) return null;
+
+    try {
+      const tokenResponse = await this.userAuth.getAccessToken();
+      return tokenResponse.token ?? null;
+    } catch (err) {
+      logger.warn({ error: err }, "Failed to get user OAuth token, falling back to bot auth");
+      return null;
+    }
   }
 }

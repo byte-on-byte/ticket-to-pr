@@ -80,6 +80,16 @@ class CodingStage(PipelineStage):
             config_advisory=config_advisory,
         )
 
+        # Add follow-up context if this is a follow-up message
+        if ctx.is_follow_up and ctx.previous_pr_url:
+            prompt += (
+                "\n\n## Follow-up Context\n"
+                f"A PR already exists at {ctx.previous_pr_url}.\n"
+                "The workspace already contains the previous changes from that PR.\n"
+                "Make ONLY the additional changes requested in the latest thread message.\n"
+                "Do NOT undo or revert previous changes.\n"
+            )
+
         # If there was a previous validation error, include it
         if ctx.error and ctx.validation_attempts > 0:
             prompt += f"\n\n## Previous Attempt Failed\n{ctx.error}\nPlease fix the issues above."
@@ -141,8 +151,11 @@ class CodingStage(PipelineStage):
                 if files_changed:
                     ctx.files_changed[repo_name] = files_changed
 
-        # Generate branch name
-        ctx.branch_name = f"ticket-to-pr/{ctx.ticket_id[:8]}"
+        # Generate branch name (reuse existing for follow-ups)
+        if ctx.is_follow_up and ctx.previous_branch_name:
+            ctx.branch_name = ctx.previous_branch_name
+        else:
+            ctx.branch_name = f"ticket-to-pr/{ctx.ticket_id[:8]}"
 
         total_files = sum(len(files) for files in ctx.files_changed.values())
         log.info(

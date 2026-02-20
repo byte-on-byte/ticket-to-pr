@@ -18,6 +18,9 @@ const configSchema = z.object({
   // Google Chat
   GCHAT_WEBHOOK_TOKEN: z.string().optional(),
   GCHAT_SERVICE_ACCOUNT_KEY_PATH: z.string().optional(),
+  GCHAT_OAUTH_CLIENT_ID: z.string().optional(),
+  GCHAT_OAUTH_CLIENT_SECRET: z.string().optional(),
+  GCHAT_OAUTH_REFRESH_TOKEN: z.string().optional(),
   GCHAT_TENANT_ID: z.string().optional(),
 
   // GitHub App
@@ -32,6 +35,12 @@ const configSchema = z.object({
   // OpenAI (for image description)
   OPENAI_API_KEY: z.string().optional(),
   OPENAI_MODEL: z.string().default("gpt-4o"),
+
+  // Feature flags
+  ENABLE_FOLLOW_UPS: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v === "true"),
 
   // Service
   PORT: z.coerce.number().default(3000),

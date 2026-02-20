@@ -1,4 +1,4 @@
-export type OutputType = "resolved" | "pr_created" | "failed" | "needs_human";
+export type OutputType = "resolved" | "pr_created" | "pr_updated" | "failed" | "needs_human";
 
 export interface OutputPayload {
   type: OutputType;
@@ -28,6 +28,11 @@ export interface OutputPayload {
   prUrls?: Record<string, string>;
   prNumbers?: Record<string, number>;
   failureReason?: string;
+
+  // Follow-up fields
+  isFollowUp?: boolean;
+  followUpPrUrl?: string;
+  followUpPrNumber?: number;
 
   // Reply metadata from source
   replyMetadata?: Record<string, unknown>;

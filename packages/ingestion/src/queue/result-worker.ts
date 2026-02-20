@@ -55,13 +55,15 @@ export function createResultWorker(
         // Store target repos as comma-separated string
         const targetRepoStr = (data.targetRepos as string[] | undefined)?.join(",");
 
-        // Create agent run record (non-blocking — don't let audit logging prevent PR creation)
+        // Create agent run record
+        let agentRunId: string | undefined;
         try {
-          await db.insert(agentRuns).values({
+          const [inserted] = await db.insert(agentRuns).values({
             tenantId: data.tenantId,
             ticketId: data.ticketId,
             targetRepo: targetRepoStr,
             status: data.status,
+            branchName: data.branchName,
             diff: combinedDiff,
             filesChanged: allFilePaths,
             tokenUsage: data.tokenUsage,
@@ -69,7 +71,8 @@ export function createResultWorker(
             completedAt: new Date(data.completedAt),
             durationSeconds: data.durationSeconds?.toString(),
             errorMessage: data.failureReason,
-          });
+          }).returning({ id: agentRuns.id });
+          agentRunId = inserted?.id;
         } catch (insertErr) {
           log.warn({ error: insertErr }, "Failed to insert agent_run record, continuing");
         }
@@ -97,9 +100,27 @@ export function createResultWorker(
           prBody: data.prBody,
           failureReason: data.failureReason,
           replyMetadata: data.replyMetadata,
+          isFollowUp: data.isFollowUp,
+          followUpPrUrl: data.previousPrUrl,
+          followUpPrNumber: data.previousPrNumber,
         };
 
         await outputRegistry.dispatch(payload);
+
+        // Update agent_run with PR details from output dispatch
+        if (agentRunId && (payload.prUrl || payload.prNumber)) {
+          try {
+            await db
+              .update(agentRuns)
+              .set({
+                prUrl: payload.prUrl,
+                prNumber: payload.prNumber,
+              })
+              .where(eq(agentRuns.id, agentRunId));
+          } catch (updateErr) {
+            log.warn({ error: updateErr }, "Failed to update agent_run with PR details");
+          }
+        }
 
         log.info("Agent result processed successfully");
       } catch (err) {

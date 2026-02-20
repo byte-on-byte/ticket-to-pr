@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     codex_model: str = ""
     opencode_model: str = ""
 
+    # Feature flags
+    enable_follow_ups: bool = True
+
     # Pipeline
     coding_timeout_seconds: int = 300
     max_validation_attempts: int = 3

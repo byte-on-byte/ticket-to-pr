@@ -18,6 +18,7 @@ export interface NormalizedTicket {
   description: string;
   thread: ThreadMessage[];
   tags: string[];
+  threadId?: string;
   replyMetadata?: Record<string, unknown>;
   createdAt: string;
   rawPayload?: Record<string, unknown>;

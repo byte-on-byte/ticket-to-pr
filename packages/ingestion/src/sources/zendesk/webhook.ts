@@ -10,6 +10,7 @@ import { logger } from "../../shared/logger.js";
 import { WebhookVerificationError } from "../../shared/errors.js";
 import { zendeskWebhookSchema, mapZendeskToNormalized } from "./mapper.js";
 import { ZendeskClient } from "./client.js";
+import { detectFollowUp } from "../../services/follow-up-detector.js";
 
 export class ZendeskSource implements TicketSource {
   readonly sourceType = "zendesk" as const;
@@ -79,7 +80,7 @@ export class ZendeskSource implements TicketSource {
         .values({ tenantId: normalized.tenantId, status: "active" })
         .onConflictDoNothing();
 
-      // Persist
+      // Persist (include threadId)
       await this.db.insert(tickets).values({
         id: normalized.id,
         tenantId: normalized.tenantId,
@@ -88,11 +89,17 @@ export class ZendeskSource implements TicketSource {
         title: normalized.title,
         description: normalized.description,
         tags: normalized.tags,
+        threadId: normalized.threadId,
         replyMetadata: normalized.replyMetadata,
       }).onConflictDoNothing();
 
+      // Detect follow-up (if feature is enabled)
+      const followUpContext = this.config.ENABLE_FOLLOW_UPS && normalized.threadId
+        ? await detectFollowUp(this.db, normalized.tenantId, "zendesk", normalized.threadId)
+        : null;
+
       // Enqueue
-      await enqueueTicket(this.queue, normalized);
+      await enqueueTicket(this.queue, normalized, followUpContext ?? undefined);
 
       return reply.status(200).send({ received: true });
     });

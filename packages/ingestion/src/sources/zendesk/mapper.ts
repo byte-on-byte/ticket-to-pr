@@ -42,11 +42,12 @@ export function mapZendeskToNormalized(
     id: randomUUID(),
     tenantId,
     source: "zendesk",
-    externalId: ticket.id,
+    externalId: `${ticket.id}:${Date.now()}`,
     title: ticket.subject,
     description: ticket.description,
     thread: [],
     tags: ticket.tags,
+    threadId: ticket.id,
     replyMetadata: {
       zendesk_ticket_id: ticket.id,
       zendesk_group: ticket.group?.name,

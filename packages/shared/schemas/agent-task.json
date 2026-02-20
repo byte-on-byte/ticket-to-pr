@@ -24,6 +24,17 @@
       "maximum": 10,
       "default": 5,
       "description": "Task priority (1=highest, 10=lowest)"
+    },
+    "followUpContext": {
+      "type": "object",
+      "properties": {
+        "previousRunId": { "type": "string", "format": "uuid" },
+        "branchName": { "type": "string" },
+        "prUrl": { "type": "string" },
+        "prNumber": { "type": "integer" },
+        "targetRepo": { "type": "string" }
+      },
+      "required": ["branchName", "prNumber", "targetRepo"]
     }
   },
   "additionalProperties": false

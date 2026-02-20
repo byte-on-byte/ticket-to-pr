@@ -125,6 +125,13 @@ describe("mapGChatToNormalized — legacy format", () => {
     expect(ticket).toBeNull();
   });
 
+  it("extracts threadId from thread name", () => {
+    const event = gchatEventSchema.parse(legacyMessageEvent);
+    const ticket = mapGChatToNormalized(event, "test-tenant");
+
+    expect(ticket!.threadId).toBe("spaces/AAAA/threads/CCCC");
+  });
+
   it("includes reply metadata for thread responses", () => {
     const event = gchatEventSchema.parse(legacyMessageEvent);
     const ticket = mapGChatToNormalized(event, "test-tenant");
@@ -166,6 +173,13 @@ describe("mapGChatToNormalized — new format", () => {
     // argumentText has the mention stripped out
     expect(ticket!.description).not.toContain("@TicketBot");
     expect(ticket!.description).toContain("Please see if we can fix this");
+  });
+
+  it("extracts threadId from new format", () => {
+    const event = gchatEventSchema.parse(newFormatMessageEvent);
+    const ticket = mapGChatToNormalized(event, "test-tenant");
+
+    expect(ticket!.threadId).toBe("spaces/AAQAEO9sLY4/threads/9bnFvrx3nNs");
   });
 
   it("includes correct reply metadata", () => {

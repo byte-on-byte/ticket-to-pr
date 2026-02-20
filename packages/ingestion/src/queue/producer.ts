@@ -1,5 +1,6 @@
 import { Queue } from "bullmq";
 import type { NormalizedTicket } from "../sources/types.js";
+import type { FollowUpContext } from "../services/follow-up-detector.js";
 import { logger } from "../shared/logger.js";
 
 let ticketQueue: Queue | null = null;
@@ -22,11 +23,13 @@ export function getTicketQueue(redisHost: string, redisPort: number): Queue {
 export async function enqueueTicket(
   queue: Queue,
   ticket: NormalizedTicket,
+  followUpContext?: FollowUpContext,
 ): Promise<string> {
   const job = await queue.add("process", {
     ticket,
     tenantId: ticket.tenantId,
     enqueuedAt: new Date().toISOString(),
+    followUpContext: followUpContext ?? undefined,
   });
 
   logger.info(

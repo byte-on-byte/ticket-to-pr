@@ -4,6 +4,7 @@ import type { OutputChannel, OutputPayload } from "../types.js";
 import type { Config } from "../../config.js";
 import * as schema from "../../db/schema.js";
 import { getOctokitForTenant } from "./tenant-auth.js";
+import { pushToExistingBranch, addPrComment } from "./pr-updater.js";
 import { logger } from "../../shared/logger.js";
 import { GitHubApiError } from "../../shared/errors.js";
 
@@ -17,7 +18,7 @@ export class GitHubPRChannel implements OutputChannel {
 
   canHandle(payload: OutputPayload): boolean {
     return (
-      payload.type === "pr_created" &&
+      (payload.type === "pr_created" || payload.type === "pr_updated") &&
       !!payload.filesChanged &&
       Object.values(payload.filesChanged).some((files) => files.length > 0) &&
       !!payload.targetRepos?.length &&
@@ -26,6 +27,71 @@ export class GitHubPRChannel implements OutputChannel {
   }
 
   async deliver(payload: OutputPayload): Promise<void> {
+    if (payload.type === "pr_updated" && payload.isFollowUp) {
+      return this.deliverUpdate(payload);
+    }
+    return this.deliverCreate(payload);
+  }
+
+  private async deliverUpdate(payload: OutputPayload): Promise<void> {
+    const log = logger.child({ channel: this.channelId, ticketId: payload.ticketId });
+    const octokit = await getOctokitForTenant(this.config, this.db, payload.tenantId);
+    const branchName = payload.branchName!;
+
+    for (const repoFullName of payload.targetRepos!) {
+      const repoFiles = payload.filesChanged?.[repoFullName];
+      if (!repoFiles?.length) continue;
+
+      const [owner, repo] = repoFullName.split("/");
+      const repoLog = log.child({ owner, repo });
+
+      try {
+        const commitMessage = payload.prTitle ?? `follow-up: ticket ${payload.ticketId}`;
+
+        await pushToExistingBranch(
+          octokit,
+          owner,
+          repo,
+          branchName,
+          repoFiles,
+          commitMessage,
+        );
+
+        // Add a comment to the existing PR noting the follow-up changes
+        const prNumber = payload.followUpPrNumber;
+        if (prNumber) {
+          const fileList = repoFiles.map((f) => `- \`${f.path}\` (${f.status})`).join("\n");
+          await addPrComment(
+            octokit,
+            owner,
+            repo,
+            prNumber,
+            `## Follow-up changes pushed\n\n${fileList}\n\n---\n*Ticket ID: ${payload.ticketId}*`,
+          );
+        }
+
+        // Set payload fields for downstream notifiers
+        if (payload.followUpPrUrl) {
+          payload.prUrl = payload.followUpPrUrl;
+          payload.prNumber = payload.followUpPrNumber;
+          if (!payload.prUrls) payload.prUrls = {};
+          if (!payload.prNumbers) payload.prNumbers = {};
+          payload.prUrls[repoFullName] = payload.followUpPrUrl;
+          payload.prNumbers[repoFullName] = payload.followUpPrNumber!;
+        }
+
+        repoLog.info(
+          { branchName, prNumber },
+          "Follow-up changes pushed to existing PR",
+        );
+      } catch (err: any) {
+        repoLog.error({ error: err.message }, "Failed to push follow-up changes");
+        throw new GitHubApiError(`Failed to update PR for ${repoFullName}: ${err.message}`);
+      }
+    }
+  }
+
+  private async deliverCreate(payload: OutputPayload): Promise<void> {
     const log = logger.child({ channel: this.channelId, ticketId: payload.ticketId });
     const octokit = await getOctokitForTenant(this.config, this.db, payload.tenantId);
     const branchName = payload.branchName!;

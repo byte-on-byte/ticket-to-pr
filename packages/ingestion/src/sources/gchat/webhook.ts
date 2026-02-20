@@ -10,6 +10,7 @@ import { WebhookVerificationError } from "../../shared/errors.js";
 import { gchatEventSchema, mapGChatToNormalized, isAddedToSpace } from "./mapper.js";
 import { GChatClient, type GChatThreadMessage } from "./client.js";
 import { describeImage } from "./image-describer.js";
+import { detectFollowUp } from "../../services/follow-up-detector.js";
 
 export class GChatSource implements TicketSource {
   readonly sourceType = "gchat" as const;
@@ -106,7 +107,7 @@ export class GChatSource implements TicketSource {
         .values({ tenantId: normalized.tenantId, status: "active" })
         .onConflictDoNothing();
 
-      // Persist
+      // Persist (include threadId)
       await this.db.insert(tickets).values({
         id: normalized.id,
         tenantId: normalized.tenantId,
@@ -115,15 +116,25 @@ export class GChatSource implements TicketSource {
         title: normalized.title,
         description: normalized.description,
         tags: normalized.tags,
+        threadId: normalized.threadId,
         replyMetadata: normalized.replyMetadata,
       }).onConflictDoNothing();
 
+      // Detect follow-up (if feature is enabled)
+      const followUpContext = this.config.ENABLE_FOLLOW_UPS && normalized.threadId
+        ? await detectFollowUp(this.db, normalized.tenantId, "gchat", normalized.threadId)
+        : null;
+
       // Enqueue
-      await enqueueTicket(this.queue, normalized);
+      await enqueueTicket(this.queue, normalized, followUpContext ?? undefined);
+
+      const responseText = followUpContext
+        ? "Got it! I'm updating the existing PR."
+        : "Got it! I'm looking into this ticket.";
 
       return reply
         .status(200)
-        .send({ text: "Got it! I'm looking into this ticket." });
+        .send({ text: responseText });
     });
   }
 
@@ -153,14 +164,14 @@ export class GChatSource implements TicketSource {
       if (msg.attachments?.length) {
         for (const att of msg.attachments) {
           const isImage = att.contentType?.startsWith("image/");
-          if (!isImage || !att.downloadUri) continue;
+          if (!isImage || !att.name) continue;
 
           try {
             logger.info(
               { contentName: att.contentName, contentType: att.contentType },
               "Describing image attachment",
             );
-            const imageBuffer = await this.client.downloadAttachment(att.downloadUri);
+            const imageBuffer = await this.client.downloadAttachment(att.name);
             const description = await describeImage(
               imageBuffer,
               att.contentType!,

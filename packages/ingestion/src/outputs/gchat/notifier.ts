@@ -68,6 +68,26 @@ export class GChatNotifierChannel implements OutputChannel {
         return lines.join("\n");
       }
 
+      case "pr_updated": {
+        const updatePrLinks = this.collectPrLinks(payload);
+        const updateFileCount = payload.filesChanged
+          ? Object.values(payload.filesChanged).reduce((sum, files) => sum + files.length, 0)
+          : 0;
+
+        const updateLines = [
+          `I've pushed additional changes to the existing PR — ${updateFileCount} file${updateFileCount !== 1 ? "s" : ""} updated.`,
+        ];
+
+        if (updatePrLinks.length === 1) {
+          updateLines.push("", updatePrLinks[0]);
+        } else if (updatePrLinks.length > 1) {
+          updateLines.push("", ...updatePrLinks);
+        }
+
+        updateLines.push("", "Please review the latest changes.");
+        return updateLines.join("\n");
+      }
+
       case "failed":
         return [
           `I wasn't able to resolve this automatically — ${payload.failureReason ?? "something went wrong"}.`,

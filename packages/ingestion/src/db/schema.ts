@@ -26,6 +26,7 @@ export const tickets = pgTable(
       .array()
       .notNull()
       .default([]),
+    threadId: varchar("thread_id", { length: 500 }),
     replyMetadata: jsonb("reply_metadata"),
     classification: varchar("classification", { length: 50 }),
     classificationConfidence: numeric("classification_confidence"),
@@ -45,6 +46,7 @@ export const tickets = pgTable(
     ),
     index("tickets_status_idx").on(table.status),
     index("tickets_tenant_idx").on(table.tenantId),
+    index("tickets_thread_idx").on(table.tenantId, table.source, table.threadId),
   ],
 );
 
@@ -115,6 +117,7 @@ export const agentRuns = pgTable(
       .array()
       .notNull()
       .default([]),
+    branchName: varchar("branch_name", { length: 255 }),
     prUrl: varchar("pr_url", { length: 500 }),
     prNumber: integer("pr_number"),
     tokenUsage: jsonb("token_usage"),

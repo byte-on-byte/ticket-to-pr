@@ -28,6 +28,7 @@ class Ticket(Base):
         UniqueConstraint("tenant_id", "source", "external_id", name="tickets_tenant_source_external_idx"),
         Index("tickets_status_idx", "status"),
         Index("tickets_tenant_idx", "tenant_id"),
+        Index("tickets_thread_idx", "tenant_id", "source", "thread_id"),
     )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
@@ -37,6 +38,7 @@ class Ticket(Base):
     title = Column(Text, nullable=False)
     description = Column(Text, nullable=False)
     tags = Column(ARRAY(Text), nullable=False, default=list)
+    thread_id = Column(String(500), nullable=True)
     reply_metadata = Column(JSON, nullable=True)
     classification = Column(String(50), nullable=True)
     classification_confidence = Column(Float, nullable=True)
@@ -64,6 +66,7 @@ class AgentRun(Base):
     error_message = Column(Text, nullable=True)
     diff = Column(Text, nullable=True)
     files_changed = Column(ARRAY(Text), nullable=False, default=list)
+    branch_name = Column(String(255), nullable=True)
     pr_url = Column(String(500), nullable=True)
     pr_number = Column(Integer, nullable=True)
     token_usage = Column(JSON, nullable=True)
