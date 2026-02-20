@@ -1,0 +1,111 @@
+from datetime import datetime
+from uuid import uuid4
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Index,
+)
+from sqlalchemy.dialects.postgresql import ARRAY, JSON, JSONB, UUID
+from sqlalchemy.orm import DeclarativeBase, relationship
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Ticket(Base):
+    __tablename__ = "tickets"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "source", "external_id", name="tickets_tenant_source_external_idx"),
+        Index("tickets_status_idx", "status"),
+        Index("tickets_tenant_idx", "tenant_id"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id = Column(String(255), nullable=False)
+    source = Column(String(50), nullable=False)
+    external_id = Column(String(255), nullable=False)
+    title = Column(Text, nullable=False)
+    description = Column(Text, nullable=False)
+    tags = Column(ARRAY(Text), nullable=False, default=list)
+    reply_metadata = Column(JSON, nullable=True)
+    classification = Column(String(50), nullable=True)
+    classification_confidence = Column(Float, nullable=True)
+    status = Column(String(50), nullable=False, default="pending")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    agent_runs = relationship("AgentRun", back_populates="ticket")
+
+
+class AgentRun(Base):
+    __tablename__ = "agent_runs"
+    __table_args__ = (
+        Index("agent_runs_ticket_idx", "ticket_id"),
+        Index("agent_runs_status_idx", "status"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id = Column(String(255), nullable=False)
+    ticket_id = Column(UUID(as_uuid=True), ForeignKey("tickets.id"), nullable=False)
+    target_repo = Column(String(255), nullable=True)
+    status = Column(String(50), nullable=False, default="pending")
+    stages_completed = Column(ARRAY(Text), nullable=False, default=list)
+    failed_stage = Column(String(100), nullable=True)
+    error_message = Column(Text, nullable=True)
+    diff = Column(Text, nullable=True)
+    files_changed = Column(ARRAY(Text), nullable=False, default=list)
+    pr_url = Column(String(500), nullable=True)
+    pr_number = Column(Integer, nullable=True)
+    token_usage = Column(JSON, nullable=True)
+    cost_usd = Column(Float, nullable=True)
+    started_at = Column(DateTime(timezone=True), nullable=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    duration_seconds = Column(Float, nullable=True)
+
+    ticket = relationship("Ticket", back_populates="agent_runs")
+
+
+class Tenant(Base):
+    __tablename__ = "tenants"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id = Column(String(255), nullable=False, unique=True)
+    github_installation_id = Column(BigInteger, nullable=True)
+    github_org = Column(String(255), nullable=True)
+    status = Column(String(50), nullable=False, default="active")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    repo_profiles = relationship("RepoProfile", back_populates="tenant")
+
+
+class RepoProfile(Base):
+    __tablename__ = "repo_profiles"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "repo_full_name", name="repo_profiles_tenant_repo_idx"),
+        Index("repo_profiles_tenant_active_idx", "tenant_id", "is_active"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id = Column(String(255), ForeignKey("tenants.tenant_id"), nullable=False)
+    repo_full_name = Column(String(500), nullable=False)
+    default_branch = Column(String(255), nullable=False, default="main")
+    profile = Column(JSONB, nullable=False, default=dict)
+    description = Column(Text, nullable=False, default="")
+    is_active = Column(Boolean, nullable=False, default=True)
+    last_synced_at = Column(DateTime(timezone=True), nullable=True)
+    last_profiled_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    tenant = relationship("Tenant", back_populates="repo_profiles")

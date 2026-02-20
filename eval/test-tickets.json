@@ -1,0 +1,85 @@
+[
+  {
+    "name": "zendesk_bug_report",
+    "description": "Bug report via Zendesk about a broken login form",
+    "source": "zendesk",
+    "expected_classification": "bug",
+    "expected_outcome": "pr_created",
+    "payload": {
+      "ticket": {
+        "id": "12345",
+        "subject": "Login form not working after latest release",
+        "description": "After the v2.3 release, the login form throws a 'Cannot read properties of undefined' error when clicking submit. The email field value is not being passed correctly to the auth handler. This started happening after the form component was refactored.",
+        "tags": ["bug", "login", "web-app"],
+        "status": "new",
+        "priority": "high",
+        "group": { "name": "web-team" },
+        "requester": { "name": "Jane Doe", "email": "jane@example.com" },
+        "created_at": "2025-01-15T10:30:00Z"
+      },
+      "account": { "subdomain": "acme" }
+    }
+  },
+  {
+    "name": "gchat_feature_request",
+    "description": "Feature request via Google Chat for dark mode",
+    "source": "gchat",
+    "expected_classification": "feature",
+    "expected_outcome": "pr_created",
+    "payload": {
+      "type": "MESSAGE",
+      "eventTime": "2025-01-15T11:00:00Z",
+      "message": {
+        "name": "spaces/AAAA/messages/BBBB",
+        "text": "Add dark mode toggle\nWe need a dark mode toggle in the settings page. The design team has approved a simple toggle switch that stores the preference in localStorage and applies a 'dark' class to the body element. Please add this to the user preferences component.",
+        "sender": {
+          "name": "users/123",
+          "displayName": "John Smith",
+          "email": "john@example.com"
+        },
+        "createTime": "2025-01-15T11:00:00Z",
+        "thread": { "name": "spaces/AAAA/threads/CCCC" },
+        "space": { "name": "spaces/AAAA", "displayName": "Engineering", "type": "ROOM" }
+      },
+      "space": { "name": "spaces/AAAA" }
+    }
+  },
+  {
+    "name": "zendesk_config_issue",
+    "description": "Configuration issue that should be resolved without a PR",
+    "source": "zendesk",
+    "expected_classification": "config_issue",
+    "expected_outcome": "resolved",
+    "payload": {
+      "ticket": {
+        "id": "12346",
+        "subject": "How do I set the API rate limit?",
+        "description": "I need to increase the API rate limit for our production environment. Currently we're hitting the default 100 requests/minute limit. Where do I configure this? We're running version 2.3 of the web app.",
+        "tags": ["config", "api"],
+        "status": "new",
+        "requester": { "name": "Bob Wilson", "email": "bob@example.com" },
+        "created_at": "2025-01-15T12:00:00Z"
+      },
+      "account": { "subdomain": "acme" }
+    }
+  },
+  {
+    "name": "zendesk_ambiguous",
+    "description": "Ambiguous ticket that should route to needs_human",
+    "source": "zendesk",
+    "expected_classification": "unknown",
+    "expected_outcome": "needs_human",
+    "payload": {
+      "ticket": {
+        "id": "12347",
+        "subject": "Something is wrong",
+        "description": "It's not working right. Please fix.",
+        "tags": [],
+        "status": "new",
+        "requester": { "name": "Anon User", "email": "anon@example.com" },
+        "created_at": "2025-01-15T13:00:00Z"
+      },
+      "account": { "subdomain": "acme" }
+    }
+  }
+]

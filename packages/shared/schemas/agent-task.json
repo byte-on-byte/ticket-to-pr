@@ -1,0 +1,30 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "agent-task",
+  "title": "AgentTask",
+  "description": "Payload sent from ingestion to orchestrator via ticket.created queue",
+  "type": "object",
+  "required": ["ticket", "tenantId", "enqueuedAt"],
+  "properties": {
+    "ticket": {
+      "$ref": "normalized-ticket.json"
+    },
+    "tenantId": {
+      "type": "string",
+      "description": "Tenant identifier"
+    },
+    "enqueuedAt": {
+      "type": "string",
+      "format": "date-time",
+      "description": "When the task was enqueued"
+    },
+    "priority": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10,
+      "default": 5,
+      "description": "Task priority (1=highest, 10=lowest)"
+    }
+  },
+  "additionalProperties": false
+}

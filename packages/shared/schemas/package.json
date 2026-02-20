@@ -1,0 +1,9 @@
+{
+  "name": "@ticket-to-pr/schemas",
+  "version": "0.1.0",
+  "private": true,
+  "main": "normalized-ticket.json",
+  "files": [
+    "*.json"
+  ]
+}

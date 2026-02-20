@@ -1,0 +1,105 @@
+import type { OutputChannel, OutputPayload } from "../types.js";
+import type { Config } from "../../config.js";
+import { GChatClient } from "../../sources/gchat/client.js";
+import { logger } from "../../shared/logger.js";
+
+export class GChatNotifierChannel implements OutputChannel {
+  readonly channelId = "gchat-notifier";
+  private client: GChatClient;
+
+  constructor(config: Config) {
+    this.client = new GChatClient(config);
+  }
+
+  canHandle(payload: OutputPayload): boolean {
+    return (
+      payload.source === "gchat" &&
+      !!payload.replyMetadata?.gchat_space &&
+      !!payload.replyMetadata?.gchat_thread
+    );
+  }
+
+  async deliver(payload: OutputPayload): Promise<void> {
+    const spaceName = payload.replyMetadata!.gchat_space as string;
+    const threadName = payload.replyMetadata!.gchat_thread as string;
+    const message = this.formatMessage(payload);
+
+    try {
+      await this.client.postThreadReply(spaceName, threadName, message);
+      logger.info(
+        { spaceName, threadName, type: payload.type },
+        "GChat notification sent",
+      );
+    } catch (err) {
+      logger.error(
+        { spaceName, threadName, error: err },
+        "Failed to send GChat notification",
+      );
+      throw err;
+    }
+  }
+
+  private formatMessage(payload: OutputPayload): string {
+    switch (payload.type) {
+      case "resolved":
+        return [
+          "Looks like this was a config issue — I've resolved it.",
+          "",
+          payload.configResolution ?? "Resolution details not available.",
+        ].join("\n");
+
+      case "pr_created": {
+        const prLinks = this.collectPrLinks(payload);
+        const fileCount = payload.filesChanged
+          ? Object.values(payload.filesChanged).reduce((sum, files) => sum + files.length, 0)
+          : 0;
+
+        const lines = [
+          `I've opened a draft PR for this — ${fileCount} file${fileCount !== 1 ? "s" : ""} changed.`,
+        ];
+
+        if (prLinks.length === 1) {
+          lines.push("", prLinks[0]);
+        } else if (prLinks.length > 1) {
+          lines.push("", ...prLinks);
+        }
+
+        lines.push("", "Please review and merge when ready.");
+        return lines.join("\n");
+      }
+
+      case "failed":
+        return [
+          `I wasn't able to resolve this automatically — ${payload.failureReason ?? "something went wrong"}.`,
+          "",
+          "This one needs a human to take a look.",
+        ].join("\n");
+
+      case "needs_human":
+        return [
+          "I took a look but I'm not confident enough to open a PR for this one.",
+          "",
+          "Could someone review it manually?",
+        ].join("\n");
+
+      default:
+        return `Status update: ${payload.type}`;
+    }
+  }
+
+  private collectPrLinks(payload: OutputPayload): string[] {
+    // Multi-repo PRs
+    if (payload.prUrls && Object.keys(payload.prUrls).length > 0) {
+      return Object.entries(payload.prUrls).map(
+        ([repo, url]) => `${repo}: ${url}`,
+      );
+    }
+
+    // Single PR
+    if (payload.prUrl) {
+      return [payload.prUrl];
+    }
+
+    return [];
+  }
+}

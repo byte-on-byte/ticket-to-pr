@@ -1,0 +1,11 @@
+bullmq>=2.9
+claude-agent-sdk>=0.1.36
+e2b-code-interpreter>=1.0
+openai>=1.50
+structlog>=24.4
+pydantic-settings>=2.6
+sqlalchemy[asyncio]>=2.0
+asyncpg>=0.30
+pytest>=8.3
+pytest-asyncio>=0.24
+ruff>=0.8

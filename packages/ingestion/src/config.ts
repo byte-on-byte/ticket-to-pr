@@ -1,0 +1,50 @@
+import { z } from "zod";
+
+const configSchema = z.object({
+  // Redis
+  REDIS_HOST: z.string().default("localhost"),
+  REDIS_PORT: z.coerce.number().default(6379),
+  REDIS_PASSWORD: z.string().default(""),
+
+  // PostgreSQL
+  DATABASE_URL: z.string(),
+
+  // Zendesk
+  ZENDESK_SUBDOMAIN: z.string().optional(),
+  ZENDESK_EMAIL: z.string().optional(),
+  ZENDESK_API_TOKEN: z.string().optional(),
+  ZENDESK_WEBHOOK_SECRET: z.string().optional(),
+
+  // Google Chat
+  GCHAT_WEBHOOK_TOKEN: z.string().optional(),
+  GCHAT_SERVICE_ACCOUNT_KEY_PATH: z.string().optional(),
+  GCHAT_TENANT_ID: z.string().optional(),
+
+  // GitHub App
+  GITHUB_APP_ID: z.string().optional(),
+  GITHUB_APP_PRIVATE_KEY_PATH: z.string().optional(),
+  GITHUB_APP_INSTALLATION_ID: z.coerce.number().optional(), // deprecated: use per-tenant installation IDs
+  GITHUB_APP_WEBHOOK_SECRET: z.string().optional(),
+
+  // Anthropic
+  ANTHROPIC_API_KEY: z.string().optional(),
+
+  // OpenAI (for image description)
+  OPENAI_API_KEY: z.string().optional(),
+  OPENAI_MODEL: z.string().default("gpt-4o"),
+
+  // Service
+  PORT: z.coerce.number().default(3000),
+  NODE_ENV: z
+    .enum(["development", "production", "test"])
+    .default("development"),
+  LOG_LEVEL: z
+    .enum(["fatal", "error", "warn", "info", "debug", "trace"])
+    .default("info"),
+});
+
+export type Config = z.infer<typeof configSchema>;
+
+export function loadConfig(): Config {
+  return configSchema.parse(process.env);
+}

@@ -1,0 +1,112 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "agent-result",
+  "title": "AgentResult",
+  "description": "Payload sent from orchestrator to ingestion via agent.result queue",
+  "type": "object",
+  "required": ["ticketId", "tenantId", "status", "classification", "completedAt"],
+  "properties": {
+    "ticketId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Internal ticket UUID"
+    },
+    "tenantId": {
+      "type": "string",
+      "description": "Tenant identifier"
+    },
+    "status": {
+      "type": "string",
+      "enum": ["resolved", "pr_created", "failed", "needs_human"],
+      "description": "Outcome status"
+    },
+    "classification": {
+      "type": "string",
+      "enum": ["config_issue", "bug", "feature", "unknown"],
+      "description": "Ticket classification from triage"
+    },
+    "classificationConfidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Confidence score for classification"
+    },
+    "configResolution": {
+      "type": "string",
+      "description": "Resolution text for config issues"
+    },
+    "diffs": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Git diffs keyed by repo name (owner/repo)"
+    },
+    "filesChanged": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["path", "content", "status"],
+          "properties": {
+            "path": { "type": "string" },
+            "content": { "type": "string" },
+            "status": {
+              "type": "string",
+              "enum": ["added", "modified", "deleted"]
+            }
+          }
+        }
+      },
+      "description": "Files changed by the agent, keyed by repo name"
+    },
+    "targetRepos": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Repositories the changes target (owner/repo)"
+    },
+    "branchName": {
+      "type": "string",
+      "description": "Branch name for the PR"
+    },
+    "prTitle": {
+      "type": "string",
+      "description": "Generated PR title"
+    },
+    "prBody": {
+      "type": "string",
+      "description": "Generated PR body"
+    },
+    "failureReason": {
+      "type": "string",
+      "description": "Reason for failure if status=failed"
+    },
+    "replyMetadata": {
+      "type": "object",
+      "description": "Source-specific metadata for replying",
+      "additionalProperties": true
+    },
+    "tokenUsage": {
+      "type": "object",
+      "properties": {
+        "inputTokens": { "type": "integer" },
+        "outputTokens": { "type": "integer" }
+      }
+    },
+    "costUsd": {
+      "type": "number",
+      "description": "Estimated cost in USD"
+    },
+    "durationSeconds": {
+      "type": "number",
+      "description": "Total processing duration"
+    },
+    "completedAt": {
+      "type": "string",
+      "format": "date-time",
+      "description": "When processing completed"
+    }
+  },
+  "additionalProperties": false
+}

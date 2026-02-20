@@ -1,0 +1,130 @@
+import {
+  pgTable,
+  uuid,
+  varchar,
+  text,
+  jsonb,
+  timestamp,
+  integer,
+  numeric,
+  boolean,
+  bigint,
+  uniqueIndex,
+  index,
+} from "drizzle-orm/pg-core";
+
+export const tickets = pgTable(
+  "tickets",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 255 }).notNull(),
+    source: varchar("source", { length: 50 }).notNull(),
+    externalId: varchar("external_id", { length: 255 }).notNull(),
+    title: text("title").notNull(),
+    description: text("description").notNull(),
+    tags: text("tags")
+      .array()
+      .notNull()
+      .default([]),
+    replyMetadata: jsonb("reply_metadata"),
+    classification: varchar("classification", { length: 50 }),
+    classificationConfidence: numeric("classification_confidence"),
+    status: varchar("status", { length: 50 }).notNull().default("pending"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("tickets_tenant_source_external_idx").on(
+      table.tenantId,
+      table.source,
+      table.externalId,
+    ),
+    index("tickets_status_idx").on(table.status),
+    index("tickets_tenant_idx").on(table.tenantId),
+  ],
+);
+
+export const tenants = pgTable("tenants", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: varchar("tenant_id", { length: 255 }).notNull().unique(),
+  githubInstallationId: bigint("github_installation_id", { mode: "number" }),
+  githubOrg: varchar("github_org", { length: 255 }),
+  status: varchar("status", { length: 50 }).notNull().default("active"),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+export const repoProfiles = pgTable(
+  "repo_profiles",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 255 })
+      .notNull()
+      .references(() => tenants.tenantId),
+    repoFullName: varchar("repo_full_name", { length: 500 }).notNull(),
+    defaultBranch: varchar("default_branch", { length: 255 })
+      .notNull()
+      .default("main"),
+    profile: jsonb("profile").notNull().default({}),
+    description: text("description").notNull().default(""),
+    isActive: boolean("is_active").notNull().default(true),
+    lastSyncedAt: timestamp("last_synced_at", { withTimezone: true }),
+    lastProfiledAt: timestamp("last_profiled_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("repo_profiles_tenant_repo_idx").on(
+      table.tenantId,
+      table.repoFullName,
+    ),
+    index("repo_profiles_tenant_active_idx").on(table.tenantId, table.isActive),
+  ],
+);
+
+export const agentRuns = pgTable(
+  "agent_runs",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 255 }).notNull(),
+    ticketId: uuid("ticket_id")
+      .notNull()
+      .references(() => tickets.id),
+    targetRepo: varchar("target_repo", { length: 255 }),
+    status: varchar("status", { length: 50 }).notNull().default("pending"),
+    stagesCompleted: text("stages_completed")
+      .array()
+      .notNull()
+      .default([]),
+    failedStage: varchar("failed_stage", { length: 100 }),
+    errorMessage: text("error_message"),
+    diff: text("diff"),
+    filesChanged: text("files_changed")
+      .array()
+      .notNull()
+      .default([]),
+    prUrl: varchar("pr_url", { length: 500 }),
+    prNumber: integer("pr_number"),
+    tokenUsage: jsonb("token_usage"),
+    costUsd: numeric("cost_usd"),
+    startedAt: timestamp("started_at", { withTimezone: true }),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+    durationSeconds: numeric("duration_seconds"),
+  },
+  (table) => [
+    index("agent_runs_ticket_idx").on(table.ticketId),
+    index("agent_runs_status_idx").on(table.status),
+  ],
+);

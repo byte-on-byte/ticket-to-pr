@@ -1,0 +1,71 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "normalized-ticket",
+  "title": "NormalizedTicket",
+  "description": "Cross-language ticket contract between ingestion and orchestrator services",
+  "type": "object",
+  "required": ["id", "tenantId", "source", "externalId", "title", "description", "thread", "tags", "createdAt"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Internal UUID for this ticket"
+    },
+    "tenantId": {
+      "type": "string",
+      "description": "Tenant identifier for multi-tenancy"
+    },
+    "source": {
+      "type": "string",
+      "enum": ["zendesk", "gchat"],
+      "description": "Source system that originated this ticket"
+    },
+    "externalId": {
+      "type": "string",
+      "description": "ID from the source system"
+    },
+    "title": {
+      "type": "string",
+      "description": "Ticket title or subject"
+    },
+    "description": {
+      "type": "string",
+      "description": "Ticket body or initial message"
+    },
+    "thread": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["author", "body", "timestamp"],
+        "properties": {
+          "author": { "type": "string" },
+          "body": { "type": "string" },
+          "timestamp": { "type": "string", "format": "date-time" },
+          "isAgent": { "type": "boolean", "default": false }
+        }
+      },
+      "description": "Conversation thread messages"
+    },
+    "tags": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Tags or labels from source system"
+    },
+    "replyMetadata": {
+      "type": "object",
+      "description": "Source-specific metadata needed to reply (e.g., Zendesk ticket ID, GChat space/thread)",
+      "additionalProperties": true
+    },
+    "createdAt": {
+      "type": "string",
+      "format": "date-time",
+      "description": "When the ticket was created in the source system"
+    },
+    "rawPayload": {
+      "type": "object",
+      "description": "Original unmodified payload from source",
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": false
+}
