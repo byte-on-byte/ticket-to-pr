@@ -1,0 +1,200 @@
+#!/usr/bin/env node
+
+// Suppress pino logging in CLI mode.
+// Must run before any module that imports the logger is evaluated,
+// so we set it before dynamic imports and use only dynamic imports below.
+import "dotenv/config";
+process.env.LOG_LEVEL = "fatal";
+
+const COMMANDS = ["setup", "status", "health"] as const;
+type Command = (typeof COMMANDS)[number];
+
+async function main() {
+  const args = process.argv.slice(2);
+  const command = args[0] as Command | undefined;
+  const flags = new Set(args.slice(1));
+  const nonInteractive = flags.has("--non-interactive");
+
+  if (!command || !COMMANDS.includes(command)) {
+    printUsage();
+    process.exit(command ? 1 : 0);
+  }
+
+  // Dynamic imports — all modules that transitively import pino logger
+  const { loadConfig } = await import("../config.js");
+  const { getDb, closeDb } = await import("../db/connection.js");
+  const { IntegrationRegistry } = await import("../integrations/registry.js");
+  const { CredentialResolver } = await import("../services/credential-resolver.js");
+  const { GitHubProvider } = await import("../integrations/github/provider.js");
+  const { ZendeskProvider } = await import("../integrations/zendesk/provider.js");
+  const { GChatProvider } = await import("../integrations/gchat/provider.js");
+  const { runSetup } = await import("./setup.js");
+  const { banner, error, info, heading, spinner, summary } = await import("./ui.js");
+
+  type IntegrationId = "github" | "zendesk" | "gchat";
+  interface IntegrationSummaryItem {
+    id: IntegrationId;
+    name: string;
+    status: "not_configured" | "configured" | "connected" | "error";
+    detail?: string;
+  }
+
+  // Load config (DATABASE_URL is required for all commands)
+  let config;
+  try {
+    config = loadConfig();
+  } catch (err) {
+    error("Failed to load configuration.");
+    if (err instanceof Error && err.message.includes("DATABASE_URL")) {
+      info("Set DATABASE_URL in your .env file or environment.");
+      info("Example: DATABASE_URL=postgresql://localhost:5432/ticket_to_pr");
+    } else {
+      info(err instanceof Error ? err.message : String(err));
+    }
+    process.exit(1);
+  }
+
+  // Check encryption key for setup command
+  if (command === "setup" && !nonInteractive && !config.ENCRYPTION_KEY) {
+    const { askEncryptionKey } = await import("./prompts.js");
+    const key = await askEncryptionKey();
+    process.env.ENCRYPTION_KEY = key;
+    config = loadConfig();
+  }
+
+  if (!config.ENCRYPTION_KEY) {
+    error("ENCRYPTION_KEY is required. Set it in .env or provide it during setup.");
+    process.exit(1);
+  }
+
+  // Initialize DB and registry
+  const db = getDb(config.DATABASE_URL);
+  const credentialResolver = new CredentialResolver(db, config);
+  const registry = new IntegrationRegistry();
+
+  // Register providers
+  const githubProvider = new GitHubProvider(config, db);
+  githubProvider.setCredentialResolver(credentialResolver);
+  registry.register(githubProvider);
+
+  const zendeskProvider = new ZendeskProvider(config, db);
+  zendeskProvider.setCredentialResolver(credentialResolver);
+  registry.register(zendeskProvider);
+
+  const gchatProvider = new GChatProvider(config, db);
+  gchatProvider.setCredentialResolver(credentialResolver);
+  registry.register(gchatProvider);
+
+  try {
+    switch (command) {
+      case "setup":
+        await runSetup(db, config, registry, credentialResolver, { nonInteractive });
+        break;
+      case "status":
+        await runStatus();
+        break;
+      case "health":
+        await runHealth();
+        break;
+    }
+  } catch (err) {
+    // Handle Ctrl+C gracefully
+    if ((err as { name?: string })?.name === "ExitPromptError") {
+      console.log();
+      info("Setup cancelled.");
+      process.exit(0);
+    }
+    error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  } finally {
+    await closeDb();
+  }
+
+  async function runStatus(): Promise<void> {
+    banner();
+
+    const tenantId = process.env.ZENDESK_TENANT_ID ?? process.env.GCHAT_TENANT_ID ?? "default";
+    const statuses = await registry.getAllStatuses(tenantId, credentialResolver);
+
+    const items: IntegrationSummaryItem[] = statuses.map((s) => ({
+      id: s.id,
+      name: s.manifest.name,
+      status: s.status,
+      detail: s.lastHealthCheck?.message,
+    }));
+
+    summary(items);
+  }
+
+  async function runHealth(): Promise<void> {
+    banner();
+    heading("Health Checks");
+
+    const tenantId = process.env.ZENDESK_TENANT_ID ?? process.env.GCHAT_TENANT_ID ?? "default";
+    const integrationIds: IntegrationId[] = ["github", "zendesk", "gchat"];
+    const items: IntegrationSummaryItem[] = [];
+
+    for (const id of integrationIds) {
+      const provider = registry.get(id);
+      if (!provider) continue;
+
+      const hasCreds = await credentialResolver.hasCredentials(id, tenantId);
+      if (!hasCreds) {
+        items.push({
+          id,
+          name: provider.manifest.name,
+          status: "not_configured",
+        });
+        continue;
+      }
+
+      const spin = spinner(`Checking ${provider.manifest.name}...`);
+      const result = await registry.runHealthCheck(id, tenantId);
+
+      if (result.healthy) {
+        spin.succeed(`${provider.manifest.name}: ${result.message}`);
+        items.push({
+          id,
+          name: provider.manifest.name,
+          status: "connected",
+          detail: result.message,
+        });
+      } else {
+        spin.fail(`${provider.manifest.name}: ${result.message}`);
+        items.push({
+          id,
+          name: provider.manifest.name,
+          status: "error",
+          detail: result.message,
+        });
+      }
+    }
+
+    summary(items);
+  }
+}
+
+function printUsage(): void {
+  console.log(`
+  ${"\x1b[1m"}ticket-to-pr${"\x1b[0m"} — CLI setup and management
+
+  Usage:
+    npx ticket-to-pr <command> [options]
+
+  Commands:
+    setup     Interactive setup wizard for integrations
+    status    Show connection status for all integrations
+    health    Run health checks and report results
+
+  Options:
+    --non-interactive   Read values from env vars (no prompts)
+
+  Examples:
+    npx ticket-to-pr setup
+    npx ticket-to-pr setup --non-interactive
+    npx ticket-to-pr status
+    npx ticket-to-pr health
+`);
+}
+
+main();

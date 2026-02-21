@@ -37,6 +37,11 @@ const configSchema = z.object({
   OPENAI_API_KEY: z.string().optional(),
   OPENAI_MODEL: z.string().default("gpt-4o"),
 
+  // Admin / Integration Onboarding
+  ENCRYPTION_KEY: z.string().optional(), // 64-char hex string for AES-256-GCM
+  ADMIN_API_KEY: z.string().optional(),
+  SERVICE_BASE_URL: z.string().optional(), // e.g., https://your-domain.com
+
   // Feature flags
   ENABLE_FOLLOW_UPS: z
     .enum(["true", "false"])

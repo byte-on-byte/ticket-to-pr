@@ -115,6 +115,40 @@ class RepoProfile(Base):
     tenant = relationship("Tenant", back_populates="repo_profiles")
 
 
+class IntegrationConfig(Base):
+    __tablename__ = "integration_configs"
+    __table_args__ = (
+        UniqueConstraint("integration_id", "tenant_id", name="integration_configs_integration_tenant_idx"),
+        Index("integration_configs_tenant_idx", "tenant_id"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    integration_id = Column(String(50), nullable=False)
+    tenant_id = Column(String(255), nullable=False)
+    encrypted_credentials = Column(Text, nullable=False)
+    configured_at = Column(DateTime(timezone=True), nullable=True)
+    last_health_check = Column(JSONB, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class SetupSession(Base):
+    __tablename__ = "setup_sessions"
+    __table_args__ = (
+        Index("setup_sessions_state_idx", "state"),
+        Index("setup_sessions_integration_tenant_idx", "integration_id", "tenant_id"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    integration_id = Column(String(50), nullable=False)
+    tenant_id = Column(String(255), nullable=False)
+    state = Column(String(255), nullable=False, unique=True)
+    redirect_uri = Column(Text, nullable=True)
+    session_metadata = Column("metadata", JSONB, nullable=True, default=dict)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+
+
 class SourceConnection(Base):
     __tablename__ = "source_connections"
     __table_args__ = (

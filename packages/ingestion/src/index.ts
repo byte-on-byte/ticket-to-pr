@@ -14,6 +14,12 @@ import { GChatNotifierChannel } from "./outputs/gchat/notifier.js";
 import { createResultWorker } from "./queue/result-worker.js";
 import { registerGitHubAppWebhook } from "./webhooks/github-app.js";
 import { TenantResolver } from "./services/tenant-resolver.js";
+import { IntegrationRegistry } from "./integrations/registry.js";
+import { CredentialResolver } from "./services/credential-resolver.js";
+import { GitHubProvider } from "./integrations/github/provider.js";
+import { ZendeskProvider } from "./integrations/zendesk/provider.js";
+import { GChatProvider } from "./integrations/gchat/provider.js";
+import { registerAdminPlugin } from "./admin/index.js";
 
 async function main() {
   const config = loadConfig();
@@ -24,9 +30,15 @@ async function main() {
     "application/json",
     { parseAs: "string" },
     (req, body, done) => {
+      const raw = body as string;
+      if (!raw || raw.length === 0) {
+        (req as any).rawBody = raw;
+        done(null, {});
+        return;
+      }
       try {
-        const json = JSON.parse(body as string);
-        (req as any).rawBody = body;
+        const json = JSON.parse(raw);
+        (req as any).rawBody = raw;
         done(null, json);
       } catch (err) {
         done(err as Error, undefined);
@@ -40,6 +52,31 @@ async function main() {
 
   // Initialize tenant resolver
   const tenantResolver = new TenantResolver(db);
+
+  // Initialize credential resolver + integration registry
+  const credentialResolver = new CredentialResolver(db, config);
+  const integrationRegistry = new IntegrationRegistry();
+
+  // Register integration providers
+  const githubProvider = new GitHubProvider(config, db);
+  githubProvider.setCredentialResolver(credentialResolver);
+  integrationRegistry.register(githubProvider);
+
+  const zendeskProvider = new ZendeskProvider(config, db);
+  zendeskProvider.setCredentialResolver(credentialResolver);
+  integrationRegistry.register(zendeskProvider);
+
+  const gchatProvider = new GChatProvider(config, db);
+  gchatProvider.setCredentialResolver(credentialResolver);
+  integrationRegistry.register(gchatProvider);
+
+  // Register provider-specific routes (OAuth callbacks, file uploads)
+  for (const provider of integrationRegistry.getAll()) {
+    provider.registerRoutes(app);
+  }
+
+  // Register admin API + UI
+  await registerAdminPlugin(app, config, integrationRegistry, credentialResolver);
 
   // Register source plugins
   const sourceRegistry = new SourceRegistry();
@@ -80,9 +117,21 @@ async function main() {
   // Health check
   app.get("/health", async () => ({ status: "ok" }));
 
+  // Periodic integration health checks (every 15 minutes)
+  const HEALTH_CHECK_INTERVAL = 15 * 60 * 1000;
+  const healthCheckTimer = setInterval(async () => {
+    try {
+      await integrationRegistry.runAllHealthChecks("default");
+      logger.debug("Periodic integration health checks completed");
+    } catch (err) {
+      logger.warn({ error: err }, "Periodic health check failed");
+    }
+  }, HEALTH_CHECK_INTERVAL);
+
   // Graceful shutdown
   const shutdown = async (signal: string) => {
     logger.info({ signal }, "Shutting down...");
+    clearInterval(healthCheckTimer);
     await app.close();
     await resultWorker.close();
     await closeTicketQueue();

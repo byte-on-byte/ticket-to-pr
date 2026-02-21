@@ -122,6 +122,54 @@ export const sourceConnections = pgTable(
   ],
 );
 
+export const integrationConfigs = pgTable(
+  "integration_configs",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    integrationId: varchar("integration_id", { length: 50 }).notNull(),
+    tenantId: varchar("tenant_id", { length: 255 }).notNull(),
+    encryptedCredentials: text("encrypted_credentials").notNull(),
+    configuredAt: timestamp("configured_at", { withTimezone: true }),
+    lastHealthCheck: jsonb("last_health_check"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("integration_configs_integration_tenant_idx").on(
+      table.integrationId,
+      table.tenantId,
+    ),
+    index("integration_configs_tenant_idx").on(table.tenantId),
+  ],
+);
+
+export const setupSessions = pgTable(
+  "setup_sessions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    integrationId: varchar("integration_id", { length: 50 }).notNull(),
+    tenantId: varchar("tenant_id", { length: 255 }).notNull(),
+    state: varchar("state", { length: 255 }).notNull().unique(),
+    redirectUri: text("redirect_uri"),
+    metadata: jsonb("metadata").default({}),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("setup_sessions_state_idx").on(table.state),
+    index("setup_sessions_integration_tenant_idx").on(
+      table.integrationId,
+      table.tenantId,
+    ),
+  ],
+);
+
 export const agentRuns = pgTable(
   "agent_runs",
   {
