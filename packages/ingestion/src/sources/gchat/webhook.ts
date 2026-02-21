@@ -3,7 +3,7 @@ import type { Queue } from "bullmq";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { TicketSource, ThreadMessage } from "../types.js";
 import type { Config } from "../../config.js";
-import { tickets, tenants } from "../../db/schema.js";
+import { tickets } from "../../db/schema.js";
 import { enqueueTicket } from "../../queue/producer.js";
 import { logger } from "../../shared/logger.js";
 import { WebhookVerificationError } from "../../shared/errors.js";
@@ -11,6 +11,7 @@ import { gchatEventSchema, mapGChatToNormalized, isAddedToSpace } from "./mapper
 import { GChatClient, type GChatThreadMessage } from "./client.js";
 import { describeImage } from "./image-describer.js";
 import { detectFollowUp } from "../../services/follow-up-detector.js";
+import type { TenantResolver } from "../../services/tenant-resolver.js";
 
 export class GChatSource implements TicketSource {
   readonly sourceType = "gchat" as const;
@@ -20,6 +21,7 @@ export class GChatSource implements TicketSource {
     private config: Config,
     private db: NodePgDatabase<any>,
     private queue: Queue,
+    private tenantResolver: TenantResolver,
   ) {
     this.client = new GChatClient(config);
   }
@@ -54,14 +56,19 @@ export class GChatSource implements TicketSource {
           .send({ text: "Thanks for adding me! I'll process support tickets posted here." });
       }
 
-      // Normalize (returns null for non-MESSAGE events)
-      const tenantId =
-        this.config.GCHAT_TENANT_ID ??
+      // Resolve tenant via TenantResolver
+      const sourceIdentifier =
         event.chat?.messagePayload?.space?.name ??
         event.space?.name ??
         event.message?.space?.name ??
         "default";
-      const normalized = mapGChatToNormalized(event, tenantId);
+      const resolved = await this.tenantResolver.resolve("gchat", sourceIdentifier, {
+        explicitTenantId: this.config.GCHAT_TENANT_ID,
+        metadata: { gchat_space: sourceIdentifier },
+      });
+
+      // Normalize (returns null for non-MESSAGE events)
+      const normalized = mapGChatToNormalized(event, resolved.tenantId);
 
       if (!normalized) {
         return reply.status(200).send({ text: "" });
@@ -100,12 +107,6 @@ export class GChatSource implements TicketSource {
           );
         }
       }
-
-      // Ensure tenant exists
-      await this.db
-        .insert(tenants)
-        .values({ tenantId: normalized.tenantId, status: "active" })
-        .onConflictDoNothing();
 
       // Persist (include threadId)
       await this.db.insert(tickets).values({

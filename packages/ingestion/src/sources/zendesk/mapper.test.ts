@@ -27,6 +27,16 @@ describe("zendeskWebhookSchema", () => {
     expect(result.success).toBe(false);
   });
 
+  it("accepts tags as a space-separated string", () => {
+    const payload = {
+      ...samplePayload,
+      ticket: { ...samplePayload.ticket, tags: "auto-fix zendesk_accelerated_setup" },
+    };
+    const result = zendeskWebhookSchema.safeParse(payload);
+    expect(result.success).toBe(true);
+    expect(result.data!.ticket.tags).toEqual(["auto-fix", "zendesk_accelerated_setup"]);
+  });
+
   it("coerces ticket id to string", () => {
     const payload = {
       ...samplePayload,

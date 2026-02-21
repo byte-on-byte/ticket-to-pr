@@ -90,6 +90,7 @@ class Tenant(Base):
     updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     repo_profiles = relationship("RepoProfile", back_populates="tenant")
+    source_connections = relationship("SourceConnection", back_populates="tenant")
 
 
 class RepoProfile(Base):
@@ -112,3 +113,21 @@ class RepoProfile(Base):
     updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     tenant = relationship("Tenant", back_populates="repo_profiles")
+
+
+class SourceConnection(Base):
+    __tablename__ = "source_connections"
+    __table_args__ = (
+        UniqueConstraint("source_type", "source_identifier", name="source_connections_type_identifier_idx"),
+        Index("source_connections_tenant_idx", "tenant_id"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    source_type = Column(String(50), nullable=False)
+    source_identifier = Column(String(255), nullable=False)
+    tenant_id = Column(String(255), ForeignKey("tenants.tenant_id"), nullable=False)
+    connection_metadata = Column("metadata", JSONB, nullable=True, default=dict)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    tenant = relationship("Tenant", back_populates="source_connections")

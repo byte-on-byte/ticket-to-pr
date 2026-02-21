@@ -1,0 +1,121 @@
+import { eq, and } from "drizzle-orm";
+import type { NodePgDatabase } from "drizzle-orm/node-postgres";
+import { tenants, sourceConnections } from "../db/schema.js";
+import { logger } from "../shared/logger.js";
+
+export interface ResolveOptions {
+  explicitTenantId?: string;
+  metadata?: Record<string, unknown>;
+  githubInstallationId?: number;
+  githubOrg?: string;
+}
+
+export interface ResolvedTenant {
+  tenantId: string;
+  source: "connection_lookup" | "config_override" | "tenant_match" | "new_tenant";
+}
+
+export class TenantResolver {
+  constructor(private db: NodePgDatabase<any>) {}
+
+  async resolve(
+    sourceType: string,
+    sourceIdentifier: string,
+    opts: ResolveOptions = {},
+  ): Promise<ResolvedTenant> {
+    const log = logger.child({ sourceType, sourceIdentifier });
+
+    // Step 1: Config override always wins (e.g. ZENDESK_TENANT_ID, GCHAT_TENANT_ID)
+    if (opts.explicitTenantId) {
+      await this.upsertTenant(opts.explicitTenantId, opts);
+      await this.upsertConnection(sourceType, sourceIdentifier, opts.explicitTenantId, opts.metadata);
+      log.info({ tenantId: opts.explicitTenantId }, "Resolved tenant via config override");
+      return { tenantId: opts.explicitTenantId, source: "config_override" };
+    }
+
+    // Step 2: Look up existing source connection
+    const existing = await this.db
+      .select({ tenantId: sourceConnections.tenantId })
+      .from(sourceConnections)
+      .where(
+        and(
+          eq(sourceConnections.sourceType, sourceType),
+          eq(sourceConnections.sourceIdentifier, sourceIdentifier),
+        ),
+      )
+      .limit(1);
+
+    if (existing.length > 0) {
+      log.debug({ tenantId: existing[0].tenantId }, "Resolved tenant via connection lookup");
+      return { tenantId: existing[0].tenantId, source: "connection_lookup" };
+    }
+
+    // Step 3: Match existing tenant where sourceIdentifier == tenantId
+    const matchingTenant = await this.db
+      .select({ tenantId: tenants.tenantId })
+      .from(tenants)
+      .where(eq(tenants.tenantId, sourceIdentifier))
+      .limit(1);
+
+    if (matchingTenant.length > 0) {
+      await this.upsertConnection(sourceType, sourceIdentifier, sourceIdentifier, opts.metadata);
+      log.info({ tenantId: sourceIdentifier }, "Resolved tenant via tenant match");
+      return { tenantId: sourceIdentifier, source: "tenant_match" };
+    }
+
+    // Step 4: Create new tenant + connection
+    await this.upsertTenant(sourceIdentifier, opts);
+    await this.upsertConnection(sourceType, sourceIdentifier, sourceIdentifier, opts.metadata);
+    log.info({ tenantId: sourceIdentifier }, "Created new tenant");
+    return { tenantId: sourceIdentifier, source: "new_tenant" };
+  }
+
+  private async upsertTenant(
+    tenantId: string,
+    opts: ResolveOptions,
+  ): Promise<void> {
+    await this.db
+      .insert(tenants)
+      .values({
+        tenantId,
+        githubInstallationId: opts.githubInstallationId,
+        githubOrg: opts.githubOrg,
+        status: "active",
+      })
+      .onConflictDoUpdate({
+        target: tenants.tenantId,
+        set: {
+          ...(opts.githubInstallationId !== undefined && {
+            githubInstallationId: opts.githubInstallationId,
+          }),
+          ...(opts.githubOrg !== undefined && { githubOrg: opts.githubOrg }),
+          status: "active",
+          updatedAt: new Date(),
+        },
+      });
+  }
+
+  private async upsertConnection(
+    sourceType: string,
+    sourceIdentifier: string,
+    tenantId: string,
+    metadata?: Record<string, unknown>,
+  ): Promise<void> {
+    await this.db
+      .insert(sourceConnections)
+      .values({
+        sourceType,
+        sourceIdentifier,
+        tenantId,
+        metadata: metadata ?? {},
+      })
+      .onConflictDoUpdate({
+        target: [sourceConnections.sourceType, sourceConnections.sourceIdentifier],
+        set: {
+          tenantId,
+          metadata: metadata ?? {},
+          updatedAt: new Date(),
+        },
+      });
+  }
+}

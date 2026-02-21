@@ -13,23 +13,42 @@ import { ZendeskNotifierChannel } from "./outputs/zendesk/notifier.js";
 import { GChatNotifierChannel } from "./outputs/gchat/notifier.js";
 import { createResultWorker } from "./queue/result-worker.js";
 import { registerGitHubAppWebhook } from "./webhooks/github-app.js";
+import { TenantResolver } from "./services/tenant-resolver.js";
 
 async function main() {
   const config = loadConfig();
   const app = Fastify({ logger: false });
 
+  // Store raw body for webhook signature verification
+  app.addContentTypeParser(
+    "application/json",
+    { parseAs: "string" },
+    (req, body, done) => {
+      try {
+        const json = JSON.parse(body as string);
+        (req as any).rawBody = body;
+        done(null, json);
+      } catch (err) {
+        done(err as Error, undefined);
+      }
+    },
+  );
+
   // Initialize infrastructure
   const db = getDb(config.DATABASE_URL);
   const queue = getTicketQueue(config.REDIS_HOST, config.REDIS_PORT);
+
+  // Initialize tenant resolver
+  const tenantResolver = new TenantResolver(db);
 
   // Register source plugins
   const sourceRegistry = new SourceRegistry();
 
   if (config.ZENDESK_WEBHOOK_SECRET) {
-    sourceRegistry.register(new ZendeskSource(config, db, queue));
+    sourceRegistry.register(new ZendeskSource(config, db, queue, tenantResolver));
   }
   if (config.GCHAT_WEBHOOK_TOKEN) {
-    sourceRegistry.register(new GChatSource(config, db, queue));
+    sourceRegistry.register(new GChatSource(config, db, queue, tenantResolver));
   }
 
   // Register routes from all sources
@@ -39,7 +58,7 @@ async function main() {
 
   // Register GitHub App webhook (tenant onboarding)
   if (config.GITHUB_APP_WEBHOOK_SECRET) {
-    registerGitHubAppWebhook(app, config, db);
+    registerGitHubAppWebhook(app, config, db, tenantResolver);
   }
 
   // Register output channels

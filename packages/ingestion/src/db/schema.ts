@@ -96,6 +96,32 @@ export const repoProfiles = pgTable(
   ],
 );
 
+export const sourceConnections = pgTable(
+  "source_connections",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    sourceType: varchar("source_type", { length: 50 }).notNull(),
+    sourceIdentifier: varchar("source_identifier", { length: 255 }).notNull(),
+    tenantId: varchar("tenant_id", { length: 255 })
+      .notNull()
+      .references(() => tenants.tenantId),
+    metadata: jsonb("metadata").default({}),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("source_connections_type_identifier_idx").on(
+      table.sourceType,
+      table.sourceIdentifier,
+    ),
+    index("source_connections_tenant_idx").on(table.tenantId),
+  ],
+);
+
 export const agentRuns = pgTable(
   "agent_runs",
   {

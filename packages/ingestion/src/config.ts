@@ -14,6 +14,7 @@ const configSchema = z.object({
   ZENDESK_EMAIL: z.string().optional(),
   ZENDESK_API_TOKEN: z.string().optional(),
   ZENDESK_WEBHOOK_SECRET: z.string().optional(),
+  ZENDESK_TENANT_ID: z.string().optional(),
 
   // Google Chat
   GCHAT_WEBHOOK_TOKEN: z.string().optional(),

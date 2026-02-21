@@ -4,13 +4,14 @@ import type { Queue } from "bullmq";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { TicketSource, ThreadMessage } from "../types.js";
 import type { Config } from "../../config.js";
-import { tickets, tenants } from "../../db/schema.js";
+import { tickets } from "../../db/schema.js";
 import { enqueueTicket } from "../../queue/producer.js";
 import { logger } from "../../shared/logger.js";
 import { WebhookVerificationError } from "../../shared/errors.js";
 import { zendeskWebhookSchema, mapZendeskToNormalized } from "./mapper.js";
 import { ZendeskClient } from "./client.js";
 import { detectFollowUp } from "../../services/follow-up-detector.js";
+import type { TenantResolver } from "../../services/tenant-resolver.js";
 
 export class ZendeskSource implements TicketSource {
   readonly sourceType = "zendesk" as const;
@@ -20,6 +21,7 @@ export class ZendeskSource implements TicketSource {
     private config: Config,
     private db: NodePgDatabase<any>,
     private queue: Queue,
+    private tenantResolver: TenantResolver,
   ) {
     this.client = new ZendeskClient(config);
   }
@@ -39,9 +41,10 @@ export class ZendeskSource implements TicketSource {
       }
 
       const rawBody =
-        typeof request.body === "string"
+        (request as any).rawBody ??
+        (typeof request.body === "string"
           ? request.body
-          : JSON.stringify(request.body);
+          : JSON.stringify(request.body));
 
       if (!this.verifySignature(signature, timestamp, rawBody)) {
         throw new WebhookVerificationError("Invalid webhook signature");
@@ -57,28 +60,28 @@ export class ZendeskSource implements TicketSource {
         return reply.status(400).send({ error: "Invalid payload" });
       }
 
-      // Normalize
-      const tenantId =
+      // Resolve tenant via TenantResolver
+      const sourceIdentifier =
         parsed.data.account?.subdomain ?? this.config.ZENDESK_SUBDOMAIN ?? "default";
-      const normalized = mapZendeskToNormalized(parsed.data, tenantId);
+      const resolved = await this.tenantResolver.resolve("zendesk", sourceIdentifier, {
+        explicitTenantId: this.config.ZENDESK_TENANT_ID,
+        metadata: { zendesk_subdomain: sourceIdentifier },
+      });
+      const normalized = mapZendeskToNormalized(parsed.data, resolved.tenantId);
 
-      // Fetch thread comments
-      try {
-        normalized.thread = await this.client.fetchTicketComments(
-          normalized.externalId,
-        );
-      } catch (err) {
-        logger.warn(
-          { externalId: normalized.externalId, error: err },
-          "Failed to fetch ticket comments, continuing without thread",
-        );
+      // Fetch thread comments (use threadId, not the composite externalId)
+      if (normalized.threadId) {
+        try {
+          normalized.thread = await this.client.fetchTicketComments(
+            normalized.threadId,
+          );
+        } catch (err) {
+          logger.warn(
+            { threadId: normalized.threadId, error: err },
+            "Failed to fetch ticket comments, continuing without thread",
+          );
+        }
       }
-
-      // Ensure tenant exists
-      await this.db
-        .insert(tenants)
-        .values({ tenantId: normalized.tenantId, status: "active" })
-        .onConflictDoNothing();
 
       // Persist (include threadId)
       await this.db.insert(tickets).values({

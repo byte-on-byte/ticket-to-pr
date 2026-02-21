@@ -6,6 +6,7 @@ import type { Config } from "../config.js";
 import * as schema from "../db/schema.js";
 import { logger, type Logger } from "../shared/logger.js";
 import { WebhookVerificationError } from "../shared/errors.js";
+import type { TenantResolver } from "../services/tenant-resolver.js";
 
 function verifyWebhookSignature(
   secret: string,
@@ -24,6 +25,7 @@ export function registerGitHubAppWebhook(
   app: FastifyInstance,
   config: Config,
   db: NodePgDatabase<typeof schema>,
+  tenantResolver: TenantResolver,
 ): void {
   app.post("/webhooks/github/app", async (request, reply) => {
     const log = logger.child({ webhook: "github-app" });
@@ -35,9 +37,10 @@ export function registerGitHubAppWebhook(
     }
 
     const rawBody =
-      typeof request.body === "string"
+      (request as any).rawBody ??
+      (typeof request.body === "string"
         ? request.body
-        : JSON.stringify(request.body);
+        : JSON.stringify(request.body));
 
     if (!verifyWebhookSignature(config.GITHUB_APP_WEBHOOK_SECRET!, signature, rawBody)) {
       throw new WebhookVerificationError("Invalid webhook signature");
@@ -50,7 +53,7 @@ export function registerGitHubAppWebhook(
     log.info({ event, action }, "GitHub App webhook received");
 
     if (event === "installation") {
-      await handleInstallation(db, payload, action, log);
+      await handleInstallation(db, payload, action, log, tenantResolver);
     } else if (event === "installation_repositories") {
       await handleInstallationRepositories(db, payload, action, log);
     }
@@ -64,33 +67,21 @@ async function handleInstallation(
   payload: any,
   action: string,
   log: Logger,
+  tenantResolver: TenantResolver,
 ): Promise<void> {
   const installation = payload.installation;
   const installationId = installation.id as number;
   const orgLogin = installation.account.login as string;
 
   if (action === "created") {
-    // Upsert tenant
-    await db
-      .insert(schema.tenants)
-      .values({
-        tenantId: orgLogin,
-        githubInstallationId: installationId,
-        githubOrg: orgLogin,
-        status: "active",
-      })
-      .onConflictDoUpdate({
-        target: schema.tenants.tenantId,
-        set: {
-          githubInstallationId: installationId,
-          githubOrg: orgLogin,
-          status: "active",
-          updatedAt: new Date(),
-        },
-      });
+    // Resolve tenant via TenantResolver (creates tenant + source connection)
+    const resolved = await tenantResolver.resolve("github", orgLogin, {
+      githubInstallationId: installationId,
+      githubOrg: orgLogin,
+    });
 
     log.info(
-      { tenantId: orgLogin, installationId },
+      { tenantId: resolved.tenantId, installationId, resolvedVia: resolved.source },
       "Tenant created/updated from GitHub App installation",
     );
 
@@ -101,7 +92,7 @@ async function handleInstallation(
         await db
           .insert(schema.repoProfiles)
           .values({
-            tenantId: orgLogin,
+            tenantId: resolved.tenantId,
             repoFullName: repo.full_name,
             defaultBranch: repo.default_branch ?? "main",
             isActive: true,

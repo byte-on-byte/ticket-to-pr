@@ -7,7 +7,12 @@ export const zendeskWebhookSchema = z.object({
     id: z.coerce.string(),
     subject: z.string(),
     description: z.string(),
-    tags: z.array(z.string()).default([]),
+    tags: z
+      .union([
+        z.array(z.string()),
+        z.string().transform((s) => (s.trim() ? s.trim().split(/\s+/) : [])),
+      ])
+      .default([]),
     status: z.string().optional(),
     priority: z.string().optional(),
     group: z
