@@ -67,8 +67,20 @@ class PipelineContext:
     previous_pr_url: str | None = None
     previous_target_repo: str | None = None
 
-    # Sandbox session (not serialized)
+    # Sandbox session (legacy, not serialized)
     sandbox_session: Any = None
+
+    # Dev environment (not serialized)
+    dev_environment: Any = None
+    environment_info: Any = None
+    environment_config: Any = None
+    session_id: str | None = None
+
+    # Agent execution (built by AgentLaunchStage, consumed by agent worker)
+    agent_prompt: str = ""
+    agent_credentials: dict[str, Any] = field(default_factory=dict)
+    agent_backend: str = ""
+    timeout_seconds: int = 1800
 
     # Loaded repo registry (not serialized, reused across stages)
     repo_registry: Any = None

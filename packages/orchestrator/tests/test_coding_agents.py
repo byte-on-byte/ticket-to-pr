@@ -1,199 +1,110 @@
-import asyncio
 import pytest
-from unittest.mock import AsyncMock, patch, MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 from src.coding_agents.types import CodingAgent, CodingAgentResult
-from src.coding_agents.claude_backend import ClaudeBackend
-from src.coding_agents.codex_backend import CodexBackend
-from src.coding_agents.opencode_backend import OpenCodeBackend
-from src.coding_agents.factory import get_coding_agent
+from src.coding_agents.environment_agent import EnvironmentCodingAgent
 
 
-# ── All backends implement CodingAgent ──────────────────────────────────
+# ── EnvironmentCodingAgent implements CodingAgent ─────────────────────
 
-def test_claude_backend_is_coding_agent():
-    assert issubclass(ClaudeBackend, CodingAgent)
-
-
-def test_codex_backend_is_coding_agent():
-    assert issubclass(CodexBackend, CodingAgent)
+def test_environment_agent_is_coding_agent():
+    assert issubclass(EnvironmentCodingAgent, CodingAgent)
 
 
-def test_opencode_backend_is_coding_agent():
-    assert issubclass(OpenCodeBackend, CodingAgent)
+# ── Command building ──────────────────────────────────────────────────
+
+def test_build_command_codex():
+    env = MagicMock()
+    agent = EnvironmentCodingAgent("codex", env, {})
+    cmd = agent._build_command()
+    assert "codex exec" in cmd
+    assert "--full-auto" in cmd
 
 
-# ── Codex backend ───────────────────────────────────────────────────────
+def test_build_command_codex_with_model():
+    env = MagicMock()
+    agent = EnvironmentCodingAgent("codex", env, {"model": "o3"})
+    cmd = agent._build_command()
+    assert "--model o3" in cmd
+
+
+def test_build_command_claude():
+    env = MagicMock()
+    agent = EnvironmentCodingAgent("claude_code", env, {})
+    cmd = agent._build_command()
+    assert "claude -p" in cmd
+    assert "--allowedTools" in cmd
+
+
+def test_build_command_opencode():
+    env = MagicMock()
+    agent = EnvironmentCodingAgent("opencode", env, {})
+    cmd = agent._build_command()
+    assert "opencode run" in cmd
+
+
+def test_build_command_unknown_raises():
+    env = MagicMock()
+    agent = EnvironmentCodingAgent("unknown", env, {})
+    with pytest.raises(ValueError, match="Unknown agent backend"):
+        agent._build_command()
+
+
+# ── Env prefix building ──────────────────────────────────────────────
+
+def test_env_prefix_codex_with_api_key():
+    env = MagicMock()
+    agent = EnvironmentCodingAgent("codex", env, {"apiKey": "sk-test"})
+    prefix = agent._build_env_prefix()
+    assert "OPENAI_API_KEY=sk-test" in prefix
+
+
+def test_env_prefix_claude_with_api_key():
+    env = MagicMock()
+    agent = EnvironmentCodingAgent("claude_code", env, {"apiKey": "sk-ant-test"})
+    prefix = agent._build_env_prefix()
+    assert "ANTHROPIC_API_KEY=sk-ant-test" in prefix
+
+
+def test_env_prefix_empty_when_no_key():
+    env = MagicMock()
+    agent = EnvironmentCodingAgent("codex", env, {})
+    prefix = agent._build_env_prefix()
+    assert prefix == ""
+
+
+# ── Run method ────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_codex_backend_uses_oauth_when_no_api_key():
-    """When codex_api_key is empty, OPENAI_API_KEY is stripped so Codex uses OAuth."""
-    mock_proc = AsyncMock()
-    mock_proc.communicate.return_value = (b"Changes applied", b"")
-    mock_proc.returncode = 0
-
-    fake_env = {"OPENAI_API_KEY": "sk-should-be-stripped", "PATH": "/usr/bin"}
-
-    with (
-        patch("asyncio.create_subprocess_exec", return_value=mock_proc) as mock_exec,
-        patch("src.coding_agents.codex_backend.settings") as mock_settings,
-        patch.dict("os.environ", fake_env, clear=True),
-    ):
-        mock_settings.codex_api_key = ""
-        mock_settings.codex_model = ""
-        backend = CodexBackend()
-        result = await backend.run("fix the bug", "/tmp/workspace")
-
-    # Verify OPENAI_API_KEY was removed from the env passed to subprocess
-    call_kwargs = mock_exec.call_args
-    passed_env = call_kwargs.kwargs["env"]
-    assert "OPENAI_API_KEY" not in passed_env
-    assert passed_env["PATH"] == "/usr/bin"
-    assert result.output == "Changes applied"
-
-
-@pytest.mark.asyncio
-async def test_codex_backend_injects_api_key_when_configured():
-    """When codex_api_key is set, it's injected as OPENAI_API_KEY."""
-    mock_proc = AsyncMock()
-    mock_proc.communicate.return_value = (b"Done", b"")
-    mock_proc.returncode = 0
-
-    with (
-        patch("asyncio.create_subprocess_exec", return_value=mock_proc) as mock_exec,
-        patch("src.coding_agents.codex_backend.settings") as mock_settings,
-        patch.dict("os.environ", {"OPENAI_API_KEY": "sk-old"}, clear=True),
-    ):
-        mock_settings.codex_api_key = "sk-tenant-key"
-        mock_settings.codex_model = ""
-        backend = CodexBackend()
-        await backend.run("fix the bug", "/tmp/workspace")
-
-    passed_env = mock_exec.call_args.kwargs["env"]
-    assert passed_env["OPENAI_API_KEY"] == "sk-tenant-key"
-
-
-@pytest.mark.asyncio
-async def test_codex_backend_passes_model_flag():
-    mock_proc = AsyncMock()
-    mock_proc.communicate.return_value = (b"Done", b"")
-    mock_proc.returncode = 0
-
-    with (
-        patch("asyncio.create_subprocess_exec", return_value=mock_proc) as mock_exec,
-        patch("src.coding_agents.codex_backend.settings") as mock_settings,
-        patch.dict("os.environ", {}, clear=True),
-    ):
-        mock_settings.codex_api_key = ""
-        mock_settings.codex_model = "o3"
-        backend = CodexBackend()
-        result = await backend.run("fix the bug", "/tmp/workspace")
-
-    mock_exec.assert_called_once_with(
-        "codex", "exec", "fix the bug",
-        "--full-auto",
-        "--sandbox", "danger-full-access",
-        "--skip-git-repo-check",
-        "--model", "o3",
-        cwd="/tmp/workspace",
-        env=mock_exec.call_args.kwargs["env"],
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+async def test_environment_agent_run_writes_prompt_and_runs():
+    env = AsyncMock()
+    env.run_command.return_value = MagicMock(
+        stdout="Agent output",
+        stderr="",
+        exit_code=0,
     )
-    assert result.output == "Done"
+    env.working_dir = "/workspace"
+
+    agent = EnvironmentCodingAgent("codex", env, {})
+    result = await agent.run("Fix the bug", "/workspace")
+
+    env.write_file.assert_called_once_with("_prompt.md", "Fix the bug")
+    env.run_command.assert_called_once()
+    assert result.output == "Agent output"
 
 
 @pytest.mark.asyncio
-async def test_codex_backend_raises_on_nonzero_exit():
-    mock_proc = AsyncMock()
-    mock_proc.communicate.return_value = (b"", b"error occurred")
-    mock_proc.returncode = 1
-
-    with (
-        patch("asyncio.create_subprocess_exec", return_value=mock_proc),
-        patch("src.coding_agents.codex_backend.settings") as mock_settings,
-        patch.dict("os.environ", {}, clear=True),
-    ):
-        mock_settings.codex_api_key = ""
-        mock_settings.codex_model = ""
-        backend = CodexBackend()
-        with pytest.raises(RuntimeError, match="Codex exited with code 1"):
-            await backend.run("fix the bug", "/tmp/workspace")
-
-
-# ── OpenCode backend ────────────────────────────────────────────────────
-
-@pytest.mark.asyncio
-async def test_opencode_backend_passes_model_flag():
-    mock_proc = AsyncMock()
-    mock_proc.communicate.return_value = (b"Done", b"")
-    mock_proc.returncode = 0
-
-    with (
-        patch("asyncio.create_subprocess_exec", return_value=mock_proc) as mock_exec,
-        patch("src.coding_agents.opencode_backend.settings") as mock_settings,
-    ):
-        mock_settings.opencode_model = "gpt-4.1"
-        backend = OpenCodeBackend()
-        result = await backend.run("fix it", "/tmp/workspace")
-
-    mock_exec.assert_called_once_with(
-        "opencode", "run", "fix it",
-        "--model", "gpt-4.1",
-        cwd="/tmp/workspace",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+async def test_environment_agent_run_includes_stderr_on_error():
+    env = AsyncMock()
+    env.run_command.return_value = MagicMock(
+        stdout="partial output",
+        stderr="error details",
+        exit_code=1,
     )
-    assert result.output == "Done"
+    env.working_dir = "/workspace"
 
+    agent = EnvironmentCodingAgent("codex", env, {})
+    result = await agent.run("Fix the bug", "/workspace")
 
-@pytest.mark.asyncio
-async def test_opencode_backend_no_model_flag_when_empty():
-    mock_proc = AsyncMock()
-    mock_proc.communicate.return_value = (b"Done", b"")
-    mock_proc.returncode = 0
-
-    with (
-        patch("asyncio.create_subprocess_exec", return_value=mock_proc) as mock_exec,
-        patch("src.coding_agents.opencode_backend.settings") as mock_settings,
-    ):
-        mock_settings.opencode_model = ""
-        backend = OpenCodeBackend()
-        await backend.run("fix it", "/tmp/workspace")
-
-    mock_exec.assert_called_once_with(
-        "opencode", "run", "fix it",
-        cwd="/tmp/workspace",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-
-
-# ── Factory ─────────────────────────────────────────────────────────────
-
-def test_factory_returns_codex_by_default():
-    with patch("src.coding_agents.factory.settings") as mock_settings:
-        mock_settings.coding_agent = "codex"
-        agent = get_coding_agent()
-    assert isinstance(agent, CodexBackend)
-
-
-def test_factory_returns_claude():
-    with patch("src.coding_agents.factory.settings") as mock_settings:
-        mock_settings.coding_agent = "claude"
-        agent = get_coding_agent()
-    assert isinstance(agent, ClaudeBackend)
-
-
-def test_factory_returns_opencode():
-    with patch("src.coding_agents.factory.settings") as mock_settings:
-        mock_settings.coding_agent = "opencode"
-        agent = get_coding_agent()
-    assert isinstance(agent, OpenCodeBackend)
-
-
-def test_factory_defaults_to_codex_for_unknown():
-    with patch("src.coding_agents.factory.settings") as mock_settings:
-        mock_settings.coding_agent = "unknown-thing"
-        agent = get_coding_agent()
-    assert isinstance(agent, CodexBackend)
+    assert "partial output" in result.output
+    assert "error details" in result.output

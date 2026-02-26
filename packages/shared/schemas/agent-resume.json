@@ -1,0 +1,62 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "agent-resume",
+  "title": "AgentResume",
+  "description": "Payload for agent.resume queue — resume a paused agent with user's answer",
+  "type": "object",
+  "required": ["sessionId", "userAnswer", "tenantId"],
+  "properties": {
+    "sessionId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Agent session ID to resume"
+    },
+    "userAnswer": {
+      "type": "string",
+      "description": "The user's reply to the agent's question"
+    },
+    "ticketId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Internal ticket UUID"
+    },
+    "tenantId": {
+      "type": "string",
+      "description": "Tenant identifier"
+    },
+    "agentBackend": {
+      "type": "string",
+      "enum": ["codex", "claude", "claude_code", "opencode"],
+      "description": "Coding agent backend"
+    },
+    "environmentBackend": {
+      "type": "string",
+      "enum": ["local", "docker", "ssh", "e2b"],
+      "description": "Dev environment backend type"
+    },
+    "environmentConfig": {
+      "type": "object",
+      "description": "Backend-specific environment configuration",
+      "additionalProperties": true
+    },
+    "environmentId": {
+      "type": "string",
+      "description": "ID of the existing environment to reconnect to"
+    },
+    "replyMetadata": {
+      "type": "object",
+      "description": "Source-specific reply metadata",
+      "additionalProperties": true
+    },
+    "targetRepos": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Target repository names"
+    },
+    "branchName": {
+      "type": "string",
+      "description": "Branch name for the PR"
+    }
+  },
+  "additionalProperties": false
+}

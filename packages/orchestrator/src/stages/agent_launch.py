@@ -1,0 +1,209 @@
+from __future__ import annotations
+
+from src.config import settings
+from src.pipeline.types import PipelineContext, PipelineStage
+from src.shared.logger import logger
+
+AGENT_PROMPT = """You are fixing a support ticket. Here is the context:
+
+## Ticket
+- Title: {title}
+- Description: {description}
+- Classification: {classification}
+
+## Thread
+{thread}
+
+## Workspace
+You have the following repos cloned as subdirectories:
+{repo_layout}
+Navigate to the relevant repo(s) to make changes.
+
+## Repository Context
+{assembled_context}
+{config_advisory}
+{follow_up_section}
+{validation_retry_section}
+
+## Outcome Instructions
+
+Based on your analysis, choose ONE of these outcomes:
+
+### If code changes are needed:
+1. Make your changes in the relevant repo subdirectories
+2. Run existing tests to verify your changes
+3. For EACH repo you modified:
+   - git checkout -b {branch_name}
+   - git add -A && git commit -m "fix: {title_short}"
+   - git push origin {branch_name}
+   - gh pr create --draft --title "fix: {title_short}" --body "Resolves ticket {ticket_id_short}\\n\\nChanges:\\n- <summary of changes>"
+4. Write the PR URL(s) to `_result.json`:
+   echo '{{"outcome": "pr_created", "prUrls": {{"owner/repo": "https://github.com/owner/repo/pull/N"}}}}' > _result.json
+
+### If this is a configuration issue or question you can answer directly:
+1. Write your answer to `_result.json`:
+   echo '{{"outcome": "resolved", "response": "Your detailed answer here..."}}' > _result.json
+   Do NOT create a PR for pure config/informational answers.
+
+### If you need clarification from the user to proceed:
+1. Write your question to `_result.json`:
+   echo '{{"outcome": "needs_input", "question": "Your question here..."}}' > _result.json
+   Then STOP. Do not make any code changes.
+
+IMPORTANT: You MUST write _result.json before finishing. The system reads this file to determine what happened.
+
+{capabilities_section}"""
+
+
+def _global_fallback_credentials(backend_id: str) -> dict:
+    """Map old global env var settings to credential dicts for backward compat."""
+    if backend_id in ("codex",):
+        creds = {}
+        if settings.codex_api_key:
+            creds["apiKey"] = settings.codex_api_key
+        if settings.codex_model:
+            creds["model"] = settings.codex_model
+        return creds
+    if backend_id in ("claude", "claude_code"):
+        return {}  # Claude Code SDK reads ANTHROPIC_API_KEY from env
+    if backend_id == "opencode":
+        creds = {}
+        if settings.opencode_model:
+            creds["model"] = settings.opencode_model
+        return creds
+    return {}
+
+
+class AgentLaunchStage(PipelineStage):
+    """Builds the multi-outcome agent prompt and resolves credentials.
+
+    This stage does NOT execute the agent — it prepares everything
+    so the agent worker can pick it up asynchronously.
+    """
+
+    @property
+    def name(self) -> str:
+        return "agent_launch"
+
+    async def should_run(self, ctx: PipelineContext) -> bool:
+        return True
+
+    async def execute(self, ctx: PipelineContext) -> PipelineContext:
+        log = logger.bind(stage="agent_launch", ticket_id=ctx.ticket_id)
+
+        # Build thread text
+        thread_text = "\n".join(
+            f"[{m.get('author', 'unknown')}]: {m.get('body', '')}"
+            for m in ctx.thread
+        ) or "(no thread messages)"
+
+        # Build repo layout
+        repo_layout = "\n".join(
+            f"- {repo.replace('/', '--')}/ → {repo}"
+            for repo in ctx.target_repos
+        )
+
+        # Config advisory
+        config_advisory = ""
+        if ctx.config_resolution:
+            config_advisory = (
+                "## Config Advisory (from triage)\n"
+                f"The triage system suggests this may be a config issue: {ctx.config_resolution}\n"
+                "Verify this against the actual code. If it's correct, respond with a resolved outcome.\n"
+                "If code changes are needed instead, implement them.\n\n"
+            )
+
+        # Follow-up context
+        follow_up_section = ""
+        if ctx.is_follow_up and ctx.previous_pr_url:
+            follow_up_section = (
+                "\n## Follow-up Context\n"
+                f"A PR already exists at {ctx.previous_pr_url}.\n"
+                "The workspace already contains the previous changes from that PR.\n"
+                "Make ONLY the additional changes requested in the latest thread message.\n"
+                "Do NOT undo or revert previous changes.\n"
+            )
+
+        # Validation retry
+        validation_retry_section = ""
+        if ctx.error and ctx.validation_attempts > 0:
+            validation_retry_section = f"\n## Previous Attempt Failed\n{ctx.error}\nPlease fix the issues above."
+            ctx.error = None  # Reset error for retry
+
+        # Branch name
+        if ctx.is_follow_up and ctx.previous_branch_name:
+            branch_name = ctx.previous_branch_name
+        else:
+            branch_name = f"ticket-to-pr/{ctx.ticket_id[:8]}"
+        ctx.branch_name = branch_name
+
+        # Capabilities section
+        capabilities_section = ""
+        if ctx.environment_info:
+            caps = ctx.environment_info.capabilities
+            cap_lines = []
+            if caps.has_browser:
+                cap_lines.append("- Browser automation (Playwright/Chromium) is available")
+            if caps.has_database_clients:
+                cap_lines.append("- Database clients (psql, mysql, redis-cli) are available")
+            if caps.has_kubernetes:
+                cap_lines.append("- kubectl is available for Kubernetes operations")
+            if caps.custom_tools:
+                cap_lines.extend(f"- {tool}" for tool in caps.custom_tools)
+            if cap_lines:
+                capabilities_section = "## Environment Capabilities\n" + "\n".join(cap_lines)
+
+        # Build the full prompt
+        title_short = ctx.title[:80].replace('"', '\\"')
+        ticket_id_short = ctx.ticket_id[:8]
+
+        prompt = AGENT_PROMPT.format(
+            title=ctx.title,
+            description=ctx.description,
+            classification=ctx.classification.value,
+            thread=thread_text,
+            repo_layout=repo_layout,
+            assembled_context=ctx.assembled_context[:5000],
+            config_advisory=config_advisory,
+            follow_up_section=follow_up_section,
+            validation_retry_section=validation_retry_section,
+            branch_name=branch_name,
+            title_short=title_short,
+            ticket_id_short=ticket_id_short,
+            capabilities_section=capabilities_section,
+        )
+
+        ctx.agent_prompt = prompt
+
+        # Resolve per-tenant coding agent and credentials
+        backend_id = settings.coding_agent
+        credentials: dict = {}
+
+        if ctx.tenant_id and settings.encryption_key:
+            try:
+                from src.db.session import async_session_factory
+                from src.services.credential_reader import CredentialReader
+
+                async with async_session_factory() as db_session:
+                    backend_id = await CredentialReader.get_active_agent(ctx.tenant_id, db_session)
+                    db_creds = await CredentialReader.get_credentials(backend_id, ctx.tenant_id, db_session)
+                    if db_creds:
+                        credentials = db_creds
+            except Exception as e:
+                log.warning("Per-tenant credential resolution failed, using global fallback", error=str(e))
+
+        if not credentials:
+            credentials = _global_fallback_credentials(backend_id)
+
+        ctx.agent_backend = backend_id
+        ctx.agent_credentials = credentials
+        ctx.timeout_seconds = settings.agent_timeout_seconds
+
+        log.info(
+            "Agent launch prepared",
+            backend=backend_id,
+            branch_name=branch_name,
+            prompt_length=len(prompt),
+        )
+
+        return ctx

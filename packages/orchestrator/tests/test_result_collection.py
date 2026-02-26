@@ -1,0 +1,103 @@
+import json
+import pytest
+from unittest.mock import AsyncMock, MagicMock
+
+from src.stages.result_collection import detect_outcome, collect_pr_details
+from src.environments.types import CommandResult
+
+
+@pytest.fixture
+def mock_env():
+    env = AsyncMock()
+    env.working_dir = "/workspace"
+    return env
+
+
+# ── detect_outcome ────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_detect_outcome_reads_result_json(mock_env):
+    mock_env.read_file.return_value = json.dumps({
+        "outcome": "pr_created",
+        "prUrls": {"org/repo": "https://github.com/org/repo/pull/1"},
+    })
+
+    result = await detect_outcome(mock_env)
+    assert result["outcome"] == "pr_created"
+    assert "org/repo" in result["prUrls"]
+
+
+@pytest.mark.asyncio
+async def test_detect_outcome_resolved(mock_env):
+    mock_env.read_file.return_value = json.dumps({
+        "outcome": "resolved",
+        "response": "You need to set DATABASE_URL env var.",
+    })
+
+    result = await detect_outcome(mock_env)
+    assert result["outcome"] == "resolved"
+    assert "DATABASE_URL" in result["response"]
+
+
+@pytest.mark.asyncio
+async def test_detect_outcome_needs_input(mock_env):
+    mock_env.read_file.return_value = json.dumps({
+        "outcome": "needs_input",
+        "question": "Which database version are you using?",
+    })
+
+    result = await detect_outcome(mock_env)
+    assert result["outcome"] == "needs_input"
+    assert "database version" in result["question"]
+
+
+@pytest.mark.asyncio
+async def test_detect_outcome_fallback_on_missing_file(mock_env):
+    mock_env.read_file.side_effect = FileNotFoundError("_result.json not found")
+    mock_env.run_command.return_value = CommandResult(stdout="", stderr="", exit_code=1)
+
+    result = await detect_outcome(mock_env)
+    assert result["outcome"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_detect_outcome_fallback_on_invalid_json(mock_env):
+    mock_env.read_file.return_value = "not valid json"
+    mock_env.run_command.return_value = CommandResult(stdout="", stderr="", exit_code=1)
+
+    result = await detect_outcome(mock_env)
+    assert result["outcome"] == "failed"
+
+
+# ── collect_pr_details ────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_collect_pr_details(mock_env):
+    # Mock gh pr view
+    mock_env.run_command.side_effect = [
+        # gh pr view
+        CommandResult(
+            stdout=json.dumps({"url": "https://github.com/org/repo/pull/42", "number": 42}),
+            stderr="",
+            exit_code=0,
+        ),
+        # git log
+        CommandResult(
+            stdout="abc123|fix: typo|bot\ndef456|feat: add button|bot",
+            stderr="",
+            exit_code=0,
+        ),
+        # git diff --name-status
+        CommandResult(
+            stdout="M\tsrc/index.ts\nA\tsrc/new.ts",
+            stderr="",
+            exit_code=0,
+        ),
+    ]
+
+    result = await collect_pr_details(mock_env, ["org/repo"], "ticket-to-pr/abc123")
+
+    assert result["prUrls"]["org/repo"] == "https://github.com/org/repo/pull/42"
+    assert result["prNumbers"]["org/repo"] == 42
+    assert len(result["commits"]["org/repo"]) == 2
+    assert len(result["filesChangedSummary"]["org/repo"]) == 2

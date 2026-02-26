@@ -48,6 +48,20 @@ const configSchema = z.object({
   ADMIN_API_KEY: z.string().optional(),
   SERVICE_BASE_URL: z.string().optional(), // e.g., https://your-domain.com
 
+  // Environment backends (non-interactive setup)
+  DEFAULT_ENVIRONMENT_BACKEND: z.string().optional(), // local, docker, ssh, e2b
+  SSH_HOST: z.string().optional(),
+  SSH_PORT: z.coerce.number().optional(),
+  SSH_USERNAME: z.string().optional(),
+  SSH_PRIVATE_KEY_PATH: z.string().optional(),
+  E2B_API_KEY: z.string().optional(),
+  E2B_TEMPLATE_ID: z.string().optional(),
+  DOCKER_IMAGE: z.string().optional(),
+  DOCKER_MEMORY_MB: z.coerce.number().optional(),
+
+  // Agent execution
+  AGENT_TIMEOUT_SECONDS: z.coerce.number().default(1800),
+
   // Feature flags
   ENABLE_FOLLOW_UPS: z
     .enum(["true", "false"])

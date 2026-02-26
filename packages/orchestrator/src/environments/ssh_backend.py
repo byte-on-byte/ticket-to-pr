@@ -1,0 +1,291 @@
+from __future__ import annotations
+
+import time
+import uuid
+from typing import AsyncIterator
+
+import asyncssh
+
+from src.environments.types import (
+    CommandResult,
+    DevEnvironment,
+    EnvironmentCapability,
+    EnvironmentConfig,
+    EnvironmentInfo,
+    StreamChunk,
+)
+from src.shared.logger import logger
+
+
+class SSHEnvironment(DevEnvironment):
+    """SSH-based development environment.
+
+    Connects to an existing remote machine (EC2, etc.) via SSH and
+    creates an isolated workspace directory. The remote machine's
+    existing tools (Jenkins, K8s, DBs) are naturally available.
+    """
+
+    def __init__(self) -> None:
+        self._conn: asyncssh.SSHClientConnection | None = None
+        self._work_dir: str = ""
+        self._environment_id: str = ""
+        self._host: str = ""
+        self._port: int = 22
+        self._username: str = ""
+        self._key_data: str = ""
+        self._key_path: str = ""
+
+    def configure(self, config: dict) -> None:
+        """Store connection config for provision/reconnect."""
+        self._host = config.get("host", "")
+        self._port = config.get("port", 22)
+        self._username = config.get("username", "ubuntu")
+        self._key_data = config.get("private_key", "")
+        self._key_path = config.get("private_key_path", "")
+
+    # --- Lifecycle ---
+
+    async def provision(self, config: EnvironmentConfig) -> EnvironmentInfo:
+        self.configure(config.config)
+
+        session_id = uuid.uuid4().hex[:12]
+        self._environment_id = f"ssh-{session_id}"
+        base_dir = config.config.get("workspace_base", f"/home/{self._username}/ticket-to-pr-workspaces")
+        self._work_dir = f"{base_dir}/{session_id}"
+
+        logger.info(
+            "Provisioning SSH environment",
+            host=self._host,
+            port=self._port,
+            environment_id=self._environment_id,
+        )
+
+        # Connect
+        self._conn = await self._ssh_connect()
+
+        # Create workspace directory
+        result = await self._conn.run(f"mkdir -p {self._work_dir}", check=True)
+
+        # Detect capabilities from available tools
+        capabilities = EnvironmentCapability()
+        cap_checks = {
+            "has_database_clients": "which psql mysql redis-cli 2>/dev/null",
+            "has_kubernetes": "which kubectl 2>/dev/null",
+            "has_browser": "which chromium google-chrome playwright 2>/dev/null",
+        }
+        for cap_name, check_cmd in cap_checks.items():
+            result = await self._conn.run(check_cmd)
+            if result.returncode == 0:
+                setattr(capabilities, cap_name, True)
+
+        logger.info("SSH environment provisioned", environment_id=self._environment_id)
+
+        return EnvironmentInfo(
+            environment_id=self._environment_id,
+            working_dir=self._work_dir,
+            capabilities=capabilities,
+            metadata={
+                "backend": "ssh",
+                "host": self._host,
+                "port": self._port,
+                "username": self._username,
+            },
+        )
+
+    async def reconnect(self, environment_id: str) -> None:
+        """Reconnect to an existing SSH environment.
+
+        Requires configure() to have been called first (via factory).
+        """
+        if not self._host:
+            raise RuntimeError(
+                "SSH reconnect requires connection config. "
+                "Call configure() or use get_environment() factory first."
+            )
+
+        self._conn = await self._ssh_connect()
+        self._environment_id = environment_id
+
+        # Reconstruct work_dir from environment_id (format: "ssh-{session_id}")
+        session_id = environment_id.removeprefix("ssh-")
+        base_dir = f"/home/{self._username}/ticket-to-pr-workspaces"
+        self._work_dir = f"{base_dir}/{session_id}"
+
+        # Verify workspace still exists
+        result = await self._conn.run(f"test -d {self._work_dir}")
+        if result.returncode != 0:
+            raise RuntimeError(f"SSH workspace not found: {self._work_dir}")
+
+        logger.info("Reconnected to SSH environment", environment_id=environment_id)
+
+    async def cleanup(self) -> None:
+        if self._conn:
+            try:
+                # Remove workspace directory and credential files
+                await self._conn.run(f"rm -rf {self._work_dir}")
+                logger.debug("SSH workspace cleaned up", work_dir=self._work_dir)
+            except Exception as e:
+                logger.warning(
+                    "Failed to clean up SSH workspace",
+                    error=str(e),
+                    work_dir=self._work_dir,
+                )
+            finally:
+                self._conn.close()
+                self._conn = None
+
+    # --- Workspace setup ---
+
+    async def setup_workspace(
+        self,
+        repos: list[tuple[str, str]],
+        git_user_name: str = "ticket-to-pr[bot]",
+        git_user_email: str = "ticket-to-pr[bot]@users.noreply.github.com",
+        git_token: str = "",
+        env_vars: dict[str, str] | None = None,
+    ) -> None:
+        if not self._conn:
+            raise RuntimeError("SSH not connected")
+
+        logger.info(
+            "Setting up SSH workspace",
+            work_dir=self._work_dir,
+            repo_count=len(repos),
+        )
+
+        # Configure git identity
+        await self._run(f'git config --global user.name "{git_user_name}"')
+        await self._run(f'git config --global user.email "{git_user_email}"')
+
+        # Set up credential helper
+        if git_token:
+            cred_script = f"{self._work_dir}/.git-credential-helper.sh"
+            await self._run(
+                f'echo \'#!/bin/sh\\necho "protocol=https\\nhost=github.com\\nusername=x-access-token\\npassword={git_token}"\' > {cred_script} && chmod 700 {cred_script}'
+            )
+            await self._run(f"git config --global credential.helper '{cred_script}'")
+            await self._run(f"echo '{git_token}' | gh auth login --with-token 2>/dev/null || true")
+
+        # Set env vars
+        if env_vars:
+            env_file = f"{self._work_dir}/.env.agent"
+            env_lines = "\n".join(f"export {k}={v}" for k, v in env_vars.items())
+            await self._run(f"echo '{env_lines}' > {env_file}")
+
+        # Clone repos
+        for repo_url, branch in repos:
+            repo_path = repo_url.rstrip("/").removesuffix(".git")
+            parts = repo_path.split("/")
+            subdir_name = f"{parts[-2]}--{parts[-1]}"
+            clone_target = f"{self._work_dir}/{subdir_name}"
+
+            result = await self._run(
+                f"git clone --depth 1 --branch {branch} {repo_url} {clone_target}"
+            )
+            if result.exit_code != 0:
+                raise RuntimeError(f"Failed to clone {repo_url}: {result.stderr}")
+
+            if git_token:
+                await self._run(f"cd {clone_target} && git fetch --unshallow 2>/dev/null || true")
+
+            logger.info("Repo cloned into SSH workspace", subdir=subdir_name)
+
+    # --- Execution ---
+
+    async def run_command(self, cmd: str, timeout: int = 300) -> CommandResult:
+        return await self._run(cmd, timeout=timeout)
+
+    async def run_command_streaming(
+        self, cmd: str, timeout: int = 1800
+    ) -> AsyncIterator[StreamChunk]:
+        if not self._conn:
+            raise RuntimeError("SSH not connected")
+
+        process = await self._conn.create_process(
+            f"cd {self._work_dir} && {cmd}",
+            stderr=asyncssh.PIPE,
+        )
+
+        async for line in process.stdout:
+            yield StreamChunk(
+                text=line,
+                stream="stdout",
+                timestamp=time.time(),
+            )
+
+        async for line in process.stderr:
+            yield StreamChunk(
+                text=line,
+                stream="stderr",
+                timestamp=time.time(),
+            )
+
+        await process.wait()
+
+    # --- File operations ---
+
+    async def read_file(self, path: str) -> str:
+        result = await self._run(f"cat {self._work_dir}/{path}")
+        if result.exit_code != 0:
+            raise FileNotFoundError(f"File not found: {path}")
+        return result.stdout
+
+    async def write_file(self, path: str, content: str) -> None:
+        import base64
+        encoded = base64.b64encode(content.encode()).decode()
+        full_path = f"{self._work_dir}/{path}"
+        await self._run(f"mkdir -p $(dirname {full_path})")
+        await self._run(f"echo '{encoded}' | base64 -d > {full_path}")
+
+    # --- Health ---
+
+    async def heartbeat(self) -> bool:
+        if not self._conn:
+            return False
+        try:
+            result = await self._conn.run("echo ok", timeout=10)
+            return result.returncode == 0
+        except Exception:
+            return False
+
+    @property
+    def working_dir(self) -> str:
+        return self._work_dir
+
+    # --- Internal ---
+
+    async def _ssh_connect(self) -> asyncssh.SSHClientConnection:
+        """Open an SSH connection using the best available auth method."""
+        connect_kwargs: dict = {
+            "host": self._host,
+            "port": self._port,
+            "username": self._username,
+            "known_hosts": None,
+        }
+
+        if self._key_data:
+            # Raw key content provided (e.g. from encrypted DB credential)
+            connect_kwargs["client_keys"] = [asyncssh.import_private_key(self._key_data)]
+        elif self._key_path:
+            # Key file path provided
+            connect_kwargs["client_keys"] = [self._key_path]
+        # else: let asyncssh auto-discover keys from ~/.ssh/
+
+        return await asyncssh.connect(**connect_kwargs)
+
+    async def _run(self, cmd: str, timeout: int = 300) -> CommandResult:
+        if not self._conn:
+            raise RuntimeError("SSH not connected")
+
+        try:
+            result = await self._conn.run(
+                f"cd {self._work_dir} && {cmd}",
+                timeout=timeout,
+            )
+            return CommandResult(
+                stdout=result.stdout or "",
+                stderr=result.stderr or "",
+                exit_code=result.returncode or 0,
+            )
+        except asyncssh.TimeoutError:
+            return CommandResult(stdout="", stderr="Command timed out", exit_code=124)

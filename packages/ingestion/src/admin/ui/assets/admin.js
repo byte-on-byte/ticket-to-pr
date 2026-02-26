@@ -607,4 +607,270 @@ document.addEventListener("alpine:init", () => {
       if (this.pollTimer) clearInterval(this.pollTimer);
     },
   }));
+
+  // --- Environments Panel ---
+  Alpine.data("environmentsPanel", () => ({
+    environments: [],
+    error: null,
+    newBackend: "local",
+    newName: "",
+    newIsDefault: false,
+    _autoNamed: true,
+
+    // Backend-specific config fields
+    sshHost: "",
+    sshPort: "22",
+    sshUsername: "ubuntu",
+    sshPrivateKey: "",
+    dockerImage: "",
+    dockerMemory: "",
+    e2bApiKey: "",
+    e2bTemplate: "",
+    e2bTimeout: "",
+
+    // Editing state
+    editingId: null,
+    editName: "",
+    editConfig: {},
+    editIsDefault: false,
+
+    // Test connectivity
+    testingId: null,
+    testResult: null,
+
+    async init() {
+      await this.loadEnvironments();
+      this.$watch("newBackend", () => this.autoName());
+    },
+
+    autoName() {
+      if (!this._autoNamed) return;
+      const names = { local: "Local Dev", docker: "Docker Dev", ssh: "SSH Remote", e2b: "E2B Cloud" };
+      this.newName = names[this.newBackend] || this.newBackend;
+    },
+
+    onNameInput() {
+      this._autoNamed = false;
+    },
+
+    resetForm() {
+      this.newBackend = "local";
+      this.newName = "";
+      this.newIsDefault = false;
+      this._autoNamed = true;
+      this.sshHost = "";
+      this.sshPort = "22";
+      this.sshUsername = "ubuntu";
+      this.sshPrivateKey = "";
+      this.dockerImage = "";
+      this.dockerMemory = "";
+      this.e2bApiKey = "";
+      this.e2bTemplate = "";
+      this.e2bTimeout = "";
+      this.autoName();
+    },
+
+    buildConfig() {
+      switch (this.newBackend) {
+        case "ssh": {
+          const cfg = { host: this.sshHost };
+          if (this.sshPort && this.sshPort !== "22") cfg.port = parseInt(this.sshPort, 10);
+          if (this.sshUsername) cfg.username = this.sshUsername;
+          if (this.sshPrivateKey) cfg.private_key = this.sshPrivateKey;
+          return cfg;
+        }
+        case "docker": {
+          const cfg = {};
+          if (this.dockerImage) cfg.image = this.dockerImage;
+          if (this.dockerMemory) cfg.memory_mb = parseInt(this.dockerMemory, 10);
+          return cfg;
+        }
+        case "e2b": {
+          const cfg = { api_key: this.e2bApiKey };
+          if (this.e2bTemplate) cfg.template_id = this.e2bTemplate;
+          if (this.e2bTimeout) cfg.timeout_seconds = parseInt(this.e2bTimeout, 10);
+          return cfg;
+        }
+        default:
+          return {};
+      }
+    },
+
+    validateForm() {
+      if (!this.newName) return "Name is required";
+      if (this.newBackend === "ssh" && !this.sshHost) return "SSH host is required";
+      if (this.newBackend === "e2b" && !this.e2bApiKey) return "E2B API key is required";
+      return null;
+    },
+
+    configSummary(env) {
+      const cfg = env.config || {};
+      switch (env.backend) {
+        case "ssh": {
+          const user = cfg.username || "ubuntu";
+          const port = cfg.port && cfg.port !== 22 ? `:${cfg.port}` : "";
+          return cfg.host ? `${user}@${cfg.host}${port}` : "";
+        }
+        case "docker":
+          return cfg.image || "";
+        case "e2b": {
+          const parts = [];
+          if (cfg.template_id) parts.push(`template: ${cfg.template_id}`);
+          if (cfg.timeout_seconds) parts.push(`timeout: ${cfg.timeout_seconds}s`);
+          return parts.join(", ") || (cfg.api_key ? "configured" : "");
+        }
+        case "local":
+          return "local filesystem";
+        default:
+          return "";
+      }
+    },
+
+    async loadEnvironments() {
+      try {
+        const res = await fetch("/api/admin/environments");
+        if (res.ok) {
+          this.environments = await res.json();
+        }
+      } catch (e) {
+        this.error = "Failed to load environments";
+      }
+    },
+
+    async createEnv() {
+      const validationError = this.validateForm();
+      if (validationError) {
+        this.error = validationError;
+        return;
+      }
+      this.error = null;
+      try {
+        const res = await fetch("/api/admin/environments", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            backend: this.newBackend,
+            name: this.newName,
+            isDefault: this.newIsDefault,
+            config: this.buildConfig(),
+          }),
+        });
+        if (res.ok) {
+          this.resetForm();
+          await this.loadEnvironments();
+        } else {
+          const data = await res.json();
+          this.error = data.error || "Failed to create environment";
+        }
+      } catch {
+        this.error = "Network error";
+      }
+    },
+
+    async deleteEnv(id) {
+      if (!confirm("Delete this environment config?")) return;
+      try {
+        await fetch(`/api/admin/environments/${id}`, { method: "DELETE" });
+        await this.loadEnvironments();
+      } catch {
+        this.error = "Failed to delete environment";
+      }
+    },
+
+    startEdit(env) {
+      this.editingId = env.id;
+      this.editName = env.name;
+      this.editConfig = JSON.parse(JSON.stringify(env.config || {}));
+      this.editIsDefault = env.isDefault;
+    },
+
+    cancelEdit() {
+      this.editingId = null;
+      this.editName = "";
+      this.editConfig = {};
+      this.editIsDefault = false;
+    },
+
+    async saveEdit() {
+      try {
+        const res = await fetch(`/api/admin/environments/${this.editingId}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: this.editName,
+            config: this.editConfig,
+            isDefault: this.editIsDefault,
+          }),
+        });
+        if (res.ok) {
+          this.cancelEdit();
+          await this.loadEnvironments();
+        } else {
+          const data = await res.json();
+          this.error = data.error || "Failed to update environment";
+        }
+      } catch {
+        this.error = "Network error";
+      }
+    },
+
+    async testConnection(id) {
+      this.testingId = id;
+      this.testResult = null;
+      try {
+        const res = await fetch(`/api/admin/environments/${id}/test`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+        });
+        this.testResult = await res.json();
+      } catch {
+        this.testResult = { ok: false, message: "Network error" };
+      } finally {
+        this.testingId = null;
+      }
+    },
+
+    iconForBackend(backend) {
+      const icons = { local: "💻", docker: "🐳", ssh: "🔑", e2b: "☁️" };
+      return icons[backend] || "⚙️";
+    },
+  }));
+
+  // --- Sessions Panel ---
+  Alpine.data("sessionsPanel", () => ({
+    sessions: [],
+    error: null,
+
+    async init() {
+      await this.loadSessions();
+    },
+
+    async loadSessions() {
+      try {
+        const res = await fetch("/api/admin/sessions?limit=20");
+        if (res.ok) {
+          this.sessions = await res.json();
+        }
+      } catch (e) {
+        this.error = "Failed to load sessions";
+      }
+    },
+
+    async cancelSession(id) {
+      if (!confirm("Cancel this session?")) return;
+      try {
+        const res = await fetch(`/api/admin/sessions/${id}/cancel`, {
+          method: "POST",
+        });
+        if (res.ok) {
+          await this.loadSessions();
+        } else {
+          const data = await res.json();
+          this.error = data.error || "Failed to cancel session";
+        }
+      } catch {
+        this.error = "Network error";
+      }
+    },
+  }));
 });

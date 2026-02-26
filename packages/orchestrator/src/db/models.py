@@ -166,3 +166,48 @@ class SourceConnection(Base):
     updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     tenant = relationship("Tenant", back_populates="source_connections")
+
+
+class EnvironmentConfig(Base):
+    __tablename__ = "environment_configs"
+    __table_args__ = (
+        Index("environment_configs_tenant_idx", "tenant_id"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id = Column(String(255), ForeignKey("tenants.tenant_id"), nullable=False)
+    backend = Column(String(50), nullable=False)  # local, docker, ssh, e2b
+    name = Column(String(255), nullable=False)
+    config = Column(JSONB, nullable=False, default=dict)
+    capabilities = Column(ARRAY(Text), nullable=False, default=list)
+    is_default = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class AgentSession(Base):
+    __tablename__ = "agent_sessions"
+    __table_args__ = (
+        Index("agent_sessions_ticket_idx", "ticket_id"),
+        Index("agent_sessions_tenant_idx", "tenant_id"),
+        Index("agent_sessions_status_idx", "status"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    ticket_id = Column(String(255), nullable=False)
+    tenant_id = Column(String(255), ForeignKey("tenants.tenant_id"), nullable=False)
+    environment_config_id = Column(UUID(as_uuid=True), ForeignKey("environment_configs.id"), nullable=True)
+    environment_id = Column(String(255), nullable=True)  # backend-specific ID
+    status = Column(String(50), nullable=False, default="provisioning")
+    agent_backend = Column(String(50), nullable=True)  # codex, claude_code, opencode
+    prompt = Column(Text, nullable=True)
+    pending_question = Column(Text, nullable=True)
+    resume_count = Column(Integer, nullable=False, default=0)
+    started_at = Column(DateTime(timezone=True), nullable=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    heartbeat_at = Column(DateTime(timezone=True), nullable=True)
+    timeout_seconds = Column(Integer, nullable=False, default=1800)
+    progress_key = Column(String(255), nullable=True)  # Redis pub/sub channel
+    result = Column(JSONB, nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)

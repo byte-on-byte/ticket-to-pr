@@ -1,8 +1,9 @@
 import asyncio
 import signal
+from datetime import datetime, timezone
 
 import redis.asyncio as aioredis
-from bullmq import Worker
+from bullmq import Queue, Worker
 
 from src.config import settings
 from src.shared.logger import logger
@@ -11,17 +12,30 @@ from src.pipeline.types import PipelineContext
 from src.stages.triage import TriageStage
 from src.stages.repo_resolver import RepoResolverStage
 from src.stages.context_assembly import ContextAssemblyStage
-from src.stages.coding import CodingStage
-from src.stages.validation import ValidationStage
+from src.stages.environment_setup import EnvironmentSetupStage
+from src.stages.agent_launch import AgentLaunchStage
+from src.workers.agent_worker import process_agent_execute, process_agent_resume
+from src.sessions.monitor import monitor_loop
 
 
-def build_pipeline() -> PipelineRunner:
+def build_pre_coding_pipeline() -> PipelineRunner:
+    """Build the pre-coding pipeline that prepares everything for the agent worker.
+
+    This pipeline:
+    1. Triages the ticket
+    2. Resolves target repos
+    3. Provisions environment + clones repos
+    4. Assembles context (README, file structure)
+    5. Builds the agent prompt + resolves credentials
+
+    The actual agent execution happens in the agent worker (agent.execute queue).
+    """
     stages = [
         TriageStage(),
         RepoResolverStage(),
+        EnvironmentSetupStage(),
         ContextAssemblyStage(),
-        CodingStage(),
-        ValidationStage(),
+        AgentLaunchStage(),
     ]
     return PipelineRunner(stages)
 
@@ -44,7 +58,8 @@ async def acquire_thread_lock(
     return False
 
 
-async def process_job(job, token):
+async def process_ticket_job(job, token):
+    """Process a ticket.created job — run pre-coding pipeline then enqueue agent.execute."""
     log = logger.bind(job_id=job.id)
     log.info("Processing ticket", ticket_id=job.data.get("ticket", {}).get("id"))
 
@@ -72,54 +87,68 @@ async def process_job(job, token):
                 raise RuntimeError(f"Failed to acquire thread lock after 300s: {lock_key}")
             log.info("Thread lock acquired", lock_key=lock_key)
 
-        pipeline = build_pipeline()
+        # Run pre-coding pipeline (triage → repo resolve → env setup → context → agent launch)
+        pipeline = build_pre_coding_pipeline()
         ctx = await pipeline.run(ctx)
 
-        # Build result payload
-        result = ctx.to_result()
+        if ctx.error:
+            # Pipeline failed before agent execution
+            result = ctx.to_result()
+            await _publish_result(result)
+            return result
 
-        # Push result to agent.result queue
-        from bullmq import Queue
+        # Enqueue agent.execute job for the agent worker
+        agent_execute_payload = {
+            "sessionId": ctx.session_id,
+            "ticketId": ctx.ticket_id,
+            "tenantId": ctx.tenant_id,
+            "prompt": ctx.agent_prompt,
+            "agentBackend": ctx.agent_backend,
+            "agentCredentials": ctx.agent_credentials,
+            "environmentBackend": ctx.environment_config.backend.value if ctx.environment_config else "local",
+            "environmentConfig": ctx.environment_config.config if ctx.environment_config else {},
+            "environmentMetadata": ctx.environment_info.metadata if ctx.environment_info else {},
+            "environmentId": ctx.environment_info.environment_id if ctx.environment_info else "",
+            "targetRepos": ctx.target_repos,
+            "branchName": ctx.branch_name,
+            "classification": ctx.classification.value,
+            "classificationConfidence": ctx.classification_confidence,
+            "replyMetadata": ctx.reply_metadata,
+            "isFollowUp": ctx.is_follow_up,
+            "previousPrUrl": ctx.previous_pr_url,
+            "previousPrNumber": ctx.previous_pr_number,
+            "timeoutSeconds": ctx.timeout_seconds,
+        }
 
-        result_queue = Queue(
-            "agent.result",
+        execute_queue = Queue(
+            "agent.execute",
             {"connection": {"host": settings.redis_host, "port": settings.redis_port}},
         )
-        await result_queue.add("result", result)
-        await result_queue.close()
+        await execute_queue.add("execute", agent_execute_payload)
+        await execute_queue.close()
 
         log.info(
-            "Ticket processed",
-            ticket_id=ticket_data["id"],
-            status=result["status"],
-            classification=result.get("classification"),
+            "Agent execute job enqueued",
+            session_id=ctx.session_id,
+            backend=ctx.agent_backend,
         )
 
-        return result
+        return {"status": "enqueued", "sessionId": ctx.session_id}
 
     except Exception as e:
-        log.error("Pipeline failed", error=str(e))
+        log.error("Pre-coding pipeline failed", error=str(e))
 
         # Push failure result
-        from bullmq import Queue
-
-        result_queue = Queue(
-            "agent.result",
-            {"connection": {"host": settings.redis_host, "port": settings.redis_port}},
-        )
-        await result_queue.add(
-            "result",
-            {
-                "ticketId": job.data["ticket"]["id"],
-                "tenantId": job.data["tenantId"],
-                "status": "failed",
-                "classification": "unknown",
-                "failureReason": str(e),
-                "replyMetadata": job.data["ticket"].get("replyMetadata"),
-                "completedAt": __import__("datetime").datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
-            },
-        )
-        await result_queue.close()
+        failure_payload = {
+            "ticketId": job.data["ticket"]["id"],
+            "tenantId": job.data["tenantId"],
+            "status": "failed",
+            "classification": "unknown",
+            "failureReason": str(e),
+            "replyMetadata": job.data["ticket"].get("replyMetadata"),
+            "completedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+        }
+        await _publish_result(failure_payload)
         raise
     finally:
         # Release thread lock
@@ -132,14 +161,52 @@ async def process_job(job, token):
             await redis_client.aclose()
 
 
-async def main():
-    logger.info("Starting orchestrator worker")
-
-    worker = Worker(
-        "ticket.created",
-        process_job,
+async def _publish_result(payload: dict) -> None:
+    """Publish result to agent.result queue."""
+    result_queue = Queue(
+        "agent.result",
         {"connection": {"host": settings.redis_host, "port": settings.redis_port}},
     )
+    await result_queue.add("result", payload)
+    await result_queue.close()
+
+
+async def main():
+    logger.info("Starting orchestrator workers")
+
+    connection_opts = {"host": settings.redis_host, "port": settings.redis_port}
+
+    # Pre-coding worker: handles ticket.created (fast, sync)
+    ticket_worker = Worker(
+        "ticket.created",
+        process_ticket_job,
+        {"connection": connection_opts},
+    )
+
+    # Agent worker: handles agent.execute (long timeout, low concurrency)
+    agent_worker = Worker(
+        "agent.execute",
+        process_agent_execute,
+        {
+            "connection": connection_opts,
+            "lockDuration": 3600000,  # 1 hour lock
+            "concurrency": 3,
+        },
+    )
+
+    # Resume worker: handles agent.resume (same config as agent worker)
+    resume_worker = Worker(
+        "agent.resume",
+        process_agent_resume,
+        {
+            "connection": connection_opts,
+            "lockDuration": 3600000,
+            "concurrency": 3,
+        },
+    )
+
+    # Start session monitor in background
+    monitor_task = asyncio.create_task(monitor_loop())
 
     stop_event = asyncio.Event()
 
@@ -151,12 +218,18 @@ async def main():
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, handle_signal, sig)
 
-    logger.info("Worker started, waiting for jobs")
+    logger.info(
+        "Workers started",
+        queues=["ticket.created", "agent.execute", "agent.resume"],
+    )
     await stop_event.wait()
 
-    logger.info("Closing worker")
-    await worker.close()
-    logger.info("Worker stopped")
+    logger.info("Closing workers")
+    monitor_task.cancel()
+    await ticket_worker.close()
+    await agent_worker.close()
+    await resume_worker.close()
+    logger.info("Workers stopped")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,6 @@
 import { eq } from "drizzle-orm";
+import { select } from "@inquirer/prompts";
+import chalk from "chalk";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Config } from "../config.js";
 import type { IntegrationId } from "../integrations/types.js";
@@ -11,11 +13,8 @@ import type { CodexProvider } from "../integrations/codex/provider.js";
 import type { ClaudeCodeProvider } from "../integrations/claude-code/provider.js";
 import type { OpenCodeProvider } from "../integrations/opencode/provider.js";
 import {
-  selectIntegrations,
   askTenantId,
   askBaseUrl,
-  askEncryptionKey,
-  askDatabaseUrl,
 } from "./prompts.js";
 import { banner, success, error, info, summary, type IntegrationSummaryItem } from "./ui.js";
 import { runGitHubFlow } from "./flows/github.js";
@@ -24,10 +23,24 @@ import { runGChatFlow } from "./flows/gchat.js";
 import { runCodexFlow } from "./flows/codex.js";
 import { runClaudeCodeFlow } from "./flows/claude-code.js";
 import { runOpenCodeFlow } from "./flows/opencode.js";
-import { tenants } from "../db/schema.js";
+import { runEnvironmentFlow } from "./flows/environment.js";
+import { tenants, environmentConfigs } from "../db/schema.js";
 
 export interface SetupOptions {
   nonInteractive?: boolean;
+}
+
+type MenuChoice =
+  | "github"
+  | "zendesk"
+  | "gchat"
+  | "coding_agent"
+  | "environment"
+  | "done";
+
+interface MenuItemStatus {
+  configured: boolean;
+  detail?: string;
 }
 
 export async function runSetup(
@@ -47,39 +60,60 @@ export async function runSetup(
   const tenantId = await askTenantId();
   const baseUrl = await askBaseUrl(config.PORT);
 
-  // Select which integrations to configure
-  const selected = await selectIntegrations();
+  // Track what's been configured
+  const configured: Record<string, MenuItemStatus> = {};
 
-  // Track results for summary
-  const results: IntegrationSummaryItem[] = [];
+  // Menu loop — configure one thing at a time, return to menu
+  let firstLoop = true;
+  while (true) {
+    const message = firstLoop
+      ? "What would you like to configure?"
+      : "What would you like to configure next?";
+    firstLoop = false;
 
-  // Run each selected flow
-  for (const integrationId of (["github", "zendesk", "gchat"] as IntegrationId[])) {
-    if (!selected.includes(integrationId)) {
-      const provider = registry.get(integrationId);
-      results.push({
-        id: integrationId,
-        name: provider?.manifest.name ?? integrationId,
-        status: "not_configured",
-      });
-      continue;
-    }
+    const choice = await select<MenuChoice>({
+      message,
+      choices: [
+        {
+          name: formatMenuItem("GitHub", "Create a GitHub App for PR creation", configured.github),
+          value: "github" as MenuChoice,
+        },
+        {
+          name: formatMenuItem("Zendesk", "Connect Zendesk for ticket ingestion", configured.zendesk),
+          value: "zendesk" as MenuChoice,
+        },
+        {
+          name: formatMenuItem("Google Chat", "Connect Google Chat for ticket ingestion", configured.gchat),
+          value: "gchat" as MenuChoice,
+        },
+        {
+          name: formatMenuItem("Coding Agent", "Select and configure a coding agent", configured.coding_agent),
+          value: "coding_agent" as MenuChoice,
+        },
+        {
+          name: formatMenuItem("Dev Environment", "Configure where the agent runs", configured.environment),
+          value: "environment" as MenuChoice,
+        },
+        {
+          name: chalk.dim("─── Finish setup"),
+          value: "done" as MenuChoice,
+        },
+      ],
+    });
 
-    switch (integrationId) {
+    if (choice === "done") break;
+
+    switch (choice) {
       case "github": {
         const provider = registry.get("github") as GitHubProvider | undefined;
         if (!provider) {
           error("GitHub provider not found");
-          results.push({ id: "github", name: "GitHub", status: "error" });
           break;
         }
         const result = await runGitHubFlow(provider, credentialResolver, tenantId, baseUrl);
-        results.push({
-          id: "github",
-          name: "GitHub",
-          status: result.configured ? "configured" : "error",
-          detail: result.appId ? `App ID: ${result.appId}` : undefined,
-        });
+        if (result.configured) {
+          configured.github = { configured: true, detail: result.appId ? `App ID: ${result.appId}` : undefined };
+        }
         break;
       }
 
@@ -87,16 +121,12 @@ export async function runSetup(
         const provider = registry.get("zendesk") as ZendeskProvider | undefined;
         if (!provider) {
           error("Zendesk provider not found");
-          results.push({ id: "zendesk", name: "Zendesk", status: "error" });
           break;
         }
         const result = await runZendeskFlow(provider, credentialResolver, tenantId, baseUrl);
-        results.push({
-          id: "zendesk",
-          name: "Zendesk",
-          status: result.configured ? "configured" : "error",
-          detail: result.subdomain ? `${result.subdomain}.zendesk.com` : undefined,
-        });
+        if (result.configured) {
+          configured.zendesk = { configured: true, detail: result.subdomain ? `${result.subdomain}.zendesk.com` : undefined };
+        }
         break;
       }
 
@@ -104,95 +134,120 @@ export async function runSetup(
         const provider = registry.get("gchat") as GChatProvider | undefined;
         if (!provider) {
           error("Google Chat provider not found");
-          results.push({ id: "gchat", name: "Google Chat", status: "error" });
           break;
         }
-        const result = await runGChatFlow(
-          provider,
-          credentialResolver,
-          config,
-          tenantId,
-          baseUrl,
-        );
-        results.push({
-          id: "gchat",
-          name: "Google Chat",
-          status: result.configured ? "configured" : "error",
-          detail: result.projectId ? `project: ${result.projectId}` : undefined,
+        const result = await runGChatFlow(provider, credentialResolver, config, tenantId, baseUrl);
+        if (result.configured) {
+          configured.gchat = { configured: true, detail: result.projectId ? `project: ${result.projectId}` : undefined };
+        }
+        break;
+      }
+
+      case "coding_agent": {
+        const agentChoice = await select<"codex" | "claude_code" | "opencode">({
+          message: "Which coding agent?",
+          choices: [
+            { name: "Codex (OpenAI)", value: "codex" },
+            { name: "Claude Code (Anthropic)", value: "claude_code" },
+            { name: "OpenCode", value: "opencode" },
+          ],
         });
+
+        let agentResult = { configured: false };
+
+        switch (agentChoice) {
+          case "codex": {
+            const provider = registry.get("codex") as CodexProvider | undefined;
+            if (provider) {
+              agentResult = await runCodexFlow(provider, credentialResolver, tenantId);
+            } else {
+              error("Codex provider not found");
+            }
+            break;
+          }
+          case "claude_code": {
+            const provider = registry.get("claude_code") as ClaudeCodeProvider | undefined;
+            if (provider) {
+              agentResult = await runClaudeCodeFlow(provider, credentialResolver, tenantId);
+            } else {
+              error("Claude Code provider not found");
+            }
+            break;
+          }
+          case "opencode": {
+            const provider = registry.get("opencode") as OpenCodeProvider | undefined;
+            if (provider) {
+              agentResult = await runOpenCodeFlow(provider, credentialResolver, tenantId);
+            } else {
+              error("OpenCode provider not found");
+            }
+            break;
+          }
+        }
+
+        if (agentResult.configured) {
+          await db
+            .update(tenants)
+            .set({ activeCodingAgent: agentChoice, updatedAt: new Date() })
+            .where(eq(tenants.tenantId, tenantId));
+
+          const agentName = registry.get(agentChoice as IntegrationId)?.manifest.name ?? agentChoice;
+          configured.coding_agent = { configured: true, detail: agentName };
+        }
+        break;
+      }
+
+      case "environment": {
+        const envResult = await runEnvironmentFlow(db, tenantId);
+        if (envResult.configured) {
+          configured.environment = {
+            configured: true,
+            detail: envResult.backend ? `${envResult.name} (${envResult.backend})` : undefined,
+          };
+        }
         break;
       }
     }
   }
 
-  // Coding agent selection
-  const { select } = await import("@inquirer/prompts");
-  const codingAgent = await select<"codex" | "claude_code" | "opencode" | "skip">({
-    message: "Select a coding agent:",
-    choices: [
-      { name: "Codex (OpenAI)", value: "codex" },
-      { name: "Claude Code (Anthropic)", value: "claude_code" },
-      { name: "OpenCode", value: "opencode" },
-      { name: "Skip for now", value: "skip" },
-    ],
-  });
+  // Build summary
+  const results: IntegrationSummaryItem[] = [
+    { id: "github", name: "GitHub", status: configured.github?.configured ? "configured" : "not_configured", detail: configured.github?.detail },
+    { id: "zendesk", name: "Zendesk", status: configured.zendesk?.configured ? "configured" : "not_configured", detail: configured.zendesk?.detail },
+    { id: "gchat", name: "Google Chat", status: configured.gchat?.configured ? "configured" : "not_configured", detail: configured.gchat?.detail },
+  ];
 
-  if (codingAgent !== "skip") {
-    let agentResult = { configured: false };
-
-    switch (codingAgent) {
-      case "codex": {
-        const provider = registry.get("codex") as CodexProvider | undefined;
-        if (provider) {
-          agentResult = await runCodexFlow(provider, credentialResolver, tenantId);
-        } else {
-          error("Codex provider not found");
-        }
-        break;
-      }
-      case "claude_code": {
-        const provider = registry.get("claude_code") as ClaudeCodeProvider | undefined;
-        if (provider) {
-          agentResult = await runClaudeCodeFlow(provider, credentialResolver, tenantId);
-        } else {
-          error("Claude Code provider not found");
-        }
-        break;
-      }
-      case "opencode": {
-        const provider = registry.get("opencode") as OpenCodeProvider | undefined;
-        if (provider) {
-          agentResult = await runOpenCodeFlow(provider, credentialResolver, tenantId);
-        } else {
-          error("OpenCode provider not found");
-        }
-        break;
-      }
-    }
-
-    if (agentResult.configured) {
-      // Set as active coding agent on tenant
-      await db
-        .update(tenants)
-        .set({ activeCodingAgent: codingAgent, updatedAt: new Date() })
-        .where(eq(tenants.tenantId, tenantId));
-
-      results.push({
-        id: codingAgent as IntegrationId,
-        name: registry.get(codingAgent as IntegrationId)?.manifest.name ?? codingAgent,
-        status: "configured",
-        detail: "Active coding agent",
-      });
-    } else {
-      results.push({
-        id: codingAgent as IntegrationId,
-        name: registry.get(codingAgent as IntegrationId)?.manifest.name ?? codingAgent,
-        status: "error",
-      });
-    }
+  if (configured.coding_agent) {
+    results.push({
+      id: "codex" as IntegrationId, // placeholder
+      name: "Coding Agent",
+      status: "configured",
+      detail: configured.coding_agent.detail,
+    });
+  }
+  if (configured.environment) {
+    results.push({
+      id: "codex" as IntegrationId, // placeholder
+      name: "Dev Environment",
+      status: "configured",
+      detail: configured.environment.detail,
+    });
   }
 
   summary(results, baseUrl);
+}
+
+function formatMenuItem(
+  name: string,
+  description: string,
+  status?: MenuItemStatus,
+): string {
+  const label = name.padEnd(16);
+  if (status?.configured) {
+    const detail = status.detail ? ` (${status.detail})` : "";
+    return `${label}${chalk.green("✔")} configured${chalk.gray(detail)}`;
+  }
+  return `${label}${chalk.gray(`— ${description}`)}`;
 }
 
 /**
@@ -322,6 +377,84 @@ async function runNonInteractiveSetup(
     } else {
       error(`CODING_AGENT=${codingAgentEnv} but no API key found in environment`);
       results.push({ id: agent.id, name: agent.name, status: "error" });
+    }
+  }
+
+  // Environment (non-interactive)
+  const envBackend = config.DEFAULT_ENVIRONMENT_BACKEND;
+  if (envBackend) {
+    const validBackends = ["local", "docker", "ssh", "e2b"];
+    if (!validBackends.includes(envBackend)) {
+      error(`Invalid DEFAULT_ENVIRONMENT_BACKEND: ${envBackend}`);
+    } else {
+      const envConfig: Record<string, unknown> = {};
+      const nameMap: Record<string, string> = {
+        local: "Local Dev",
+        docker: "Docker Dev",
+        ssh: "SSH Remote",
+        e2b: "E2B Cloud",
+      };
+
+      if (envBackend === "ssh") {
+        if (!config.SSH_HOST) {
+          error("SSH backend requires SSH_HOST");
+        } else {
+          envConfig.host = config.SSH_HOST;
+          if (config.SSH_PORT) envConfig.port = config.SSH_PORT;
+          if (config.SSH_USERNAME) envConfig.username = config.SSH_USERNAME;
+          if (config.SSH_PRIVATE_KEY_PATH) {
+            const { readFile } = await import("node:fs/promises");
+            try {
+              envConfig.private_key = await readFile(config.SSH_PRIVATE_KEY_PATH, "utf-8");
+            } catch {
+              error(`Could not read SSH key from ${config.SSH_PRIVATE_KEY_PATH}`);
+            }
+          }
+        }
+      } else if (envBackend === "e2b") {
+        if (!config.E2B_API_KEY) {
+          error("E2B backend requires E2B_API_KEY");
+        } else {
+          envConfig.api_key = config.E2B_API_KEY;
+          if (config.E2B_TEMPLATE_ID) envConfig.template_id = config.E2B_TEMPLATE_ID;
+        }
+      } else if (envBackend === "docker") {
+        if (config.DOCKER_IMAGE) envConfig.image = config.DOCKER_IMAGE;
+        if (config.DOCKER_MEMORY_MB) envConfig.memory_mb = config.DOCKER_MEMORY_MB;
+      }
+
+      // Only insert if we didn't hit a required-field error
+      const hasRequiredFields =
+        envBackend === "ssh" ? !!envConfig.host :
+        envBackend === "e2b" ? !!envConfig.api_key :
+        true;
+
+      if (hasRequiredFields) {
+        // Unset existing defaults
+        const existing = await _db
+          .select()
+          .from(environmentConfigs)
+          .where(eq(environmentConfigs.tenantId, tenantId));
+        for (const cfg of existing) {
+          if (cfg.isDefault) {
+            await _db
+              .update(environmentConfigs)
+              .set({ isDefault: false, updatedAt: new Date() })
+              .where(eq(environmentConfigs.id, cfg.id));
+          }
+        }
+
+        await _db.insert(environmentConfigs).values({
+          tenantId,
+          backend: envBackend,
+          name: nameMap[envBackend] || envBackend,
+          config: envConfig,
+          capabilities: [],
+          isDefault: true,
+        });
+        success(`${nameMap[envBackend]} environment configured as default`);
+        results.push({ id: "github" as IntegrationId, name: "Dev Environment", status: "configured", detail: `${nameMap[envBackend]} (${envBackend})` });
+      }
     }
   }
 

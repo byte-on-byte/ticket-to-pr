@@ -4,7 +4,7 @@
   "title": "AgentResult",
   "description": "Payload sent from orchestrator to ingestion via agent.result queue",
   "type": "object",
-  "required": ["ticketId", "tenantId", "status", "classification", "completedAt"],
+  "required": ["ticketId", "tenantId", "status"],
   "properties": {
     "ticketId": {
       "type": "string",
@@ -17,7 +17,7 @@
     },
     "status": {
       "type": "string",
-      "enum": ["resolved", "pr_created", "pr_updated", "failed", "needs_human"],
+      "enum": ["resolved", "answered", "pr_created", "pr_updated", "failed", "needs_human", "needs_input"],
       "description": "Outcome status"
     },
     "classification": {
@@ -40,7 +40,7 @@
       "additionalProperties": {
         "type": "string"
       },
-      "description": "Git diffs keyed by repo name (owner/repo)"
+      "description": "Git diffs keyed by repo name (legacy diff-return model)"
     },
     "filesChanged": {
       "type": "object",
@@ -59,7 +59,7 @@
           }
         }
       },
-      "description": "Files changed by the agent, keyed by repo name"
+      "description": "Files changed (legacy diff-return model)"
     },
     "targetRepos": {
       "type": "array",
@@ -72,11 +72,11 @@
     },
     "prTitle": {
       "type": "string",
-      "description": "Generated PR title"
+      "description": "Generated PR title (legacy model)"
     },
     "prBody": {
       "type": "string",
-      "description": "Generated PR body"
+      "description": "Generated PR body (legacy model)"
     },
     "failureReason": {
       "type": "string",
@@ -118,6 +118,71 @@
     "previousPrNumber": {
       "type": "integer",
       "description": "Number of the existing PR being updated"
+    },
+    "agentCreatedPr": {
+      "type": "boolean",
+      "description": "True if the agent created the PR directly (agent-push model)"
+    },
+    "prUrl": {
+      "type": "string",
+      "description": "PR URL (set by agent-push model or by output dispatch)"
+    },
+    "prUrls": {
+      "type": "object",
+      "additionalProperties": { "type": "string" },
+      "description": "Multi-repo PR URLs keyed by repo name"
+    },
+    "prNumbers": {
+      "type": "object",
+      "additionalProperties": { "type": "integer" },
+      "description": "Multi-repo PR numbers keyed by repo name"
+    },
+    "commits": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "sha": { "type": "string" },
+            "message": { "type": "string" },
+            "author": { "type": "string" }
+          }
+        }
+      },
+      "description": "Commits per repo (agent-push model)"
+    },
+    "filesChangedSummary": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "path": { "type": "string" },
+            "status": { "type": "string" }
+          }
+        }
+      },
+      "description": "Files changed summary per repo (agent-push model, no content)"
+    },
+    "sessionId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Agent session ID (for resume flows)"
+    },
+    "outcome": {
+      "type": "string",
+      "enum": ["pr_created", "resolved", "answered", "needs_input", "failed"],
+      "description": "Raw outcome from _result.json"
+    },
+    "response": {
+      "type": "string",
+      "description": "Agent's text response (for resolved/answered outcomes)"
+    },
+    "question": {
+      "type": "string",
+      "description": "Agent's question (for needs_input outcome)"
     }
   },
   "additionalProperties": false

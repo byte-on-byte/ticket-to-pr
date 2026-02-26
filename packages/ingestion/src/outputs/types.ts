@@ -1,4 +1,11 @@
-export type OutputType = "resolved" | "pr_created" | "pr_updated" | "failed" | "needs_human";
+export type OutputType =
+  | "resolved"
+  | "answered"
+  | "pr_created"
+  | "pr_updated"
+  | "failed"
+  | "needs_human"
+  | "needs_input";
 
 export interface OutputPayload {
   type: OutputType;
@@ -10,7 +17,7 @@ export interface OutputPayload {
   // For config resolutions
   configResolution?: string;
 
-  // For PR creation
+  // For PR creation (legacy diff-return model)
   diffs?: Record<string, string>;
   filesChanged?: Record<string, Array<{
     path: string;
@@ -36,6 +43,16 @@ export interface OutputPayload {
 
   // Reply metadata from source
   replyMetadata?: Record<string, unknown>;
+
+  // Agent-push PR fields (agent created PR directly)
+  agentCreatedPr?: boolean;
+
+  // Non-PR response (for resolved/answered outcomes)
+  agentResponse?: string;
+
+  // Needs-input (agent is asking user a question)
+  agentQuestion?: string;
+  sessionId?: string;
 }
 
 export interface OutputChannel {

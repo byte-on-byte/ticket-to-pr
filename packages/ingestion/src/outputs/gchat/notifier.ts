@@ -42,17 +42,25 @@ export class GChatNotifierChannel implements OutputChannel {
   private formatMessage(payload: OutputPayload): string {
     switch (payload.type) {
       case "resolved":
+      case "answered": {
+        const response = payload.agentResponse ?? payload.configResolution;
+        if (response) {
+          return [
+            "I've looked into this and have an answer:",
+            "",
+            response,
+          ].join("\n");
+        }
         return [
           "Looks like this was a config issue — I've resolved it.",
           "",
           payload.configResolution ?? "Resolution details not available.",
         ].join("\n");
+      }
 
       case "pr_created": {
         const prLinks = this.collectPrLinks(payload);
-        const fileCount = payload.filesChanged
-          ? Object.values(payload.filesChanged).reduce((sum, files) => sum + files.length, 0)
-          : 0;
+        const fileCount = this.countFiles(payload);
 
         const lines = [
           `I've opened a draft PR for this — ${fileCount} file${fileCount !== 1 ? "s" : ""} changed.`,
@@ -70,9 +78,7 @@ export class GChatNotifierChannel implements OutputChannel {
 
       case "pr_updated": {
         const updatePrLinks = this.collectPrLinks(payload);
-        const updateFileCount = payload.filesChanged
-          ? Object.values(payload.filesChanged).reduce((sum, files) => sum + files.length, 0)
-          : 0;
+        const updateFileCount = this.countFiles(payload);
 
         const updateLines = [
           `I've pushed additional changes to the existing PR — ${updateFileCount} file${updateFileCount !== 1 ? "s" : ""} updated.`,
@@ -87,6 +93,15 @@ export class GChatNotifierChannel implements OutputChannel {
         updateLines.push("", "Please review the latest changes.");
         return updateLines.join("\n");
       }
+
+      case "needs_input":
+        return [
+          "I have a question before I can proceed:",
+          "",
+          payload.agentQuestion ?? "Could you provide more details?",
+          "",
+          "Please reply in this thread and I'll continue working on it.",
+        ].join("\n");
 
       case "failed":
         return [
@@ -121,5 +136,12 @@ export class GChatNotifierChannel implements OutputChannel {
     }
 
     return [];
+  }
+
+  private countFiles(payload: OutputPayload): number {
+    if (payload.filesChanged) {
+      return Object.values(payload.filesChanged).reduce((sum, files) => sum + files.length, 0);
+    }
+    return 0;
   }
 }

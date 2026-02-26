@@ -4,7 +4,7 @@ import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Config } from "../config.js";
 import type { OutputRegistry } from "../outputs/registry.js";
 import type { OutputPayload, OutputType } from "../outputs/types.js";
-import { tickets, agentRuns } from "../db/schema.js";
+import { tickets, agentRuns, agentSessions } from "../db/schema.js";
 import { logger } from "../shared/logger.js";
 
 export function createResultWorker(
@@ -21,13 +21,16 @@ export function createResultWorker(
       log.info({ status: data.status }, "Processing agent result");
 
       try {
+        // Determine ticket status for DB update
+        const ticketStatus = data.status === "needs_input" ? "awaiting_input" : data.status;
+
         // Update ticket in DB
         await db
           .update(tickets)
           .set({
             classification: data.classification,
             classificationConfidence: data.classificationConfidence?.toString(),
-            status: data.status,
+            status: ticketStatus,
             updatedAt: new Date(),
           })
           .where(eq(tickets.id, data.ticketId));
@@ -45,6 +48,18 @@ export function createResultWorker(
           }
         }
 
+        // Also handle filesChangedSummary from agent-push model
+        const filesChangedSummary = data.filesChangedSummary as
+          | Record<string, Array<{ path: string }>>
+          | undefined;
+        if (filesChangedSummary) {
+          for (const [, files] of Object.entries(filesChangedSummary)) {
+            for (const f of files) {
+              allFilePaths.push(f.path);
+            }
+          }
+        }
+
         // Combine diffs from all repos
         const combinedDiff = data.diffs
           ? Object.entries(data.diffs as Record<string, string>)
@@ -55,26 +70,30 @@ export function createResultWorker(
         // Store target repos as comma-separated string
         const targetRepoStr = (data.targetRepos as string[] | undefined)?.join(",");
 
-        // Create agent run record
+        // Create agent run record (skip for needs_input — session is still active)
         let agentRunId: string | undefined;
-        try {
-          const [inserted] = await db.insert(agentRuns).values({
-            tenantId: data.tenantId,
-            ticketId: data.ticketId,
-            targetRepo: targetRepoStr,
-            status: data.status,
-            branchName: data.branchName,
-            diff: combinedDiff,
-            filesChanged: allFilePaths,
-            tokenUsage: data.tokenUsage,
-            costUsd: data.costUsd?.toString(),
-            completedAt: new Date(data.completedAt),
-            durationSeconds: data.durationSeconds?.toString(),
-            errorMessage: data.failureReason,
-          }).returning({ id: agentRuns.id });
-          agentRunId = inserted?.id;
-        } catch (insertErr) {
-          log.warn({ error: insertErr }, "Failed to insert agent_run record, continuing");
+        if (data.status !== "needs_input") {
+          try {
+            const [inserted] = await db.insert(agentRuns).values({
+              tenantId: data.tenantId,
+              ticketId: data.ticketId,
+              targetRepo: targetRepoStr,
+              status: data.status,
+              branchName: data.branchName,
+              diff: combinedDiff,
+              filesChanged: allFilePaths,
+              tokenUsage: data.tokenUsage,
+              costUsd: data.costUsd?.toString(),
+              completedAt: data.completedAt ? new Date(data.completedAt) : new Date(),
+              durationSeconds: data.durationSeconds?.toString(),
+              errorMessage: data.failureReason,
+              prUrl: data.prUrl,
+              prNumber: data.prNumbers ? Object.values(data.prNumbers as Record<string, number>)[0] : undefined,
+            }).returning({ id: agentRuns.id });
+            agentRunId = inserted?.id;
+          } catch (insertErr) {
+            log.warn({ error: insertErr }, "Failed to insert agent_run record, continuing");
+          }
         }
 
         // Determine the source from the ticket
@@ -84,7 +103,7 @@ export function createResultWorker(
           .where(eq(tickets.id, data.ticketId))
           .limit(1);
 
-        // Dispatch to output channels
+        // Build output payload
         const payload: OutputPayload = {
           type: data.status as OutputType,
           ticketId: data.ticketId,
@@ -92,18 +111,62 @@ export function createResultWorker(
           source: ticket?.source ?? "",
           classification: data.classification,
           configResolution: data.configResolution,
-          diffs: data.diffs,
-          filesChanged: data.filesChanged,
           targetRepos: data.targetRepos,
           branchName: data.branchName,
-          prTitle: data.prTitle,
-          prBody: data.prBody,
           failureReason: data.failureReason,
           replyMetadata: data.replyMetadata,
           isFollowUp: data.isFollowUp,
           followUpPrUrl: data.previousPrUrl,
           followUpPrNumber: data.previousPrNumber,
         };
+
+        // Agent-push model: agent already created the PR
+        if (data.agentCreatedPr) {
+          payload.agentCreatedPr = true;
+          payload.prUrl = data.prUrl;
+          payload.prUrls = data.prUrls;
+          payload.prNumbers = data.prNumbers;
+          // Don't pass filesChanged/diffs — PR creation is skipped
+        } else {
+          // Legacy diff-return model
+          payload.diffs = data.diffs;
+          payload.filesChanged = data.filesChanged;
+          payload.prTitle = data.prTitle;
+          payload.prBody = data.prBody;
+        }
+
+        // Non-PR response (resolved/answered)
+        if (data.response) {
+          payload.agentResponse = data.response;
+          // For resolved with response, use it as configResolution too
+          if (!payload.configResolution) {
+            payload.configResolution = data.response;
+          }
+        }
+
+        // Needs-input (agent asking user a question)
+        if (data.status === "needs_input") {
+          payload.agentQuestion = data.question;
+          payload.sessionId = data.sessionId;
+
+          // Persist resume-relevant data on the session so webhooks can
+          // reconstruct the full agent.resume payload when the user replies
+          if (data.sessionId) {
+            try {
+              await db
+                .update(agentSessions)
+                .set({
+                  result: {
+                    targetRepos: data.targetRepos ?? [],
+                    branchName: data.branchName ?? "",
+                  },
+                })
+                .where(eq(agentSessions.id, data.sessionId));
+            } catch (sessionErr) {
+              log.warn({ error: sessionErr }, "Failed to persist resume data on session");
+            }
+          }
+        }
 
         await outputRegistry.dispatch(payload);
 

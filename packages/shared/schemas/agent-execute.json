@@ -1,0 +1,97 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "agent-execute",
+  "title": "AgentExecute",
+  "description": "Payload for agent.execute queue — sent from pre-coding worker to agent worker",
+  "type": "object",
+  "required": ["sessionId", "ticketId", "tenantId", "prompt", "agentBackend", "environmentBackend", "environmentId"],
+  "properties": {
+    "sessionId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Agent session ID"
+    },
+    "ticketId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Internal ticket UUID"
+    },
+    "tenantId": {
+      "type": "string",
+      "description": "Tenant identifier"
+    },
+    "prompt": {
+      "type": "string",
+      "description": "Full agent prompt with multi-outcome instructions"
+    },
+    "agentBackend": {
+      "type": "string",
+      "enum": ["codex", "claude", "claude_code", "opencode"],
+      "description": "Coding agent backend to use"
+    },
+    "agentCredentials": {
+      "type": "object",
+      "description": "Per-tenant credentials for the coding agent",
+      "properties": {
+        "apiKey": { "type": "string" },
+        "model": { "type": "string" },
+        "provider": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "environmentBackend": {
+      "type": "string",
+      "enum": ["local", "docker", "ssh", "e2b"],
+      "description": "Dev environment backend type"
+    },
+    "environmentConfig": {
+      "type": "object",
+      "description": "Backend-specific environment configuration",
+      "additionalProperties": true
+    },
+    "environmentId": {
+      "type": "string",
+      "description": "ID of the provisioned environment (container ID, SSH session, etc.)"
+    },
+    "targetRepos": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Target repository names (owner/repo)"
+    },
+    "branchName": {
+      "type": "string",
+      "description": "Branch name for the PR"
+    },
+    "classification": {
+      "type": "string",
+      "description": "Ticket classification from triage"
+    },
+    "classificationConfidence": {
+      "type": "number",
+      "description": "Classification confidence score"
+    },
+    "replyMetadata": {
+      "type": "object",
+      "description": "Source-specific reply metadata",
+      "additionalProperties": true
+    },
+    "isFollowUp": {
+      "type": "boolean",
+      "description": "Whether this is a follow-up to an existing PR"
+    },
+    "previousPrUrl": {
+      "type": "string",
+      "description": "URL of existing PR (for follow-ups)"
+    },
+    "previousPrNumber": {
+      "type": "integer",
+      "description": "Number of existing PR (for follow-ups)"
+    },
+    "timeoutSeconds": {
+      "type": "integer",
+      "description": "Maximum execution time in seconds",
+      "default": 1800
+    }
+  },
+  "additionalProperties": false
+}

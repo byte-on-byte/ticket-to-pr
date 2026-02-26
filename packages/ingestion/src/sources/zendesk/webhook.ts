@@ -1,10 +1,11 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import type { Queue } from "bullmq";
+import { Queue } from "bullmq";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
+import { eq, and } from "drizzle-orm";
 import type { TicketSource, ThreadMessage } from "../types.js";
 import type { Config } from "../../config.js";
-import { tickets } from "../../db/schema.js";
+import { tickets, agentSessions, environmentConfigs } from "../../db/schema.js";
 import { enqueueTicket } from "../../queue/producer.js";
 import { logger } from "../../shared/logger.js";
 import { WebhookVerificationError } from "../../shared/errors.js";
@@ -96,6 +97,37 @@ export class ZendeskSource implements TicketSource {
         replyMetadata: normalized.replyMetadata,
       }).onConflictDoNothing();
 
+      // Check if this is a reply to an awaiting_input ticket (resume flow)
+      if (normalized.threadId) {
+        const awaitingSession = await this.checkAwaitingInput(normalized.tenantId, normalized.threadId);
+        if (awaitingSession) {
+          // Enqueue agent.resume instead of ticket.created
+          const resumeQueue = new Queue("agent.resume", {
+            connection: { host: this.config.REDIS_HOST, port: this.config.REDIS_PORT },
+          });
+          await resumeQueue.add("resume", {
+            sessionId: awaitingSession.sessionId,
+            userAnswer: normalized.description,
+            ticketId: awaitingSession.ticketId,
+            tenantId: normalized.tenantId,
+            agentBackend: awaitingSession.agentBackend,
+            environmentBackend: awaitingSession.environmentBackend,
+            environmentId: awaitingSession.environmentId,
+            environmentConfig: awaitingSession.environmentConfig,
+            replyMetadata: normalized.replyMetadata,
+            targetRepos: awaitingSession.targetRepos,
+            branchName: awaitingSession.branchName,
+          });
+          await resumeQueue.close();
+
+          logger.info(
+            { sessionId: awaitingSession.sessionId, threadId: normalized.threadId },
+            "Enqueued agent.resume for awaiting_input ticket",
+          );
+          return reply.status(200).send({ received: true, resumed: true });
+        }
+      }
+
       // Detect follow-up (if feature is enabled)
       const followUpContext = this.config.ENABLE_FOLLOW_UPS && normalized.threadId
         ? await detectFollowUp(this.db, normalized.tenantId, "zendesk", normalized.threadId)
@@ -110,6 +142,84 @@ export class ZendeskSource implements TicketSource {
 
   async fetchThread(externalId: string): Promise<ThreadMessage[]> {
     return this.client.fetchTicketComments(externalId);
+  }
+
+  private async checkAwaitingInput(
+    tenantId: string,
+    threadId: string,
+  ): Promise<{
+    sessionId: string;
+    ticketId: string;
+    agentBackend: string;
+    environmentBackend: string;
+    environmentId: string;
+    environmentConfig: Record<string, unknown>;
+    targetRepos: string[];
+    branchName: string;
+  } | null> {
+    try {
+      // Find the most recent ticket on this thread that's in awaiting_input status
+      const [awaitingTicket] = await this.db
+        .select({
+          ticketId: tickets.id,
+        })
+        .from(tickets)
+        .where(
+          and(
+            eq(tickets.tenantId, tenantId),
+            eq(tickets.source, "zendesk"),
+            eq(tickets.threadId, threadId),
+            eq(tickets.status, "awaiting_input"),
+          ),
+        )
+        .limit(1);
+
+      if (!awaitingTicket) return null;
+
+      // Find the active session for this ticket, joining to environmentConfigs
+      // for the real backend type and configuration
+      const [session] = await this.db
+        .select({
+          sessionId: agentSessions.id,
+          agentBackend: agentSessions.agentBackend,
+          environmentId: agentSessions.environmentId,
+          environmentConfigId: agentSessions.environmentConfigId,
+          result: agentSessions.result,
+          envBackend: environmentConfigs.backend,
+          envConfig: environmentConfigs.config,
+        })
+        .from(agentSessions)
+        .leftJoin(
+          environmentConfigs,
+          eq(agentSessions.environmentConfigId, environmentConfigs.id),
+        )
+        .where(
+          and(
+            eq(agentSessions.ticketId, awaitingTicket.ticketId),
+            eq(agentSessions.status, "awaiting_input"),
+          ),
+        )
+        .limit(1);
+
+      if (!session) return null;
+
+      // Extract resume data persisted by result-worker
+      const resumeData = (session.result ?? {}) as Record<string, unknown>;
+
+      return {
+        sessionId: session.sessionId,
+        ticketId: awaitingTicket.ticketId,
+        agentBackend: session.agentBackend ?? "codex",
+        environmentBackend: session.envBackend ?? "local",
+        environmentId: session.environmentId ?? "",
+        environmentConfig: (session.envConfig ?? {}) as Record<string, unknown>,
+        targetRepos: (resumeData.targetRepos as string[]) ?? [],
+        branchName: (resumeData.branchName as string) ?? "",
+      };
+    } catch (err) {
+      logger.warn({ error: err, threadId }, "Failed to check awaiting_input status");
+      return null;
+    }
   }
 
   private verifySignature(

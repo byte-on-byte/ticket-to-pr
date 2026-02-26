@@ -17,10 +17,10 @@ class Settings(BaseSettings):
     # E2B (optional)
     e2b_api_key: str = ""
 
-    # Sandbox
-    sandbox_provider: str = "local"  # "local" or "e2b"
+    # Environment backend (default when no per-tenant config exists)
+    default_environment_backend: str = "local"  # "local", "docker", "ssh", "e2b"
 
-    # Coding agent backend
+    # Coding agent backend (fallback when no per-tenant config exists)
     coding_agent: str = "codex"  # "codex", "claude", or "opencode"
     codex_api_key: str = ""  # OpenAI key for Codex; leave empty to use OAuth
     codex_model: str = ""
@@ -33,10 +33,18 @@ class Settings(BaseSettings):
     enable_follow_ups: bool = True
 
     # Pipeline
-    coding_timeout_seconds: int = 300
+    agent_timeout_seconds: int = 1800  # 30 min default for agent execution
     max_validation_attempts: int = 3
     skip_lint: bool = False
     skip_tests: bool = False
+
+    # Agent session management
+    awaiting_input_timeout_hours: int = 24
+    max_resume_count: int = 5
+
+    # Docker environment defaults
+    docker_base_image: str = "ghcr.io/ticket-to-pr/agent-base:latest"
+    docker_memory_mb: int = 4096
 
     # GitHub App (for repo sync/profiling)
     github_app_id: str = ""

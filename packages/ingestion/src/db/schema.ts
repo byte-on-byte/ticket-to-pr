@@ -171,6 +171,68 @@ export const setupSessions = pgTable(
   ],
 );
 
+export const environmentConfigs = pgTable(
+  "environment_configs",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 255 })
+      .notNull()
+      .references(() => tenants.tenantId),
+    backend: varchar("backend", { length: 50 }).notNull(),
+    name: varchar("name", { length: 255 }).notNull(),
+    config: jsonb("config").notNull().default({}),
+    capabilities: text("capabilities")
+      .array()
+      .notNull()
+      .default([]),
+    isDefault: boolean("is_default").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("environment_configs_tenant_idx").on(table.tenantId),
+  ],
+);
+
+export const agentSessions = pgTable(
+  "agent_sessions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    ticketId: varchar("ticket_id", { length: 255 }).notNull(),
+    tenantId: varchar("tenant_id", { length: 255 })
+      .notNull()
+      .references(() => tenants.tenantId),
+    environmentConfigId: uuid("environment_config_id").references(
+      () => environmentConfigs.id,
+    ),
+    environmentId: varchar("environment_id", { length: 255 }),
+    status: varchar("status", { length: 50 }).notNull().default("provisioning"),
+    agentBackend: varchar("agent_backend", { length: 50 }),
+    prompt: text("prompt"),
+    pendingQuestion: text("pending_question"),
+    resumeCount: integer("resume_count").notNull().default(0),
+    startedAt: timestamp("started_at", { withTimezone: true }),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+    heartbeatAt: timestamp("heartbeat_at", { withTimezone: true }),
+    timeoutSeconds: integer("timeout_seconds").notNull().default(1800),
+    progressKey: varchar("progress_key", { length: 255 }),
+    result: jsonb("result"),
+    error: text("error"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("agent_sessions_ticket_idx").on(table.ticketId),
+    index("agent_sessions_tenant_idx").on(table.tenantId),
+    index("agent_sessions_status_idx").on(table.status),
+  ],
+);
+
 export const agentRuns = pgTable(
   "agent_runs",
   {

@@ -37,24 +37,30 @@ export class ZendeskNotifierChannel implements OutputChannel {
   private formatMessage(payload: OutputPayload): string {
     switch (payload.type) {
       case "resolved":
+      case "answered":
         return [
-          "**[Ticket-to-PR Agent] Config Issue Resolved**",
+          "**[Ticket-to-PR Agent] Issue Resolved**",
           "",
-          payload.configResolution ?? "Resolution details not available.",
+          payload.agentResponse ?? payload.configResolution ?? "Resolution details not available.",
           "",
           `Classification: ${payload.classification}`,
         ].join("\n");
 
-      case "pr_created":
-        return [
+      case "pr_created": {
+        const prLinks = this.collectPrLinks(payload);
+        const lines = [
           "**[Ticket-to-PR Agent] PR Created**",
           "",
           `A pull request has been created to address this ticket:`,
-          payload.prUrl ?? "(PR URL pending)",
-          "",
-          `Files changed: ${payload.filesChanged?.length ?? 0}`,
-          `Classification: ${payload.classification}`,
-        ].join("\n");
+        ];
+        if (prLinks.length > 0) {
+          lines.push(...prLinks);
+        } else {
+          lines.push("(PR URL pending)");
+        }
+        lines.push("", `Classification: ${payload.classification}`);
+        return lines.join("\n");
+      }
 
       case "pr_updated":
         return [
@@ -63,6 +69,15 @@ export class ZendeskNotifierChannel implements OutputChannel {
           `Additional changes pushed to: ${payload.prUrl ?? "(PR URL pending)"}`,
           "",
           `Classification: ${payload.classification}`,
+        ].join("\n");
+
+      case "needs_input":
+        return [
+          "**[Ticket-to-PR Agent] Question**",
+          "",
+          payload.agentQuestion ?? "The agent needs additional information to proceed.",
+          "",
+          "Please reply to this ticket with your answer.",
         ].join("\n");
 
       case "failed":
@@ -86,5 +101,17 @@ export class ZendeskNotifierChannel implements OutputChannel {
       default:
         return `[Ticket-to-PR Agent] Status: ${payload.type}`;
     }
+  }
+
+  private collectPrLinks(payload: OutputPayload): string[] {
+    if (payload.prUrls && Object.keys(payload.prUrls).length > 0) {
+      return Object.entries(payload.prUrls).map(
+        ([repo, url]) => `${repo}: ${url}`,
+      );
+    }
+    if (payload.prUrl) {
+      return [payload.prUrl];
+    }
+    return [];
   }
 }

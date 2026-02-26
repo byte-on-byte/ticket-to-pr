@@ -509,6 +509,253 @@
           </div>
         </template>
       </div>
+      <!-- Dev Environments -->
+      <div class="section-header">Dev Environments</div>
+      <div x-data="environmentsPanel">
+        <template x-if="error">
+          <div class="alert alert-error" x-text="error"></div>
+        </template>
+
+        <div class="integration-grid">
+          <template x-for="env in environments" :key="env.id">
+            <div class="integration-card">
+              <div class="card-header">
+                <div class="card-icon" x-text="iconForBackend(env.backend)"></div>
+                <div>
+                  <div class="card-title">
+                    <span x-text="env.name"></span>
+                    <span class="badge-active" x-show="env.isDefault">Default</span>
+                  </div>
+                  <span class="status-badge status-configured">
+                    <span class="dot"></span>
+                    <span x-text="env.backend"></span>
+                  </span>
+                </div>
+              </div>
+
+              <template x-if="configSummary(env)">
+                <div class="card-description" x-text="configSummary(env)"></div>
+              </template>
+
+              <!-- Test result -->
+              <template x-if="testResult && testingId === null && testResult._envId === env.id">
+                <div class="alert" :class="testResult.ok ? 'alert-success' : 'alert-error'" x-text="testResult.message"></div>
+              </template>
+
+              <!-- Inline edit form -->
+              <template x-if="editingId === env.id">
+                <div style="margin-top: 0.75rem; padding-top: 0.75rem; border-top: 1px solid var(--border);">
+                  <div class="form-group">
+                    <label>Name</label>
+                    <input type="text" x-model="editName">
+                  </div>
+
+                  <template x-if="env.backend === 'ssh'">
+                    <div>
+                      <div class="form-group">
+                        <label>Host</label>
+                        <input type="text" x-model="editConfig.host">
+                      </div>
+                      <div class="form-group">
+                        <label>Port</label>
+                        <input type="number" x-model="editConfig.port" placeholder="22">
+                      </div>
+                      <div class="form-group">
+                        <label>Username</label>
+                        <input type="text" x-model="editConfig.username" placeholder="ubuntu">
+                      </div>
+                      <div class="form-group">
+                        <label>Private Key</label>
+                        <textarea x-model="editConfig.private_key" rows="3" placeholder="Paste key or leave blank"></textarea>
+                      </div>
+                    </div>
+                  </template>
+
+                  <template x-if="env.backend === 'docker'">
+                    <div>
+                      <div class="form-group">
+                        <label>Image</label>
+                        <input type="text" x-model="editConfig.image" placeholder="ghcr.io/ticket-to-pr/agent-base:latest">
+                      </div>
+                      <div class="form-group">
+                        <label>Memory MB</label>
+                        <input type="number" x-model="editConfig.memory_mb" placeholder="4096">
+                      </div>
+                    </div>
+                  </template>
+
+                  <template x-if="env.backend === 'e2b'">
+                    <div>
+                      <div class="form-group">
+                        <label>API Key</label>
+                        <input type="password" x-model="editConfig.api_key">
+                      </div>
+                      <div class="form-group">
+                        <label>Template ID</label>
+                        <input type="text" x-model="editConfig.template_id" placeholder="base">
+                      </div>
+                      <div class="form-group">
+                        <label>Timeout (seconds)</label>
+                        <input type="number" x-model="editConfig.timeout_seconds" placeholder="300">
+                      </div>
+                    </div>
+                  </template>
+
+                  <div class="form-group">
+                    <label>
+                      <input type="checkbox" x-model="editIsDefault"> Set as default
+                    </label>
+                  </div>
+                  <div style="display: flex; gap: 0.5rem;">
+                    <button class="btn btn-primary" @click="saveEdit()">Save</button>
+                    <button class="btn btn-secondary" @click="cancelEdit()">Cancel</button>
+                  </div>
+                </div>
+              </template>
+
+              <div class="card-actions" x-show="editingId !== env.id">
+                <button class="btn btn-secondary" @click="startEdit(env)">Edit</button>
+                <button class="btn btn-secondary" @click="testResult = null; testConnection(env.id).then(() => { testResult._envId = env.id; })" :disabled="testingId === env.id">
+                  <span x-show="testingId !== env.id">Test</span>
+                  <span x-show="testingId === env.id">Testing...</span>
+                </button>
+                <button class="btn btn-danger" @click="deleteEnv(env.id)">Delete</button>
+              </div>
+            </div>
+          </template>
+
+          <!-- Add new environment -->
+          <div class="integration-card" style="border-style: dashed;">
+            <h3 style="margin-bottom: 0.75rem;">Add Environment</h3>
+            <div class="form-group">
+              <label>Backend</label>
+              <select x-model="newBackend" style="width: 100%; padding: 0.5rem; border: 1px solid var(--border); border-radius: 6px; background: var(--bg);">
+                <option value="local">Local</option>
+                <option value="docker">Docker</option>
+                <option value="ssh">SSH</option>
+                <option value="e2b">E2B</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Name</label>
+              <input type="text" x-model="newName" @input="onNameInput()" placeholder="My Environment">
+            </div>
+
+            <!-- Local: no config -->
+            <template x-if="newBackend === 'local'">
+              <div class="alert alert-info" style="margin-bottom: 0.75rem;">No additional configuration needed. The agent will run directly on the host.</div>
+            </template>
+
+            <!-- Docker config -->
+            <template x-if="newBackend === 'docker'">
+              <div>
+                <div class="form-group">
+                  <label>Image (optional)</label>
+                  <input type="text" x-model="dockerImage" placeholder="ghcr.io/ticket-to-pr/agent-base:latest">
+                </div>
+                <div class="form-group">
+                  <label>Memory MB (optional)</label>
+                  <input type="number" x-model="dockerMemory" placeholder="4096">
+                </div>
+              </div>
+            </template>
+
+            <!-- SSH config -->
+            <template x-if="newBackend === 'ssh'">
+              <div>
+                <div class="form-group">
+                  <label>Host <span style="color: var(--danger);">*</span></label>
+                  <input type="text" x-model="sshHost" placeholder="192.168.1.100">
+                </div>
+                <div class="form-group">
+                  <label>Port</label>
+                  <input type="number" x-model="sshPort" placeholder="22">
+                </div>
+                <div class="form-group">
+                  <label>Username</label>
+                  <input type="text" x-model="sshUsername" placeholder="ubuntu">
+                </div>
+                <div class="form-group">
+                  <label>Private Key (optional)</label>
+                  <textarea x-model="sshPrivateKey" rows="3" placeholder="Paste RSA/ED25519 key or leave blank for ~/.ssh auto-discovery"></textarea>
+                </div>
+              </div>
+            </template>
+
+            <!-- E2B config -->
+            <template x-if="newBackend === 'e2b'">
+              <div>
+                <div class="form-group">
+                  <label>API Key <span style="color: var(--danger);">*</span></label>
+                  <input type="password" x-model="e2bApiKey" placeholder="e2b_...">
+                </div>
+                <div class="form-group">
+                  <label>Template ID (optional)</label>
+                  <input type="text" x-model="e2bTemplate" placeholder="base">
+                </div>
+                <div class="form-group">
+                  <label>Timeout seconds (optional)</label>
+                  <input type="number" x-model="e2bTimeout" placeholder="300">
+                </div>
+              </div>
+            </template>
+
+            <div class="form-group">
+              <label>
+                <input type="checkbox" x-model="newIsDefault"> Set as default
+              </label>
+            </div>
+            <button class="btn btn-primary" @click="createEnv()" :disabled="!newName">Add Environment</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Agent Sessions -->
+      <div class="section-header">Recent Agent Sessions</div>
+      <div x-data="sessionsPanel">
+        <template x-if="error">
+          <div class="alert alert-error" x-text="error"></div>
+        </template>
+
+        <table style="width: 100%; border-collapse: collapse; font-size: 0.85rem;">
+          <thead>
+            <tr style="border-bottom: 1px solid var(--border);">
+              <th style="text-align: left; padding: 0.5rem;">ID</th>
+              <th style="text-align: left; padding: 0.5rem;">Status</th>
+              <th style="text-align: left; padding: 0.5rem;">Agent</th>
+              <th style="text-align: left; padding: 0.5rem;">Created</th>
+              <th style="text-align: left; padding: 0.5rem;">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <template x-for="session in sessions" :key="session.id">
+              <tr style="border-bottom: 1px solid var(--border);">
+                <td style="padding: 0.5rem; font-family: monospace;" x-text="session.id.substring(0, 8)"></td>
+                <td style="padding: 0.5rem;">
+                  <span class="status-badge" :class="'status-' + (session.status === 'completed' ? 'configured' : session.status === 'failed' || session.status === 'timeout' ? 'error' : 'not_configured')">
+                    <span class="dot"></span>
+                    <span x-text="session.status"></span>
+                  </span>
+                </td>
+                <td style="padding: 0.5rem;" x-text="session.agentBackend || '-'"></td>
+                <td style="padding: 0.5rem;" x-text="new Date(session.createdAt).toLocaleString()"></td>
+                <td style="padding: 0.5rem;">
+                  <button
+                    class="btn btn-danger"
+                    style="padding: 0.2rem 0.5rem; font-size: 0.75rem;"
+                    @click="cancelSession(session.id)"
+                    x-show="session.status === 'running' || session.status === 'awaiting_input'"
+                  >Cancel</button>
+                </td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+
+        <template x-if="sessions.length === 0">
+          <p class="card-description" style="text-align: center; padding: 1rem;">No sessions yet.</p>
+        </template>
+      </div>
     </div>
   </div>
 </body>

@@ -1,0 +1,232 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import tempfile
+import time
+from typing import AsyncIterator
+
+from src.environments.types import (
+    CommandResult,
+    DevEnvironment,
+    EnvironmentCapability,
+    EnvironmentConfig,
+    EnvironmentInfo,
+    StreamChunk,
+)
+from src.shared.logger import logger
+
+
+class LocalEnvironment(DevEnvironment):
+    """Local subprocess-based development environment.
+
+    Runs commands directly on the host machine in a temp directory.
+    Suitable for development and single-machine deployments.
+    """
+
+    def __init__(self) -> None:
+        self._work_dir: str = ""
+        self._environment_id: str = ""
+
+    # --- Lifecycle ---
+
+    async def provision(self, config: EnvironmentConfig) -> EnvironmentInfo:
+        self._work_dir = tempfile.mkdtemp(prefix="ticket-to-pr-env-")
+        self._environment_id = os.path.basename(self._work_dir)
+        logger.info(
+            "Provisioned local environment",
+            environment_id=self._environment_id,
+            work_dir=self._work_dir,
+        )
+        return EnvironmentInfo(
+            environment_id=self._environment_id,
+            working_dir=self._work_dir,
+            capabilities=EnvironmentCapability(),
+            metadata={"backend": "local"},
+        )
+
+    async def reconnect(self, environment_id: str) -> None:
+        # For local environments, the work_dir IS the environment_id's parent
+        # We need to find the temp dir that matches
+        tmp_base = tempfile.gettempdir()
+        candidate = os.path.join(tmp_base, environment_id)
+        if os.path.isdir(candidate):
+            self._work_dir = candidate
+            self._environment_id = environment_id
+            logger.info("Reconnected to local environment", environment_id=environment_id)
+        else:
+            raise RuntimeError(f"Local environment not found: {environment_id}")
+
+    async def cleanup(self) -> None:
+        if self._work_dir and os.path.exists(self._work_dir):
+            try:
+                shutil.rmtree(self._work_dir)
+                logger.debug("Local environment cleaned up", work_dir=self._work_dir)
+            except Exception as e:
+                logger.warning(
+                    "Failed to clean up local environment",
+                    error=str(e),
+                    work_dir=self._work_dir,
+                )
+
+    # --- Workspace setup ---
+
+    async def setup_workspace(
+        self,
+        repos: list[tuple[str, str]],
+        git_user_name: str = "ticket-to-pr[bot]",
+        git_user_email: str = "ticket-to-pr[bot]@users.noreply.github.com",
+        git_token: str = "",
+        env_vars: dict[str, str] | None = None,
+    ) -> None:
+        logger.info(
+            "Setting up local workspace",
+            work_dir=self._work_dir,
+            repo_count=len(repos),
+        )
+
+        # Configure git identity scoped to this workspace
+        await self.run_command(f'git config --global user.name "{git_user_name}"')
+        await self.run_command(f'git config --global user.email "{git_user_email}"')
+
+        # Set up credential helper if token provided
+        if git_token:
+            credential_script = os.path.join(self._work_dir, ".git-credential-helper.sh")
+            with open(credential_script, "w") as f:
+                f.write(f'#!/bin/sh\necho "protocol=https\\nhost=github.com\\nusername=x-access-token\\npassword={git_token}"')
+            os.chmod(credential_script, 0o700)
+            await self.run_command(f"git config --global credential.helper '{credential_script}'")
+
+            # Also configure gh CLI and extend PATH for agent tools
+            gh_env = f"GITHUB_TOKEN={git_token}"
+            env_path = os.path.join(self._work_dir, ".env.agent")
+            home = os.path.expanduser("~")
+            extra_paths = [
+                os.path.join(home, ".opencode", "bin"),
+                os.path.join(home, ".local", "bin"),
+                "/usr/local/bin",
+                "/opt/homebrew/bin",
+            ]
+            path_ext = ":".join(p for p in extra_paths if os.path.isdir(p))
+            with open(env_path, "w") as f:
+                if path_ext:
+                    f.write(f'export PATH="{path_ext}:$PATH"\n')
+                f.write(f"export {gh_env}\n")
+                if env_vars:
+                    for k, v in env_vars.items():
+                        f.write(f"export {k}={v}\n")
+
+        # Clone repos into subdirectories
+        for repo_url, branch in repos:
+            repo_path = repo_url.rstrip("/").removesuffix(".git")
+            parts = repo_path.split("/")
+            subdir_name = f"{parts[-2]}--{parts[-1]}"
+            clone_target = os.path.join(self._work_dir, subdir_name)
+
+            proc = await asyncio.create_subprocess_exec(
+                "git", "clone", "--depth", "1", "--branch", branch,
+                repo_url, clone_target,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await proc.communicate()
+
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to clone {repo_url}: {stderr.decode('utf-8', errors='replace')}"
+                )
+
+            # Unshallow and set push remote if token is present
+            if git_token:
+                await self.run_command(
+                    f"cd {clone_target} && git fetch --unshallow 2>/dev/null || true"
+                )
+
+            logger.info("Repo cloned into workspace", subdir=subdir_name)
+
+    # --- Execution ---
+
+    async def run_command(self, cmd: str, timeout: int = 300) -> CommandResult:
+        # Source env file if it exists
+        env_file = os.path.join(self._work_dir, ".env.agent")
+        if os.path.exists(env_file):
+            cmd = f"source {env_file} && {cmd}"
+
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            cwd=self._work_dir,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            return CommandResult(stdout="", stderr="Command timed out", exit_code=124)
+
+        return CommandResult(
+            stdout=stdout.decode("utf-8", errors="replace"),
+            stderr=stderr.decode("utf-8", errors="replace"),
+            exit_code=proc.returncode or 0,
+        )
+
+    async def run_command_streaming(
+        self, cmd: str, timeout: int = 1800
+    ) -> AsyncIterator[StreamChunk]:
+        env_file = os.path.join(self._work_dir, ".env.agent")
+        if os.path.exists(env_file):
+            cmd = f"source {env_file} && {cmd}"
+
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            cwd=self._work_dir,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        async def _read_stream(
+            stream: asyncio.StreamReader, name: str
+        ) -> AsyncIterator[StreamChunk]:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                yield StreamChunk(
+                    text=line.decode("utf-8", errors="replace"),
+                    stream=name,
+                    timestamp=time.time(),
+                )
+
+        # Interleave stdout and stderr
+        if proc.stdout:
+            async for chunk in _read_stream(proc.stdout, "stdout"):
+                yield chunk
+        if proc.stderr:
+            async for chunk in _read_stream(proc.stderr, "stderr"):
+                yield chunk
+
+        await proc.wait()
+
+    # --- File operations ---
+
+    async def read_file(self, path: str) -> str:
+        full_path = os.path.join(self._work_dir, path)
+        with open(full_path, "r") as f:
+            return f.read()
+
+    async def write_file(self, path: str, content: str) -> None:
+        full_path = os.path.join(self._work_dir, path)
+        os.makedirs(os.path.dirname(full_path), exist_ok=True)
+        with open(full_path, "w") as f:
+            f.write(content)
+
+    # --- Health ---
+
+    async def heartbeat(self) -> bool:
+        return os.path.isdir(self._work_dir)
+
+    @property
+    def working_dir(self) -> str:
+        return self._work_dir
