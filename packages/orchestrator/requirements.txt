@@ -8,4 +8,5 @@ sqlalchemy[asyncio]>=2.0
 asyncpg>=0.30
 pytest>=8.3
 pytest-asyncio>=0.24
+cryptography>=42.0.0
 ruff>=0.8

@@ -7,6 +7,19 @@ document.addEventListener("alpine:init", () => {
     error: null,
     expandedId: null,
     setupMessage: null,
+    activeCodingAgent: null,
+
+    get sourceIntegrations() {
+      return this.integrations.filter(
+        (i) => i.manifest.category === "source" || !i.manifest.category
+      );
+    },
+
+    get codingAgentIntegrations() {
+      return this.integrations.filter(
+        (i) => i.manifest.category === "coding_agent"
+      );
+    },
 
     async init() {
       // Check URL params for setup status
@@ -25,6 +38,7 @@ document.addEventListener("alpine:init", () => {
       }
 
       await this.loadIntegrations();
+      await this.loadActiveCodingAgent();
     },
 
     async loadIntegrations() {
@@ -38,6 +52,37 @@ document.addEventListener("alpine:init", () => {
         this.error = `Failed to load integrations: ${err.message}`;
       } finally {
         this.loading = false;
+      }
+    },
+
+    async loadActiveCodingAgent() {
+      try {
+        const response = await fetch("/api/admin/coding-agent");
+        if (response.ok) {
+          const data = await response.json();
+          this.activeCodingAgent = data.activeCodingAgent;
+        }
+      } catch {
+        // Silently ignore
+      }
+    },
+
+    async setActiveCodingAgent(id) {
+      try {
+        const response = await fetch("/api/admin/coding-agent", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ agentId: id }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        this.activeCodingAgent = id;
+        this.setupMessage = {
+          type: "success",
+          text: `${id} set as active coding agent`,
+        };
+      } catch (err) {
+        this.error = `Failed to set active agent: ${err.message}`;
       }
     },
 
@@ -56,7 +101,14 @@ document.addEventListener("alpine:init", () => {
     },
 
     iconForIntegration(id) {
-      const icons = { github: "GH", zendesk: "ZD", gchat: "GC" };
+      const icons = {
+        github: "GH",
+        zendesk: "ZD",
+        gchat: "GC",
+        codex: "CX",
+        claude_code: "CC",
+        opencode: "OC",
+      };
       return icons[id] || "??";
     },
 
@@ -91,6 +143,9 @@ document.addEventListener("alpine:init", () => {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({}),
         });
+        if (this.activeCodingAgent === id) {
+          this.activeCodingAgent = null;
+        }
         await this.loadIntegrations();
       } catch (err) {
         this.error = `Disconnect failed: ${err.message}`;
@@ -312,6 +367,244 @@ document.addEventListener("alpine:init", () => {
         this.error = err.message;
         this.loading = false;
       }
+    },
+  }));
+
+  // --- Coding Agent Setup Components ---
+
+  Alpine.data("codexSetup", () => ({
+    apiKey: "",
+    model: "",
+    loading: false,
+    error: null,
+    success: null,
+    deviceCodeActive: false,
+    userCode: "",
+    verificationUrl: "",
+    sessionId: null,
+    pollTimer: null,
+
+    async submitApiKey() {
+      this.loading = true;
+      this.error = null;
+      this.success = null;
+      try {
+        const credentials = { apiKey: this.apiKey, authMethod: "api_key" };
+        if (this.model) credentials.model = this.model;
+
+        const response = await fetch(
+          "/api/admin/integrations/codex/configure",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ credentials }),
+          },
+        );
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || data.details || `HTTP ${response.status}`);
+        this.success = "Codex connected with API key!";
+      } catch (err) {
+        this.error = err.message;
+      } finally {
+        this.loading = false;
+      }
+    },
+
+    async startDeviceCode() {
+      this.loading = true;
+      this.error = null;
+      try {
+        const response = await fetch(
+          "/api/admin/integrations/codex/device-code/start",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+          },
+        );
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+
+        this.userCode = data.userCode;
+        this.verificationUrl = data.verificationUrl;
+        this.sessionId = data.sessionId;
+        this.deviceCodeActive = true;
+        this.loading = false;
+
+        // Start polling
+        this.pollTimer = setInterval(() => this.pollDeviceCode(), (data.interval || 5) * 1000);
+      } catch (err) {
+        this.error = err.message;
+        this.loading = false;
+      }
+    },
+
+    async pollDeviceCode() {
+      try {
+        const response = await fetch(
+          "/api/admin/integrations/codex/device-code/poll",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sessionId: this.sessionId }),
+          },
+        );
+        const data = await response.json();
+
+        if (data.status === "complete") {
+          clearInterval(this.pollTimer);
+          this.deviceCodeActive = false;
+          this.success = "Codex connected via ChatGPT login!";
+        } else if (data.status === "error") {
+          clearInterval(this.pollTimer);
+          this.deviceCodeActive = false;
+          this.error = data.error || "Device code flow failed";
+        }
+        // "pending" — keep polling
+      } catch {
+        // Network error — keep polling
+      }
+    },
+
+    destroy() {
+      if (this.pollTimer) clearInterval(this.pollTimer);
+    },
+  }));
+
+  Alpine.data("claudeCodeSetup", () => ({
+    apiKey: "",
+    model: "",
+    loading: false,
+    error: null,
+    success: null,
+
+    async submitApiKey() {
+      this.loading = true;
+      this.error = null;
+      this.success = null;
+      try {
+        const credentials = { apiKey: this.apiKey, authMethod: "api_key" };
+        if (this.model) credentials.model = this.model;
+
+        const response = await fetch(
+          "/api/admin/integrations/claude_code/configure",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ credentials }),
+          },
+        );
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || data.details || `HTTP ${response.status}`);
+        this.success = "Claude Code connected!";
+      } catch (err) {
+        this.error = err.message;
+      } finally {
+        this.loading = false;
+      }
+    },
+  }));
+
+  Alpine.data("openCodeSetup", () => ({
+    provider: "copilot",
+    apiKey: "",
+    model: "",
+    loading: false,
+    error: null,
+    success: null,
+    deviceCodeActive: false,
+    userCode: "",
+    verificationUrl: "",
+    sessionId: null,
+    pollTimer: null,
+
+    async submitApiKey() {
+      this.loading = true;
+      this.error = null;
+      this.success = null;
+      try {
+        const credentials = {
+          apiKey: this.apiKey,
+          provider: this.provider,
+          authMethod: "api_key",
+        };
+        if (this.model) credentials.model = this.model;
+
+        const response = await fetch(
+          "/api/admin/integrations/opencode/configure",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ credentials }),
+          },
+        );
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || data.details || `HTTP ${response.status}`);
+        this.success = "OpenCode connected with API key!";
+      } catch (err) {
+        this.error = err.message;
+      } finally {
+        this.loading = false;
+      }
+    },
+
+    async startDeviceCode() {
+      this.loading = true;
+      this.error = null;
+      try {
+        const response = await fetch(
+          "/api/admin/integrations/opencode/device-code/start",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+          },
+        );
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+
+        this.userCode = data.userCode;
+        this.verificationUrl = data.verificationUrl;
+        this.sessionId = data.sessionId;
+        this.deviceCodeActive = true;
+        this.loading = false;
+
+        // Start polling
+        this.pollTimer = setInterval(() => this.pollDeviceCode(), (data.interval || 5) * 1000);
+      } catch (err) {
+        this.error = err.message;
+        this.loading = false;
+      }
+    },
+
+    async pollDeviceCode() {
+      try {
+        const response = await fetch(
+          "/api/admin/integrations/opencode/device-code/poll",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sessionId: this.sessionId }),
+          },
+        );
+        const data = await response.json();
+
+        if (data.status === "complete") {
+          clearInterval(this.pollTimer);
+          this.deviceCodeActive = false;
+          this.success = "OpenCode connected via GitHub Copilot!";
+        } else if (data.status === "error") {
+          clearInterval(this.pollTimer);
+          this.deviceCodeActive = false;
+          this.error = data.error || "Device code flow failed";
+        }
+      } catch {
+        // Network error — keep polling
+      }
+    },
+
+    destroy() {
+      if (this.pollTimer) clearInterval(this.pollTimer);
     },
   }));
 });

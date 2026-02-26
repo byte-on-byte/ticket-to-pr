@@ -19,6 +19,9 @@ import { CredentialResolver } from "./services/credential-resolver.js";
 import { GitHubProvider } from "./integrations/github/provider.js";
 import { ZendeskProvider } from "./integrations/zendesk/provider.js";
 import { GChatProvider } from "./integrations/gchat/provider.js";
+import { CodexProvider } from "./integrations/codex/provider.js";
+import { ClaudeCodeProvider } from "./integrations/claude-code/provider.js";
+import { OpenCodeProvider } from "./integrations/opencode/provider.js";
 import { registerAdminPlugin } from "./admin/index.js";
 
 async function main() {
@@ -70,13 +73,25 @@ async function main() {
   gchatProvider.setCredentialResolver(credentialResolver);
   integrationRegistry.register(gchatProvider);
 
+  const codexProvider = new CodexProvider(config, db);
+  codexProvider.setCredentialResolver(credentialResolver);
+  integrationRegistry.register(codexProvider);
+
+  const claudeCodeProvider = new ClaudeCodeProvider(config, db);
+  claudeCodeProvider.setCredentialResolver(credentialResolver);
+  integrationRegistry.register(claudeCodeProvider);
+
+  const openCodeProvider = new OpenCodeProvider(config, db);
+  openCodeProvider.setCredentialResolver(credentialResolver);
+  integrationRegistry.register(openCodeProvider);
+
   // Register provider-specific routes (OAuth callbacks, file uploads)
   for (const provider of integrationRegistry.getAll()) {
     provider.registerRoutes(app);
   }
 
   // Register admin API + UI
-  await registerAdminPlugin(app, config, integrationRegistry, credentialResolver);
+  await registerAdminPlugin(app, config, integrationRegistry, credentialResolver, db);
 
   // Register source plugins
   const sourceRegistry = new SourceRegistry();

@@ -28,12 +28,15 @@ async function main() {
   const { GitHubProvider } = await import("../integrations/github/provider.js");
   const { ZendeskProvider } = await import("../integrations/zendesk/provider.js");
   const { GChatProvider } = await import("../integrations/gchat/provider.js");
+  const { CodexProvider } = await import("../integrations/codex/provider.js");
+  const { ClaudeCodeProvider } = await import("../integrations/claude-code/provider.js");
+  const { OpenCodeProvider } = await import("../integrations/opencode/provider.js");
   const { runSetup } = await import("./setup.js");
   const { banner, error, info, heading, spinner, summary } = await import("./ui.js");
 
-  type IntegrationId = "github" | "zendesk" | "gchat";
+  type CliIntegrationId = "github" | "zendesk" | "gchat" | "codex" | "claude_code" | "opencode";
   interface IntegrationSummaryItem {
-    id: IntegrationId;
+    id: CliIntegrationId;
     name: string;
     status: "not_configured" | "configured" | "connected" | "error";
     detail?: string;
@@ -85,6 +88,18 @@ async function main() {
   gchatProvider.setCredentialResolver(credentialResolver);
   registry.register(gchatProvider);
 
+  const codexProvider = new CodexProvider(config, db);
+  codexProvider.setCredentialResolver(credentialResolver);
+  registry.register(codexProvider);
+
+  const claudeCodeProvider = new ClaudeCodeProvider(config, db);
+  claudeCodeProvider.setCredentialResolver(credentialResolver);
+  registry.register(claudeCodeProvider);
+
+  const openCodeProvider = new OpenCodeProvider(config, db);
+  openCodeProvider.setCredentialResolver(credentialResolver);
+  registry.register(openCodeProvider);
+
   try {
     switch (command) {
       case "setup":
@@ -131,7 +146,7 @@ async function main() {
     heading("Health Checks");
 
     const tenantId = process.env.ZENDESK_TENANT_ID ?? process.env.GCHAT_TENANT_ID ?? "default";
-    const integrationIds: IntegrationId[] = ["github", "zendesk", "gchat"];
+    const integrationIds: CliIntegrationId[] = ["github", "zendesk", "gchat", "codex", "claude_code", "opencode"];
     const items: IntegrationSummaryItem[] = [];
 
     for (const id of integrationIds) {

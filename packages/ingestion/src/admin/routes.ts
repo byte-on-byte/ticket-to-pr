@@ -1,8 +1,11 @@
+import { eq } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
+import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Config } from "../config.js";
 import type { IntegrationRegistry } from "../integrations/registry.js";
 import type { CredentialResolver } from "../services/credential-resolver.js";
 import type { IntegrationId } from "../integrations/types.js";
+import { tenants } from "../db/schema.js";
 import { logger } from "../shared/logger.js";
 
 export function registerAdminRoutes(
@@ -10,6 +13,7 @@ export function registerAdminRoutes(
   config: Config,
   registry: IntegrationRegistry,
   credentialResolver: CredentialResolver,
+  db: NodePgDatabase<any>,
 ): void {
   const defaultTenantId = "default";
 
@@ -208,5 +212,51 @@ export function registerAdminRoutes(
     }
 
     return { success: true, message: `${id} disconnected` };
+  });
+
+  // GET /api/admin/coding-agent — get active coding agent for tenant
+  app.get("/api/admin/coding-agent", async (request) => {
+    const tenantId =
+      (request.query as Record<string, string>)?.tenantId ?? defaultTenantId;
+
+    const [tenant] = await db
+      .select({ activeCodingAgent: tenants.activeCodingAgent })
+      .from(tenants)
+      .where(eq(tenants.tenantId, tenantId))
+      .limit(1);
+
+    return { activeCodingAgent: tenant?.activeCodingAgent ?? null };
+  });
+
+  // POST /api/admin/coding-agent — set active coding agent for tenant
+  app.post("/api/admin/coding-agent", async (request, reply) => {
+    const body = request.body as { tenantId?: string; agentId?: string };
+    const tenantId = body?.tenantId ?? defaultTenantId;
+    const agentId = body?.agentId;
+
+    if (!agentId) {
+      return reply.status(400).send({ error: "agentId is required" });
+    }
+
+    const validAgents: IntegrationId[] = ["codex", "claude_code", "opencode"];
+    if (!validAgents.includes(agentId as IntegrationId)) {
+      return reply.status(400).send({ error: `Invalid agent: ${agentId}. Must be one of: ${validAgents.join(", ")}` });
+    }
+
+    // Verify credentials exist for the chosen agent
+    const hasCreds = await credentialResolver.hasCredentials(agentId as IntegrationId, tenantId);
+    if (!hasCreds) {
+      return reply.status(400).send({
+        error: `No credentials configured for ${agentId}. Configure the agent first.`,
+      });
+    }
+
+    // Update the tenant row
+    const result = await db
+      .update(tenants)
+      .set({ activeCodingAgent: agentId, updatedAt: new Date() })
+      .where(eq(tenants.tenantId, tenantId));
+
+    return { success: true, activeCodingAgent: agentId };
   });
 }

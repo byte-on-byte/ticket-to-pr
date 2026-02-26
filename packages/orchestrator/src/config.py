@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     codex_model: str = ""
     opencode_model: str = ""
 
+    # Encryption (same ENCRYPTION_KEY as ingestion, for reading credentials)
+    encryption_key: str = ""
+
     # Feature flags
     enable_follow_ups: bool = True
 

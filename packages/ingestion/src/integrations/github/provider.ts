@@ -19,6 +19,7 @@ export class GitHubProvider implements IntegrationProvider {
     description:
       "Create a GitHub App to receive installation webhooks and create pull requests.",
     icon: "github",
+    category: "source",
     setupMethods: ["manifest"],
     configFields: [
       {

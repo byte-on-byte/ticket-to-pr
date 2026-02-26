@@ -1,3 +1,4 @@
+import { eq } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Config } from "../config.js";
 import type { IntegrationId } from "../integrations/types.js";
@@ -6,6 +7,9 @@ import type { CredentialResolver } from "../services/credential-resolver.js";
 import type { GitHubProvider } from "../integrations/github/provider.js";
 import type { ZendeskProvider } from "../integrations/zendesk/provider.js";
 import type { GChatProvider } from "../integrations/gchat/provider.js";
+import type { CodexProvider } from "../integrations/codex/provider.js";
+import type { ClaudeCodeProvider } from "../integrations/claude-code/provider.js";
+import type { OpenCodeProvider } from "../integrations/opencode/provider.js";
 import {
   selectIntegrations,
   askTenantId,
@@ -17,6 +21,10 @@ import { banner, success, error, info, summary, type IntegrationSummaryItem } fr
 import { runGitHubFlow } from "./flows/github.js";
 import { runZendeskFlow } from "./flows/zendesk.js";
 import { runGChatFlow } from "./flows/gchat.js";
+import { runCodexFlow } from "./flows/codex.js";
+import { runClaudeCodeFlow } from "./flows/claude-code.js";
+import { runOpenCodeFlow } from "./flows/opencode.js";
+import { tenants } from "../db/schema.js";
 
 export interface SetupOptions {
   nonInteractive?: boolean;
@@ -114,6 +122,73 @@ export async function runSetup(
         });
         break;
       }
+    }
+  }
+
+  // Coding agent selection
+  const { select } = await import("@inquirer/prompts");
+  const codingAgent = await select<"codex" | "claude_code" | "opencode" | "skip">({
+    message: "Select a coding agent:",
+    choices: [
+      { name: "Codex (OpenAI)", value: "codex" },
+      { name: "Claude Code (Anthropic)", value: "claude_code" },
+      { name: "OpenCode", value: "opencode" },
+      { name: "Skip for now", value: "skip" },
+    ],
+  });
+
+  if (codingAgent !== "skip") {
+    let agentResult = { configured: false };
+
+    switch (codingAgent) {
+      case "codex": {
+        const provider = registry.get("codex") as CodexProvider | undefined;
+        if (provider) {
+          agentResult = await runCodexFlow(provider, credentialResolver, tenantId);
+        } else {
+          error("Codex provider not found");
+        }
+        break;
+      }
+      case "claude_code": {
+        const provider = registry.get("claude_code") as ClaudeCodeProvider | undefined;
+        if (provider) {
+          agentResult = await runClaudeCodeFlow(provider, credentialResolver, tenantId);
+        } else {
+          error("Claude Code provider not found");
+        }
+        break;
+      }
+      case "opencode": {
+        const provider = registry.get("opencode") as OpenCodeProvider | undefined;
+        if (provider) {
+          agentResult = await runOpenCodeFlow(provider, credentialResolver, tenantId);
+        } else {
+          error("OpenCode provider not found");
+        }
+        break;
+      }
+    }
+
+    if (agentResult.configured) {
+      // Set as active coding agent on tenant
+      await db
+        .update(tenants)
+        .set({ activeCodingAgent: codingAgent, updatedAt: new Date() })
+        .where(eq(tenants.tenantId, tenantId));
+
+      results.push({
+        id: codingAgent as IntegrationId,
+        name: registry.get(codingAgent as IntegrationId)?.manifest.name ?? codingAgent,
+        status: "configured",
+        detail: "Active coding agent",
+      });
+    } else {
+      results.push({
+        id: codingAgent as IntegrationId,
+        name: registry.get(codingAgent as IntegrationId)?.manifest.name ?? codingAgent,
+        status: "error",
+      });
     }
   }
 
@@ -220,6 +295,34 @@ async function runNonInteractiveSetup(
     }
   } else {
     results.push({ id: "gchat", name: "Google Chat", status: "not_configured" });
+  }
+
+  // Coding agent (non-interactive)
+  const codingAgentEnv = config.CODING_AGENT;
+  const agentMap: Record<string, { id: IntegrationId; name: string; envKey: string | undefined }> = {
+    codex: { id: "codex", name: "Codex", envKey: config.CODEX_API_KEY ?? config.OPENAI_API_KEY },
+    claude: { id: "claude_code", name: "Claude Code", envKey: config.ANTHROPIC_API_KEY_AGENT ?? config.ANTHROPIC_API_KEY },
+    opencode: { id: "opencode", name: "OpenCode", envKey: config.OPENCODE_API_KEY },
+  };
+
+  if (codingAgentEnv && agentMap[codingAgentEnv]) {
+    const agent = agentMap[codingAgentEnv];
+    if (agent.envKey) {
+      const credentials: Record<string, string> = { apiKey: agent.envKey, authMethod: "api_key" };
+      await credentialResolver.store(agent.id, tenantId, credentials);
+
+      // Set active coding agent
+      await _db
+        .update(tenants)
+        .set({ activeCodingAgent: agent.id, updatedAt: new Date() })
+        .where(eq(tenants.tenantId, tenantId));
+
+      success(`${agent.name} credentials stored and set as active coding agent`);
+      results.push({ id: agent.id, name: agent.name, status: "configured", detail: "Active coding agent" });
+    } else {
+      error(`CODING_AGENT=${codingAgentEnv} but no API key found in environment`);
+      results.push({ id: agent.id, name: agent.name, status: "error" });
+    }
   }
 
   summary(results);

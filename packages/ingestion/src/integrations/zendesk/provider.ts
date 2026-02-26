@@ -19,6 +19,7 @@ export class ZendeskProvider implements IntegrationProvider {
     description:
       "Connect Zendesk to receive support tickets via webhook and post updates as internal notes.",
     icon: "zendesk",
+    category: "source",
     setupMethods: ["oauth", "api_key"],
     configFields: [
       {

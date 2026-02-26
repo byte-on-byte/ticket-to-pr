@@ -37,6 +37,12 @@ const configSchema = z.object({
   OPENAI_API_KEY: z.string().optional(),
   OPENAI_MODEL: z.string().default("gpt-4o"),
 
+  // Coding agent
+  CODING_AGENT: z.string().optional(), // "codex", "claude", or "opencode"
+  CODEX_API_KEY: z.string().optional(),
+  ANTHROPIC_API_KEY_AGENT: z.string().optional(), // For Claude Code agent (separate from general ANTHROPIC_API_KEY)
+  OPENCODE_API_KEY: z.string().optional(),
+
   // Admin / Integration Onboarding
   ENCRYPTION_KEY: z.string().optional(), // 64-char hex string for AES-256-GCM
   ADMIN_API_KEY: z.string().optional(),

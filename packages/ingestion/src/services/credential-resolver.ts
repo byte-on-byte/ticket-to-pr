@@ -160,6 +160,18 @@ export class CredentialResolver {
           oauthClientSecret: this.config.GCHAT_OAUTH_CLIENT_SECRET,
           oauthRefreshToken: this.config.GCHAT_OAUTH_REFRESH_TOKEN,
         });
+      case "codex":
+        return this.pickDefined({
+          apiKey: this.config.CODEX_API_KEY ?? this.config.OPENAI_API_KEY,
+        });
+      case "claude_code":
+        return this.pickDefined({
+          apiKey: this.config.ANTHROPIC_API_KEY_AGENT ?? this.config.ANTHROPIC_API_KEY,
+        });
+      case "opencode":
+        return this.pickDefined({
+          apiKey: this.config.OPENCODE_API_KEY,
+        });
       default:
         return {};
     }

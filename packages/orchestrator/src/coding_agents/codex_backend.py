@@ -9,6 +9,10 @@ from src.shared.logger import logger
 
 
 class CodexBackend(CodingAgent):
+    def __init__(self, api_key: str = "", model: str = "") -> None:
+        self._api_key = api_key
+        self._model = model
+
     async def run(self, prompt: str, working_dir: str) -> CodingAgentResult:
         log = logger.bind(backend="codex")
         log.info("Starting Codex CLI agent", cwd=working_dir)
@@ -19,14 +23,17 @@ class CodexBackend(CodingAgent):
             "--sandbox", "danger-full-access",
             "--skip-git-repo-check",
         ]
-        if settings.codex_model:
-            cmd.extend(["--model", settings.codex_model])
 
-        # Build subprocess env: if no codex-specific API key is configured,
-        # strip OPENAI_API_KEY so Codex falls back to OAuth tokens.
+        model = self._model or settings.codex_model
+        if model:
+            cmd.extend(["--model", model])
+
+        # Build subprocess env: if an API key is available, inject it.
+        # Otherwise strip OPENAI_API_KEY so Codex falls back to OAuth tokens.
         env = os.environ.copy()
-        if settings.codex_api_key:
-            env["OPENAI_API_KEY"] = settings.codex_api_key
+        api_key = self._api_key or settings.codex_api_key
+        if api_key:
+            env["OPENAI_API_KEY"] = api_key
         else:
             env.pop("OPENAI_API_KEY", None)
 

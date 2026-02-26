@@ -55,6 +55,7 @@ export const tenants = pgTable("tenants", {
   tenantId: varchar("tenant_id", { length: 255 }).notNull().unique(),
   githubInstallationId: bigint("github_installation_id", { mode: "number" }),
   githubOrg: varchar("github_org", { length: 255 }),
+  activeCodingAgent: varchar("active_coding_agent", { length: 50 }),
   status: varchar("status", { length: 50 }).notNull().default("active"),
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()

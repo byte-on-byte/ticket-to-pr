@@ -85,6 +85,7 @@ class Tenant(Base):
     tenant_id = Column(String(255), nullable=False, unique=True)
     github_installation_id = Column(BigInteger, nullable=True)
     github_org = Column(String(255), nullable=True)
+    active_coding_agent = Column(String(50), nullable=True)
     status = Column(String(50), nullable=False, default="active")
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)

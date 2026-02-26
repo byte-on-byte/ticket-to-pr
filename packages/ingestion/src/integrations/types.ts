@@ -1,6 +1,8 @@
 import type { FastifyInstance } from "fastify";
 
-export type IntegrationId = "github" | "zendesk" | "gchat";
+export type IntegrationId = "github" | "zendesk" | "gchat" | "codex" | "claude_code" | "opencode";
+
+export type IntegrationCategory = "source" | "coding_agent";
 
 export type ConnectionStatus =
   | "not_configured"
@@ -8,7 +10,7 @@ export type ConnectionStatus =
   | "connected"
   | "error";
 
-export type SetupMethod = "oauth" | "manifest" | "api_key" | "file_upload" | "guided";
+export type SetupMethod = "oauth" | "manifest" | "api_key" | "file_upload" | "guided" | "device_code";
 
 export interface ConfigField {
   key: string;
@@ -24,6 +26,7 @@ export interface IntegrationManifest {
   name: string;
   description: string;
   icon: string;
+  category: IntegrationCategory;
   setupMethods: SetupMethod[];
   configFields: ConfigField[];
   docsUrl?: string;

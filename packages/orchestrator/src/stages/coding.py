@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 
-from src.coding_agents import get_coding_agent
+from src.coding_agents.factory import get_coding_agent
 from src.config import settings
 from src.pipeline.types import PipelineContext, PipelineStage
 from src.shared.logger import logger
@@ -33,6 +33,25 @@ Navigate to the relevant repo(s) to make changes.
 5. Provide a brief summary of what you changed and why
 
 Focus on making minimal, targeted changes. Do not refactor unrelated code."""
+
+
+def _global_fallback_credentials(backend_id: str) -> dict:
+    """Map old global env var settings to credential dicts for backward compat."""
+    if backend_id in ("codex",):
+        creds = {}
+        if settings.codex_api_key:
+            creds["apiKey"] = settings.codex_api_key
+        if settings.codex_model:
+            creds["model"] = settings.codex_model
+        return creds
+    if backend_id in ("claude", "claude_code"):
+        return {}  # Claude Code SDK reads ANTHROPIC_API_KEY from env
+    if backend_id == "opencode":
+        creds = {}
+        if settings.opencode_model:
+            creds["model"] = settings.opencode_model
+        return creds
+    return {}
 
 
 class CodingStage(PipelineStage):
@@ -95,8 +114,28 @@ class CodingStage(PipelineStage):
             prompt += f"\n\n## Previous Attempt Failed\n{ctx.error}\nPlease fix the issues above."
             ctx.error = None  # Reset error for retry
 
-        agent = get_coding_agent()
-        log.info("Running coding agent", backend=settings.coding_agent, cwd=session.working_dir)
+        # Resolve per-tenant coding agent and credentials
+        backend_id = settings.coding_agent
+        credentials: dict = {}
+
+        if ctx.tenant_id and settings.encryption_key:
+            try:
+                from src.db.session import async_session_factory
+                from src.services.credential_reader import CredentialReader
+
+                async with async_session_factory() as db_session:
+                    backend_id = await CredentialReader.get_active_agent(ctx.tenant_id, db_session)
+                    db_creds = await CredentialReader.get_credentials(backend_id, ctx.tenant_id, db_session)
+                    if db_creds:
+                        credentials = db_creds
+            except Exception as e:
+                log.warning("Per-tenant credential resolution failed, using global fallback", error=str(e))
+
+        if not credentials:
+            credentials = _global_fallback_credentials(backend_id)
+
+        agent = get_coding_agent(backend_id, credentials)
+        log.info("Running coding agent", backend=backend_id, cwd=session.working_dir)
 
         try:
             async with asyncio.timeout(settings.coding_timeout_seconds):

@@ -40,269 +40,475 @@
       </div>
     </template>
 
-    <!-- Integration cards -->
-    <div class="integration-grid" x-show="!loading">
-      <template x-for="integration in integrations" :key="integration.id">
-        <div class="integration-card">
-          <div class="card-header">
-            <div class="card-icon" x-text="iconForIntegration(integration.id)"></div>
-            <div>
-              <div class="card-title" x-text="integration.manifest.name"></div>
-              <span class="status-badge" :class="'status-' + integration.status">
-                <span class="dot"></span>
-                <span x-text="statusLabel(integration.status)"></span>
-              </span>
+    <div x-show="!loading">
+      <!-- Source Integrations -->
+      <div class="section-header">Source Integrations</div>
+      <div class="integration-grid">
+        <template x-for="integration in sourceIntegrations" :key="integration.id">
+          <div class="integration-card">
+            <div class="card-header">
+              <div class="card-icon" x-text="iconForIntegration(integration.id)"></div>
+              <div>
+                <div class="card-title" x-text="integration.manifest.name"></div>
+                <span class="status-badge" :class="'status-' + integration.status">
+                  <span class="dot"></span>
+                  <span x-text="statusLabel(integration.status)"></span>
+                </span>
+              </div>
             </div>
-          </div>
 
-          <div class="card-description" x-text="integration.manifest.description"></div>
+            <div class="card-description" x-text="integration.manifest.description"></div>
 
-          <!-- Health check info -->
-          <template x-if="integration.lastHealthCheck">
-            <div class="alert" :class="integration.lastHealthCheck.healthy ? 'alert-success' : 'alert-error'">
-              <span x-text="integration.lastHealthCheck.message"></span>
+            <!-- Health check info -->
+            <template x-if="integration.lastHealthCheck">
+              <div class="alert" :class="integration.lastHealthCheck.healthy ? 'alert-success' : 'alert-error'">
+                <span x-text="integration.lastHealthCheck.message"></span>
+              </div>
+            </template>
+
+            <div class="card-actions">
+              <button
+                class="btn btn-primary"
+                @click="toggleExpand(integration.id)"
+                x-text="integration.status === 'not_configured' ? 'Connect' : 'Configure'"
+              ></button>
+              <button
+                class="btn btn-secondary"
+                @click="runHealthCheck(integration.id)"
+                x-show="integration.status !== 'not_configured'"
+              >Health Check</button>
+              <button
+                class="btn btn-danger"
+                @click="disconnect(integration.id)"
+                x-show="integration.status !== 'not_configured'"
+              >Disconnect</button>
             </div>
-          </template>
 
-          <div class="card-actions">
-            <button
-              class="btn btn-primary"
-              @click="toggleExpand(integration.id)"
-              x-text="integration.status === 'not_configured' ? 'Connect' : 'Configure'"
-            ></button>
-            <button
-              class="btn btn-secondary"
-              @click="runHealthCheck(integration.id)"
-              x-show="integration.status !== 'not_configured'"
-            >Health Check</button>
-            <button
-              class="btn btn-danger"
-              @click="disconnect(integration.id)"
-              x-show="integration.status !== 'not_configured'"
-            >Disconnect</button>
-          </div>
+            <!-- Expanded setup panel -->
+            <template x-if="expandedId === integration.id">
+              <div class="setup-panel">
+                <!-- GitHub setup -->
+                <template x-if="integration.id === 'github'">
+                  <div x-data="githubSetup">
+                    <h3>Connect GitHub</h3>
+                    <p class="card-description">Create a GitHub App with one click using the manifest flow. All permissions and webhook URLs are pre-configured.</p>
 
-          <!-- Expanded setup panel -->
-          <template x-if="expandedId === integration.id">
-            <div class="setup-panel">
-              <!-- GitHub setup -->
-              <template x-if="integration.id === 'github'">
-                <div x-data="githubSetup">
-                  <h3>Connect GitHub</h3>
-                  <p class="card-description">Create a GitHub App with one click using the manifest flow. All permissions and webhook URLs are pre-configured.</p>
+                    <template x-if="error">
+                      <div class="alert alert-error" x-text="error"></div>
+                    </template>
 
-                  <template x-if="error">
-                    <div class="alert alert-error" x-text="error"></div>
-                  </template>
+                    <button class="btn btn-primary" @click="startManifestFlow()" :disabled="loading">
+                      <span x-show="!loading">Create GitHub App</span>
+                      <span x-show="loading">Redirecting to GitHub...</span>
+                    </button>
 
-                  <button class="btn btn-primary" @click="startManifestFlow()" :disabled="loading">
-                    <span x-show="!loading">Create GitHub App</span>
-                    <span x-show="loading">Redirecting to GitHub...</span>
-                  </button>
-
-                  <div class="alert alert-info" style="margin-top: 1rem;">
-                    You'll be redirected to GitHub to create the app. After creation, you'll be sent back here automatically.
+                    <div class="alert alert-info" style="margin-top: 1rem;">
+                      You'll be redirected to GitHub to create the app. After creation, you'll be sent back here automatically.
+                    </div>
                   </div>
-                </div>
-              </template>
+                </template>
 
-              <!-- Zendesk setup -->
-              <template x-if="integration.id === 'zendesk'">
-                <div x-data="zendeskSetup">
-                  <h3>Connect Zendesk</h3>
+                <!-- Zendesk setup -->
+                <template x-if="integration.id === 'zendesk'">
+                  <div x-data="zendeskSetup">
+                    <h3>Connect Zendesk</h3>
 
-                  <template x-if="error">
-                    <div class="alert alert-error" x-text="error"></div>
-                  </template>
-                  <template x-if="success">
-                    <div class="alert alert-success" x-text="success"></div>
-                  </template>
+                    <template x-if="error">
+                      <div class="alert alert-error" x-text="error"></div>
+                    </template>
+                    <template x-if="success">
+                      <div class="alert alert-success" x-text="success"></div>
+                    </template>
 
-                  <div class="form-group">
-                    <label>Zendesk Subdomain</label>
-                    <input type="text" x-model="subdomain" placeholder="your-company">
-                    <div class="help-text">The subdomain from your-company.zendesk.com</div>
+                    <div class="form-group">
+                      <label>Zendesk Subdomain</label>
+                      <input type="text" x-model="subdomain" placeholder="your-company">
+                      <div class="help-text">The subdomain from your-company.zendesk.com</div>
+                    </div>
+                    <div class="form-group">
+                      <label>Agent Email</label>
+                      <input type="email" x-model="email" placeholder="agent@company.com">
+                    </div>
+                    <div class="form-group">
+                      <label>API Token</label>
+                      <input type="password" x-model="apiToken" placeholder="Zendesk API token">
+                      <div class="help-text">Generate in Zendesk Admin > Channels > API</div>
+                    </div>
+
+                    <button class="btn btn-primary" @click="submitCredentials()" :disabled="loading || !subdomain || !email || !apiToken">
+                      <span x-show="!loading">Connect & Create Webhook</span>
+                      <span x-show="loading">Connecting...</span>
+                    </button>
                   </div>
-                  <div class="form-group">
-                    <label>Agent Email</label>
-                    <input type="email" x-model="email" placeholder="agent@company.com">
-                  </div>
-                  <div class="form-group">
-                    <label>API Token</label>
-                    <input type="password" x-model="apiToken" placeholder="Zendesk API token">
-                    <div class="help-text">Generate in Zendesk Admin > Channels > API</div>
-                  </div>
+                </template>
 
-                  <button class="btn btn-primary" @click="submitCredentials()" :disabled="loading || !subdomain || !email || !apiToken">
-                    <span x-show="!loading">Connect & Create Webhook</span>
-                    <span x-show="loading">Connecting...</span>
-                  </button>
-                </div>
-              </template>
+                <!-- Google Chat setup -->
+                <template x-if="integration.id === 'gchat'">
+                  <div x-data="gchatSetup">
+                    <h3>Connect Google Chat</h3>
 
-              <!-- Google Chat setup -->
-              <template x-if="integration.id === 'gchat'">
-                <div x-data="gchatSetup">
-                  <h3>Connect Google Chat</h3>
+                    <template x-if="error">
+                      <div class="alert alert-error" x-text="error"></div>
+                    </template>
+                    <template x-if="success">
+                      <div class="alert alert-success" x-text="success"></div>
+                    </template>
 
-                  <template x-if="error">
-                    <div class="alert alert-error" x-text="error"></div>
-                  </template>
-                  <template x-if="success">
-                    <div class="alert alert-success" x-text="success"></div>
-                  </template>
+                    <!-- Webhook info after setup -->
+                    <template x-if="webhookInfo">
+                      <div class="alert alert-info" style="margin-bottom: 1rem;">
+                        <p style="margin-bottom: 0.5rem;"><strong>Next step:</strong> Configure the Chat App in GCP Console.</p>
+                        <div class="form-group" style="margin-bottom: 0.5rem;">
+                          <label>Webhook URL (copy this):</label>
+                          <div class="copy-field">
+                            <input type="text" :value="jsOrigin + '/webhooks/gchat?token=' + webhookInfo.token" readonly>
+                            <button class="btn btn-secondary" @click="copyToClipboard(jsOrigin + '/webhooks/gchat?token=' + webhookInfo.token, 'webhook')">
+                              <span x-text="copied === 'webhook' ? 'Copied!' : 'Copy'"></span>
+                            </button>
+                          </div>
+                        </div>
+                        <a :href="'https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=' + webhookInfo.projectId" target="_blank" class="btn btn-secondary" style="margin-top: 0.5rem;">
+                          Open GCP Console
+                        </a>
+                      </div>
+                    </template>
 
-                  <!-- Webhook info after setup -->
-                  <template x-if="webhookInfo">
-                    <div class="alert alert-info" style="margin-bottom: 1rem;">
-                      <p style="margin-bottom: 0.5rem;"><strong>Next step:</strong> Configure the Chat App in GCP Console.</p>
-                      <div class="form-group" style="margin-bottom: 0.5rem;">
-                        <label>Webhook URL (copy this):</label>
-                        <div class="copy-field">
-                          <input type="text" :value="jsOrigin + '/webhooks/gchat?token=' + webhookInfo.token" readonly>
-                          <button class="btn btn-secondary" @click="copyToClipboard(jsOrigin + '/webhooks/gchat?token=' + webhookInfo.token, 'webhook')">
-                            <span x-text="copied === 'webhook' ? 'Copied!' : 'Copy'"></span>
-                          </button>
+                    <!-- Mode selector -->
+                    <template x-if="!mode && !success">
+                      <div>
+                        <p class="card-description" style="margin-bottom: 1rem;">Choose how you'd like to set up Google Chat:</p>
+                        <div style="display: flex; gap: 0.75rem;">
+                          <button class="btn btn-primary" @click="mode = 'guided'">Guided Setup (recommended)</button>
+                          <button class="btn btn-secondary" @click="mode = 'upload'">Upload Service Account Key</button>
                         </div>
                       </div>
-                      <a :href="'https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=' + webhookInfo.projectId" target="_blank" class="btn btn-secondary" style="margin-top: 0.5rem;">
-                        Open GCP Console
-                      </a>
-                    </div>
-                  </template>
+                    </template>
 
-                  <!-- Mode selector -->
-                  <template x-if="!mode && !success">
-                    <div>
-                      <p class="card-description" style="margin-bottom: 1rem;">Choose how you'd like to set up Google Chat:</p>
-                      <div style="display: flex; gap: 0.75rem;">
-                        <button class="btn btn-primary" @click="mode = 'guided'">Guided Setup (recommended)</button>
-                        <button class="btn btn-secondary" @click="mode = 'upload'">Upload Service Account Key</button>
+                    <!-- Upload mode -->
+                    <template x-if="mode === 'upload' && !success">
+                      <div>
+                        <button class="btn btn-secondary" @click="mode = null" style="margin-bottom: 1rem; padding: 0.25rem 0.5rem; font-size: 0.75rem;">&larr; Back</button>
+                        <div class="form-group">
+                          <label>Service Account Key (JSON)</label>
+                          <textarea x-model="serviceAccountKey" placeholder='Paste the contents of your service account key JSON file...' rows="4"></textarea>
+                        </div>
+                        <button class="btn btn-primary" @click="uploadServiceAccount()" :disabled="loading || !serviceAccountKey">
+                          <span x-show="!loading">Upload & Configure</span>
+                          <span x-show="loading">Uploading...</span>
+                        </button>
                       </div>
-                    </div>
-                  </template>
+                    </template>
 
-                  <!-- Upload mode -->
-                  <template x-if="mode === 'upload' && !success">
-                    <div>
-                      <button class="btn btn-secondary" @click="mode = null" style="margin-bottom: 1rem; padding: 0.25rem 0.5rem; font-size: 0.75rem;">&larr; Back</button>
-                      <div class="form-group">
-                        <label>Service Account Key (JSON)</label>
-                        <textarea x-model="serviceAccountKey" placeholder='Paste the contents of your service account key JSON file...' rows="4"></textarea>
-                      </div>
-                      <button class="btn btn-primary" @click="uploadServiceAccount()" :disabled="loading || !serviceAccountKey">
-                        <span x-show="!loading">Upload & Configure</span>
-                        <span x-show="loading">Uploading...</span>
-                      </button>
-                    </div>
-                  </template>
+                    <!-- Guided wizard mode -->
+                    <template x-if="mode === 'guided' && !success">
+                      <div>
+                        <button class="btn btn-secondary" @click="step > 1 ? prevStep() : mode = null" style="margin-bottom: 1rem; padding: 0.25rem 0.5rem; font-size: 0.75rem;">&larr; Back</button>
 
-                  <!-- Guided wizard mode -->
-                  <template x-if="mode === 'guided' && !success">
-                    <div>
-                      <button class="btn btn-secondary" @click="step > 1 ? prevStep() : mode = null" style="margin-bottom: 1rem; padding: 0.25rem 0.5rem; font-size: 0.75rem;">&larr; Back</button>
+                        <!-- Progress -->
+                        <div style="display: flex; gap: 0.5rem; margin-bottom: 1.5rem;">
+                          <template x-for="s in [1,2,3,4]" :key="s">
+                            <div style="flex: 1; height: 4px; border-radius: 2px;" :style="s <= step ? 'background: var(--primary)' : 'background: var(--border)'"></div>
+                          </template>
+                        </div>
 
-                      <!-- Progress -->
-                      <div style="display: flex; gap: 0.5rem; margin-bottom: 1.5rem;">
-                        <template x-for="s in [1,2,3,4]" :key="s">
-                          <div style="flex: 1; height: 4px; border-radius: 2px;" :style="s <= step ? 'background: var(--primary)' : 'background: var(--border)'"></div>
+                        <!-- Step 1: Project ID -->
+                        <template x-if="step === 1">
+                          <div>
+                            <h4 style="margin-bottom: 0.5rem;">Step 1: GCP Project ID</h4>
+                            <p class="card-description" style="margin-bottom: 1rem;">Enter the Google Cloud project you want to use for the Chat bot.</p>
+                            <div class="form-group">
+                              <label>GCP Project ID</label>
+                              <input type="text" x-model="gcpProjectId" placeholder="my-gcp-project">
+                              <div class="help-text">Find this at the top of your <a href="https://console.cloud.google.com" target="_blank">Google Cloud Console</a>.</div>
+                            </div>
+                            <button class="btn btn-primary" @click="nextStep()" :disabled="!gcpProjectId">Continue</button>
+                          </div>
+                        </template>
+
+                        <!-- Step 2: OAuth Consent Screen -->
+                        <template x-if="step === 2">
+                          <div>
+                            <h4 style="margin-bottom: 0.5rem;">Step 2: OAuth Consent Screen</h4>
+                            <p class="card-description" style="margin-bottom: 1rem;">If you haven't already, set up an OAuth consent screen for your project.</p>
+                            <ol style="margin: 0 0 1rem 1.25rem; line-height: 1.8; color: var(--text);">
+                              <li>Click the button below to open the consent screen page</li>
+                              <li>If prompted, select <strong>Internal</strong> (for Workspace) or <strong>External</strong></li>
+                              <li>Fill in the required fields (app name, support email) and save</li>
+                              <li>If External, add yourself as a test user</li>
+                            </ol>
+                            <a :href="consentScreenUrl" target="_blank" class="btn btn-secondary" style="margin-bottom: 1rem;">
+                              Open OAuth Consent Screen &nearr;
+                            </a>
+                            <br>
+                            <button class="btn btn-primary" @click="nextStep()" style="margin-top: 0.5rem;">I've done this &rarr;</button>
+                          </div>
+                        </template>
+
+                        <!-- Step 3: Create OAuth Client -->
+                        <template x-if="step === 3">
+                          <div>
+                            <h4 style="margin-bottom: 0.5rem;">Step 3: Create OAuth Client</h4>
+                            <p class="card-description" style="margin-bottom: 1rem;">Create an OAuth 2.0 Client ID for this app.</p>
+                            <ol style="margin: 0 0 1rem 1.25rem; line-height: 1.8; color: var(--text);">
+                              <li>Click the button below to open the credential creation page</li>
+                              <li>Set Application type to <strong>Web application</strong></li>
+                              <li>Under <strong>Authorized JavaScript origins</strong>, add:</li>
+                            </ol>
+                            <div class="form-group" style="margin: 0 0 1rem 1.25rem;">
+                              <div class="copy-field">
+                                <input type="text" :value="jsOrigin" readonly>
+                                <button class="btn btn-secondary" @click="copyToClipboard(jsOrigin, 'origin')">
+                                  <span x-text="copied === 'origin' ? 'Copied!' : 'Copy'"></span>
+                                </button>
+                              </div>
+                            </div>
+                            <ol start="4" style="margin: 0 0 1rem 1.25rem; line-height: 1.8; color: var(--text);">
+                              <li>Leave <strong>Authorized redirect URIs</strong> empty</li>
+                              <li>Click <strong>Create</strong> and copy the Client ID and Client Secret below</li>
+                            </ol>
+                            <a :href="createCredentialUrl" target="_blank" class="btn btn-secondary" style="margin-bottom: 1rem;">
+                              Create OAuth Client &nearr;
+                            </a>
+                            <div class="form-group" style="margin-top: 0.5rem;">
+                              <label>Client ID</label>
+                              <input type="text" x-model="oauthClientId" placeholder="xxxx.apps.googleusercontent.com">
+                            </div>
+                            <div class="form-group">
+                              <label>Client Secret</label>
+                              <input type="password" x-model="oauthClientSecret" placeholder="GOCSPX-...">
+                            </div>
+                            <button class="btn btn-primary" @click="nextStep()" :disabled="!oauthClientId || !oauthClientSecret">Continue</button>
+                          </div>
+                        </template>
+
+                        <!-- Step 4: Connect -->
+                        <template x-if="step === 4">
+                          <div>
+                            <h4 style="margin-bottom: 0.5rem;">Step 4: Connect & Automate</h4>
+                            <p class="card-description" style="margin-bottom: 1rem;">
+                              Click below to sign in with Google. We'll automatically enable the Chat API, create a service account, and configure everything for you.
+                            </p>
+                            <div class="alert alert-info" style="margin-bottom: 1rem;">
+                              A Google sign-in popup will appear. Grant access to your GCP project <strong x-text="gcpProjectId"></strong>.
+                            </div>
+                            <button class="btn btn-primary" @click="connectWithGoogle()" :disabled="loading">
+                              <span x-show="!loading">Connect with Google</span>
+                              <span x-show="loading">Setting up...</span>
+                            </button>
+                          </div>
                         </template>
                       </div>
+                    </template>
+                  </div>
+                </template>
+              </div>
+            </template>
+          </div>
+        </template>
+      </div>
 
-                      <!-- Step 1: Project ID -->
-                      <template x-if="step === 1">
-                        <div>
-                          <h4 style="margin-bottom: 0.5rem;">Step 1: GCP Project ID</h4>
-                          <p class="card-description" style="margin-bottom: 1rem;">Enter the Google Cloud project you want to use for the Chat bot.</p>
-                          <div class="form-group">
-                            <label>GCP Project ID</label>
-                            <input type="text" x-model="gcpProjectId" placeholder="my-gcp-project">
-                            <div class="help-text">Find this at the top of your <a href="https://console.cloud.google.com" target="_blank">Google Cloud Console</a>.</div>
-                          </div>
-                          <button class="btn btn-primary" @click="nextStep()" :disabled="!gcpProjectId">Continue</button>
+      <!-- Coding Agent Integrations -->
+      <div class="section-header">Coding Agents</div>
+      <div class="integration-grid">
+        <template x-for="integration in codingAgentIntegrations" :key="integration.id">
+          <div class="integration-card">
+            <div class="card-header">
+              <div class="card-icon" x-text="iconForIntegration(integration.id)"></div>
+              <div>
+                <div class="card-title">
+                  <span x-text="integration.manifest.name"></span>
+                  <span class="badge-active" x-show="activeCodingAgent === integration.id">Active</span>
+                </div>
+                <span class="status-badge" :class="'status-' + integration.status">
+                  <span class="dot"></span>
+                  <span x-text="statusLabel(integration.status)"></span>
+                </span>
+              </div>
+            </div>
+
+            <div class="card-description" x-text="integration.manifest.description"></div>
+
+            <!-- Health check info -->
+            <template x-if="integration.lastHealthCheck">
+              <div class="alert" :class="integration.lastHealthCheck.healthy ? 'alert-success' : 'alert-error'">
+                <span x-text="integration.lastHealthCheck.message"></span>
+              </div>
+            </template>
+
+            <div class="card-actions">
+              <button
+                class="btn btn-primary"
+                @click="toggleExpand(integration.id)"
+                x-text="integration.status === 'not_configured' ? 'Connect' : 'Configure'"
+              ></button>
+              <button
+                class="btn btn-secondary"
+                @click="setActiveCodingAgent(integration.id)"
+                x-show="integration.status !== 'not_configured' && activeCodingAgent !== integration.id"
+              >Set as Active</button>
+              <button
+                class="btn btn-secondary"
+                @click="runHealthCheck(integration.id)"
+                x-show="integration.status !== 'not_configured'"
+              >Health Check</button>
+              <button
+                class="btn btn-danger"
+                @click="disconnect(integration.id)"
+                x-show="integration.status !== 'not_configured'"
+              >Disconnect</button>
+            </div>
+
+            <!-- Expanded setup panel -->
+            <template x-if="expandedId === integration.id">
+              <div class="setup-panel">
+                <!-- Codex setup -->
+                <template x-if="integration.id === 'codex'">
+                  <div x-data="codexSetup">
+                    <h3>Connect Codex</h3>
+
+                    <template x-if="error">
+                      <div class="alert alert-error" x-text="error"></div>
+                    </template>
+                    <template x-if="success">
+                      <div class="alert alert-success" x-text="success"></div>
+                    </template>
+
+                    <template x-if="!deviceCodeActive && !success">
+                      <div>
+                        <div class="form-group">
+                          <label>OpenAI API Key</label>
+                          <input type="password" x-model="apiKey" placeholder="sk-...">
+                          <div class="help-text">Leave empty to use device code login</div>
                         </div>
-                      </template>
-
-                      <!-- Step 2: OAuth Consent Screen -->
-                      <template x-if="step === 2">
-                        <div>
-                          <h4 style="margin-bottom: 0.5rem;">Step 2: OAuth Consent Screen</h4>
-                          <p class="card-description" style="margin-bottom: 1rem;">If you haven't already, set up an OAuth consent screen for your project.</p>
-                          <ol style="margin: 0 0 1rem 1.25rem; line-height: 1.8; color: var(--text);">
-                            <li>Click the button below to open the consent screen page</li>
-                            <li>If prompted, select <strong>Internal</strong> (for Workspace) or <strong>External</strong></li>
-                            <li>Fill in the required fields (app name, support email) and save</li>
-                            <li>If External, add yourself as a test user</li>
-                          </ol>
-                          <a :href="consentScreenUrl" target="_blank" class="btn btn-secondary" style="margin-bottom: 1rem;">
-                            Open OAuth Consent Screen &nearr;
-                          </a>
-                          <br>
-                          <button class="btn btn-primary" @click="nextStep()" style="margin-top: 0.5rem;">I've done this &rarr;</button>
+                        <div class="form-group">
+                          <label>Model (optional)</label>
+                          <input type="text" x-model="model" placeholder="o4-mini">
                         </div>
-                      </template>
 
-                      <!-- Step 3: Create OAuth Client -->
-                      <template x-if="step === 3">
-                        <div>
-                          <h4 style="margin-bottom: 0.5rem;">Step 3: Create OAuth Client</h4>
-                          <p class="card-description" style="margin-bottom: 1rem;">Create an OAuth 2.0 Client ID for this app.</p>
-                          <ol style="margin: 0 0 1rem 1.25rem; line-height: 1.8; color: var(--text);">
-                            <li>Click the button below to open the credential creation page</li>
-                            <li>Set Application type to <strong>Web application</strong></li>
-                            <li>Under <strong>Authorized JavaScript origins</strong>, add:</li>
-                          </ol>
-                          <div class="form-group" style="margin: 0 0 1rem 1.25rem;">
-                            <div class="copy-field">
-                              <input type="text" :value="jsOrigin" readonly>
-                              <button class="btn btn-secondary" @click="copyToClipboard(jsOrigin, 'origin')">
-                                <span x-text="copied === 'origin' ? 'Copied!' : 'Copy'"></span>
-                              </button>
-                            </div>
-                          </div>
-                          <ol start="4" style="margin: 0 0 1rem 1.25rem; line-height: 1.8; color: var(--text);">
-                            <li>Leave <strong>Authorized redirect URIs</strong> empty</li>
-                            <li>Click <strong>Create</strong> and copy the Client ID and Client Secret below</li>
-                          </ol>
-                          <a :href="createCredentialUrl" target="_blank" class="btn btn-secondary" style="margin-bottom: 1rem;">
-                            Create OAuth Client &nearr;
-                          </a>
-                          <div class="form-group" style="margin-top: 0.5rem;">
-                            <label>Client ID</label>
-                            <input type="text" x-model="oauthClientId" placeholder="xxxx.apps.googleusercontent.com">
-                          </div>
-                          <div class="form-group">
-                            <label>Client Secret</label>
-                            <input type="password" x-model="oauthClientSecret" placeholder="GOCSPX-...">
-                          </div>
-                          <button class="btn btn-primary" @click="nextStep()" :disabled="!oauthClientId || !oauthClientSecret">Continue</button>
-                        </div>
-                      </template>
-
-                      <!-- Step 4: Connect -->
-                      <template x-if="step === 4">
-                        <div>
-                          <h4 style="margin-bottom: 0.5rem;">Step 4: Connect & Automate</h4>
-                          <p class="card-description" style="margin-bottom: 1rem;">
-                            Click below to sign in with Google. We'll automatically enable the Chat API, create a service account, and configure everything for you.
-                          </p>
-                          <div class="alert alert-info" style="margin-bottom: 1rem;">
-                            A Google sign-in popup will appear. Grant access to your GCP project <strong x-text="gcpProjectId"></strong>.
-                          </div>
-                          <button class="btn btn-primary" @click="connectWithGoogle()" :disabled="loading">
-                            <span x-show="!loading">Connect with Google</span>
-                            <span x-show="loading">Setting up...</span>
+                        <div style="display: flex; gap: 0.75rem;">
+                          <button class="btn btn-primary" @click="submitApiKey()" :disabled="loading || !apiKey">
+                            <span x-show="!loading">Connect with API Key</span>
+                            <span x-show="loading">Connecting...</span>
+                          </button>
+                          <button class="btn btn-secondary" @click="startDeviceCode()" :disabled="loading">
+                            Login with ChatGPT
                           </button>
                         </div>
-                      </template>
-                    </div>
-                  </template>
-                </div>
-              </template>
-            </div>
-          </template>
-        </div>
-      </template>
+                      </div>
+                    </template>
+
+                    <!-- Device code display -->
+                    <template x-if="deviceCodeActive && !success">
+                      <div>
+                        <p class="card-description" style="margin-bottom: 1rem;">Enter this code at the URL below:</p>
+                        <div class="device-code-display" x-text="userCode"></div>
+                        <a :href="verificationUrl" target="_blank" class="btn btn-primary" style="margin-top: 1rem;">
+                          Open Verification Page
+                        </a>
+                        <div class="loading" style="padding: 1rem;">
+                          <div class="spinner"></div>
+                          Waiting for authorization...
+                        </div>
+                      </div>
+                    </template>
+                  </div>
+                </template>
+
+                <!-- Claude Code setup -->
+                <template x-if="integration.id === 'claude_code'">
+                  <div x-data="claudeCodeSetup">
+                    <h3>Connect Claude Code</h3>
+
+                    <template x-if="error">
+                      <div class="alert alert-error" x-text="error"></div>
+                    </template>
+                    <template x-if="success">
+                      <div class="alert alert-success" x-text="success"></div>
+                    </template>
+
+                    <template x-if="!success">
+                      <div>
+                        <div class="form-group">
+                          <label>Anthropic API Key</label>
+                          <input type="password" x-model="apiKey" placeholder="sk-ant-...">
+                          <div class="help-text">Generate at console.anthropic.com</div>
+                        </div>
+                        <div class="form-group">
+                          <label>Model (optional)</label>
+                          <input type="text" x-model="model" placeholder="claude-sonnet-4-6">
+                        </div>
+
+                        <button class="btn btn-primary" @click="submitApiKey()" :disabled="loading || !apiKey">
+                          <span x-show="!loading">Connect</span>
+                          <span x-show="loading">Connecting...</span>
+                        </button>
+                      </div>
+                    </template>
+                  </div>
+                </template>
+
+                <!-- OpenCode setup -->
+                <template x-if="integration.id === 'opencode'">
+                  <div x-data="openCodeSetup">
+                    <h3>Connect OpenCode</h3>
+
+                    <template x-if="error">
+                      <div class="alert alert-error" x-text="error"></div>
+                    </template>
+                    <template x-if="success">
+                      <div class="alert alert-success" x-text="success"></div>
+                    </template>
+
+                    <template x-if="!deviceCodeActive && !success">
+                      <div>
+                        <div class="form-group">
+                          <label>Provider</label>
+                          <input type="text" x-model="provider" placeholder="copilot">
+                          <div class="help-text">e.g. copilot, openai, anthropic</div>
+                        </div>
+                        <div class="form-group">
+                          <label>API Key</label>
+                          <input type="password" x-model="apiKey" placeholder="sk-...">
+                          <div class="help-text">Leave empty to use GitHub Copilot login</div>
+                        </div>
+                        <div class="form-group">
+                          <label>Model (optional)</label>
+                          <input type="text" x-model="model" placeholder="gpt-4.1">
+                        </div>
+
+                        <div style="display: flex; gap: 0.75rem;">
+                          <button class="btn btn-primary" @click="submitApiKey()" :disabled="loading || !apiKey">
+                            <span x-show="!loading">Connect with API Key</span>
+                            <span x-show="loading">Connecting...</span>
+                          </button>
+                          <button class="btn btn-secondary" @click="startDeviceCode()" :disabled="loading">
+                            Login with GitHub Copilot
+                          </button>
+                        </div>
+                      </div>
+                    </template>
+
+                    <!-- Device code display -->
+                    <template x-if="deviceCodeActive && !success">
+                      <div>
+                        <p class="card-description" style="margin-bottom: 1rem;">Enter this code at the URL below:</p>
+                        <div class="device-code-display" x-text="userCode"></div>
+                        <a :href="verificationUrl" target="_blank" class="btn btn-primary" style="margin-top: 1rem;">
+                          Open Verification Page
+                        </a>
+                        <div class="loading" style="padding: 1rem;">
+                          <div class="spinner"></div>
+                          Waiting for authorization...
+                        </div>
+                      </div>
+                    </template>
+                  </div>
+                </template>
+              </div>
+            </template>
+          </div>
+        </template>
+      </div>
     </div>
   </div>
 </body>

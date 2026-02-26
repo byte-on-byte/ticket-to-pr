@@ -18,6 +18,7 @@ export class GChatProvider implements IntegrationProvider {
     description:
       "Connect Google Chat to receive messages as tickets. Requires a GCP project with Chat API enabled.",
     icon: "gchat",
+    category: "source",
     setupMethods: ["oauth", "file_upload", "guided"],
     configFields: [
       {

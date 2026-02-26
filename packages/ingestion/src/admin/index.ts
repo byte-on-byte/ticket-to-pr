@@ -2,6 +2,7 @@ import { join, dirname } from "node:path";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { FastifyInstance } from "fastify";
+import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import fastifyStatic from "@fastify/static";
 import type { Config } from "../config.js";
 import type { IntegrationRegistry } from "../integrations/registry.js";
@@ -16,6 +17,7 @@ export async function registerAdminPlugin(
   config: Config,
   integrationRegistry: IntegrationRegistry,
   credentialResolver: CredentialResolver,
+  db: NodePgDatabase<any>,
 ): Promise<void> {
   // API key authentication hook for /api/admin/* routes
   app.addHook("onRequest", async (request, reply) => {
@@ -47,7 +49,7 @@ export async function registerAdminPlugin(
   });
 
   // Register API routes
-  registerAdminRoutes(app, config, integrationRegistry, credentialResolver);
+  registerAdminRoutes(app, config, integrationRegistry, credentialResolver, db);
 
   // Serve static admin UI
   // Works in both dev (src/admin/ui) and prod (dist/admin/ui — copied by build script)
