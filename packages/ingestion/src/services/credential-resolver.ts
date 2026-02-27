@@ -160,6 +160,11 @@ export class CredentialResolver {
           oauthClientSecret: this.config.GCHAT_OAUTH_CLIENT_SECRET,
           oauthRefreshToken: this.config.GCHAT_OAUTH_REFRESH_TOKEN,
         });
+      case "slack":
+        return this.pickDefined({
+          botToken: this.config.SLACK_BOT_TOKEN,
+          signingSecret: this.config.SLACK_SIGNING_SECRET,
+        });
       case "codex":
         return this.pickDefined({
           apiKey: this.config.CODEX_API_KEY ?? this.config.OPENAI_API_KEY,

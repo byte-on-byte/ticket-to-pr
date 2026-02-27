@@ -28,13 +28,14 @@ async function main() {
   const { GitHubProvider } = await import("../integrations/github/provider.js");
   const { ZendeskProvider } = await import("../integrations/zendesk/provider.js");
   const { GChatProvider } = await import("../integrations/gchat/provider.js");
+  const { SlackProvider } = await import("../integrations/slack/provider.js");
   const { CodexProvider } = await import("../integrations/codex/provider.js");
   const { ClaudeCodeProvider } = await import("../integrations/claude-code/provider.js");
   const { OpenCodeProvider } = await import("../integrations/opencode/provider.js");
   const { runSetup } = await import("./setup.js");
   const { banner, error, info, heading, spinner, summary } = await import("./ui.js");
 
-  type CliIntegrationId = "github" | "zendesk" | "gchat" | "codex" | "claude_code" | "opencode";
+  type CliIntegrationId = "github" | "zendesk" | "gchat" | "slack" | "codex" | "claude_code" | "opencode";
   interface IntegrationSummaryItem {
     id: CliIntegrationId;
     name: string;
@@ -88,6 +89,10 @@ async function main() {
   gchatProvider.setCredentialResolver(credentialResolver);
   registry.register(gchatProvider);
 
+  const slackProvider = new SlackProvider(config, db);
+  slackProvider.setCredentialResolver(credentialResolver);
+  registry.register(slackProvider);
+
   const codexProvider = new CodexProvider(config, db);
   codexProvider.setCredentialResolver(credentialResolver);
   registry.register(codexProvider);
@@ -128,7 +133,7 @@ async function main() {
   async function runStatus(): Promise<void> {
     banner();
 
-    const tenantId = process.env.ZENDESK_TENANT_ID ?? process.env.GCHAT_TENANT_ID ?? "default";
+    const tenantId = process.env.ZENDESK_TENANT_ID ?? process.env.GCHAT_TENANT_ID ?? process.env.SLACK_TENANT_ID ?? "default";
     const statuses = await registry.getAllStatuses(tenantId, credentialResolver);
 
     const items: IntegrationSummaryItem[] = statuses.map((s) => ({
@@ -145,8 +150,8 @@ async function main() {
     banner();
     heading("Health Checks");
 
-    const tenantId = process.env.ZENDESK_TENANT_ID ?? process.env.GCHAT_TENANT_ID ?? "default";
-    const integrationIds: CliIntegrationId[] = ["github", "zendesk", "gchat", "codex", "claude_code", "opencode"];
+    const tenantId = process.env.ZENDESK_TENANT_ID ?? process.env.GCHAT_TENANT_ID ?? process.env.SLACK_TENANT_ID ?? "default";
+    const integrationIds: CliIntegrationId[] = ["github", "zendesk", "gchat", "slack", "codex", "claude_code", "opencode"];
     const items: IntegrationSummaryItem[] = [];
 
     for (const id of integrationIds) {

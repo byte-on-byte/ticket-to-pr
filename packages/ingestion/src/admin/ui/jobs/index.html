@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Jobs - ticket-to-pr Admin</title>
+  <link rel="stylesheet" href="../assets/admin.css">
+  <link rel="stylesheet" href="../assets/jobs.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
+  <script src="../assets/jobs.js"></script>
+</head>
+<body>
+  <div class="jobs-container" x-data="jobsDashboard" x-cloak>
+
+    <!-- Header -->
+    <div class="jobs-header">
+      <div>
+        <h1>ticket-to-pr</h1>
+        <div class="subtitle">Pipeline Jobs</div>
+      </div>
+      <div class="jobs-header-actions">
+        <a href="/admin/" class="btn btn-secondary">Dashboard</a>
+        <button class="btn btn-secondary" @click="loadJobs()">Refresh</button>
+      </div>
+    </div>
+
+    <!-- Error banner -->
+    <template x-if="error">
+      <div class="alert alert-error" x-text="error"></div>
+    </template>
+
+    <!-- Loading state -->
+    <template x-if="loading">
+      <div class="loading">
+        <div class="spinner"></div>
+        Loading jobs...
+      </div>
+    </template>
+
+    <div x-show="!loading" style="display: flex; flex-direction: column; flex: 1; min-height: 0;">
+
+      <!-- Stats bar -->
+      <div class="stats-bar">
+        <div class="stat-card">
+          <div class="stat-value" x-text="stats.total"></div>
+          <div class="stat-label">Total</div>
+        </div>
+        <div class="stat-card stat-running">
+          <div class="stat-value" x-text="stats.running"></div>
+          <div class="stat-label">Running</div>
+        </div>
+        <div class="stat-card stat-completed">
+          <div class="stat-value" x-text="stats.completed"></div>
+          <div class="stat-label">Completed</div>
+        </div>
+        <div class="stat-card stat-failed">
+          <div class="stat-value" x-text="stats.failed"></div>
+          <div class="stat-label">Failed</div>
+        </div>
+      </div>
+
+      <!-- Master-detail layout -->
+      <div class="master-detail">
+
+        <!-- Left: Job list -->
+        <div class="job-list-panel" :class="{ 'has-selection': selectedId }">
+          <template x-for="job in jobs" :key="job.ticketId">
+            <div class="job-row" :class="{ selected: selectedId === job.ticketId }" @click="selectJob(job.ticketId)">
+
+              <!-- Source badge -->
+              <span class="source-badge" :style="'background:' + sourceColor(job.source)" :title="sourceName(job.source)">
+                <span x-text="sourceIcon(job.source)"></span>
+              </span>
+
+              <!-- Content -->
+              <div class="job-row-content">
+                <div class="job-row-title" x-text="job.title"></div>
+                <div class="job-row-meta">
+                  <span x-text="timeAgo(job.createdAt)"></span>
+                  <template x-if="job.classification">
+                    <span>
+                      <span class="sep">/</span>
+                      <span class="chip chip-classification" x-text="job.classification"></span>
+                    </span>
+                  </template>
+                  <template x-if="job.targetRepo">
+                    <span>
+                      <span class="sep">/</span>
+                      <span class="chip chip-repo" x-text="job.targetRepo"></span>
+                    </span>
+                  </template>
+                </div>
+                <!-- Mini progress dots -->
+                <div class="mini-progress">
+                  <template x-for="stage in allStages" :key="stage">
+                    <div class="mini-dot" :class="'dot-' + stageState(job, stage)"></div>
+                  </template>
+                </div>
+              </div>
+
+              <!-- Status pill -->
+              <span class="status-pill" :class="'pill-' + job.status">
+                <span class="pill-dot"></span>
+                <span x-text="statusLabel(job.status)"></span>
+              </span>
+
+            </div>
+          </template>
+
+          <!-- Empty state -->
+          <template x-if="jobs.length === 0 && !loading">
+            <div class="empty-state">
+              <div class="empty-icon">&#9679;</div>
+              <div class="empty-title">No jobs yet</div>
+              <div class="empty-text">Jobs appear here when tickets are processed.</div>
+            </div>
+          </template>
+        </div>
+
+        <!-- Right: Detail panel -->
+        <div class="detail-panel" x-show="selectedId">
+
+          <!-- Detail loading -->
+          <template x-if="detailLoading">
+            <div class="loading">
+              <div class="spinner"></div>
+              Loading details...
+            </div>
+          </template>
+
+          <!-- Detail error -->
+          <template x-if="detailError && !detailLoading">
+            <div style="padding: 1.5rem;">
+              <div class="alert alert-error" x-text="detailError"></div>
+            </div>
+          </template>
+
+          <!-- Detail content -->
+          <template x-if="detail && !detailLoading">
+            <div>
+              <!-- Header -->
+              <div class="detail-header">
+                <div class="detail-title" x-text="detail.ticket.title"></div>
+                <div class="detail-subtitle">
+                  <span x-text="sourceName(detail.ticket.source)"></span>
+                  <span class="sep">/</span>
+                  <span x-text="formatDate(detail.ticket.createdAt)"></span>
+                  <template x-if="selectedJob?.durationSeconds">
+                    <span>
+                      <span class="sep">/</span>
+                      <span x-text="formatDuration(selectedJob.durationSeconds)"></span>
+                    </span>
+                  </template>
+                </div>
+              </div>
+
+              <!-- Activity bar -->
+              <template x-if="selectedJob">
+                <div class="activity-bar" :class="{
+                  'activity-running': activityForJob(selectedJob).type === 'running',
+                  'activity-failed': activityForJob(selectedJob).type === 'failed',
+                  'activity-completed': activityForJob(selectedJob).type === 'completed',
+                  'activity-resolved': activityForJob(selectedJob).type === 'resolved',
+                }">
+                  <template x-if="activityForJob(selectedJob).type === 'running'">
+                    <span class="mini-spinner"></span>
+                  </template>
+                  <template x-if="activityForJob(selectedJob).type === 'failed'">
+                    <span>&#10007;</span>
+                  </template>
+                  <template x-if="activityForJob(selectedJob).type === 'completed'">
+                    <span>&#10003;</span>
+                  </template>
+                  <template x-if="activityForJob(selectedJob).type === 'resolved'">
+                    <span>&#10003;</span>
+                  </template>
+                  <template x-if="activityForJob(selectedJob).html">
+                    <span x-html="activityForJob(selectedJob).html"></span>
+                  </template>
+                  <template x-if="!activityForJob(selectedJob).html">
+                    <span x-text="activityForJob(selectedJob).text"></span>
+                  </template>
+                </div>
+              </template>
+
+              <div class="detail-body">
+
+                <!-- Description -->
+                <template x-if="detail.ticket.description">
+                  <div class="desc-section">
+                    <div class="desc-title">Description</div>
+                    <div class="desc-text" x-text="detail.ticket.description"></div>
+                  </div>
+                </template>
+
+                <!-- Stage timeline -->
+                <div class="stage-timeline">
+                  <div class="stage-timeline-title">Pipeline Stages</div>
+                  <template x-for="(stage, idx) in allStages" :key="stage">
+                    <div class="tl-item">
+                      <div class="tl-rail">
+                        <div class="tl-dot" :class="'tl-dot-' + stageState(selectedJob, stage)">
+                          <template x-if="stageState(selectedJob, stage) === 'completed'"><span>&#10003;</span></template>
+                          <template x-if="stageState(selectedJob, stage) === 'failed'"><span>&#10007;</span></template>
+                          <template x-if="stageState(selectedJob, stage) === 'active'"><span class="mini-spinner"></span></template>
+                          <template x-if="stageState(selectedJob, stage) === 'pending'"><span x-text="idx + 1"></span></template>
+                        </div>
+                        <div class="tl-line" :class="'tl-line-' + (idx < allStages.length - 1 ? stageState(selectedJob, allStages[idx + 1]) : 'pending')" x-show="idx < allStages.length - 1"></div>
+                      </div>
+                      <div class="tl-content">
+                        <div class="tl-stage-name" x-text="stageLabel(stage)"></div>
+                        <div class="tl-stage-desc" x-text="stageDescription(stage)"></div>
+
+                        <!-- Stage value -->
+                        <template x-if="stageValue(stage)">
+                          <div class="tl-value">
+                            <div class="tl-value-label" x-text="stageValue(stage).label"></div>
+                            <template x-if="stageValue(stage).href">
+                              <div class="tl-value-data">
+                                <a :href="stageValue(stage).href" target="_blank" style="color: var(--accent-hover);" x-text="stageValue(stage).value"></a>
+                              </div>
+                            </template>
+                            <template x-if="!stageValue(stage).href">
+                              <div class="tl-value-data" :class="{ 'tl-value-mono': stageValue(stage).mono }" x-text="stageValue(stage).value"></div>
+                            </template>
+                            <template x-if="stageValue(stage).extra">
+                              <div style="font-size: 0.625rem; color: var(--text-muted); margin-top: 1px;" x-text="stageValue(stage).extra"></div>
+                            </template>
+                          </div>
+                        </template>
+
+                        <!-- Active indicator -->
+                        <template x-if="stageState(selectedJob, stage) === 'active'">
+                          <div class="tl-active-indicator">
+                            <span class="mini-spinner"></span> In progress...
+                          </div>
+                        </template>
+
+                        <!-- Error at this stage -->
+                        <template x-if="stageState(selectedJob, stage) === 'failed' && selectedJob?.errorMessage">
+                          <div class="tl-error-box" x-text="selectedJob.errorMessage"></div>
+                        </template>
+                      </div>
+                    </div>
+                  </template>
+                </div>
+
+                <hr class="detail-divider">
+
+                <!-- Metadata grid -->
+                <div class="detail-meta">
+                  <template x-if="detail.ticket.source">
+                    <div class="meta-item">
+                      <div class="meta-label">Source</div>
+                      <div class="meta-value" x-text="sourceName(detail.ticket.source)"></div>
+                    </div>
+                  </template>
+                  <template x-if="detail.ticket.classification">
+                    <div class="meta-item">
+                      <div class="meta-label">Classification</div>
+                      <div class="meta-value" x-text="detail.ticket.classification"></div>
+                    </div>
+                  </template>
+                  <template x-if="detail.sessions?.[0]?.agentBackend">
+                    <div class="meta-item">
+                      <div class="meta-label">Agent Backend</div>
+                      <div class="meta-value" x-text="detail.sessions[0].agentBackend"></div>
+                    </div>
+                  </template>
+                  <template x-if="detail.runs?.[0]?.targetRepo">
+                    <div class="meta-item">
+                      <div class="meta-label">Repository</div>
+                      <div class="meta-value meta-value-mono" x-text="detail.runs[0].targetRepo"></div>
+                    </div>
+                  </template>
+                  <template x-if="detail.runs?.[0]?.branchName">
+                    <div class="meta-item">
+                      <div class="meta-label">Branch</div>
+                      <div class="meta-value meta-value-mono" x-text="detail.runs[0].branchName"></div>
+                    </div>
+                  </template>
+                  <template x-if="detail.runs?.[0]?.prUrl">
+                    <div class="meta-item">
+                      <div class="meta-label">Pull Request</div>
+                      <div class="meta-value">
+                        <a :href="detail.runs[0].prUrl" target="_blank">PR #<span x-text="detail.runs[0].prNumber || 'link'"></span></a>
+                      </div>
+                    </div>
+                  </template>
+                  <template x-if="selectedJob?.durationSeconds">
+                    <div class="meta-item">
+                      <div class="meta-label">Duration</div>
+                      <div class="meta-value" x-text="formatDuration(selectedJob.durationSeconds)"></div>
+                    </div>
+                  </template>
+                  <template x-if="detail.ticket.createdAt">
+                    <div class="meta-item">
+                      <div class="meta-label">Created</div>
+                      <div class="meta-value" x-text="formatDate(detail.ticket.createdAt)"></div>
+                    </div>
+                  </template>
+                  <template x-if="selectedJob?.completedAt">
+                    <div class="meta-item">
+                      <div class="meta-label">Completed</div>
+                      <div class="meta-value" x-text="formatDate(selectedJob.completedAt)"></div>
+                    </div>
+                  </template>
+                </div>
+
+                <!-- Files changed -->
+                <template x-if="detail.runs?.[0]?.filesChanged?.length > 0">
+                  <div class="files-section">
+                    <div class="files-header">Files changed (<span x-text="detail.runs[0].filesChanged.length"></span>)</div>
+                    <div class="files-grid">
+                      <template x-for="f in detail.runs[0].filesChanged.slice(0, 20)" :key="f">
+                        <span class="file-chip" x-text="f"></span>
+                      </template>
+                      <template x-if="detail.runs[0].filesChanged.length > 20">
+                        <span class="file-chip" style="color: var(--text-muted); border-style: dashed;">
+                          +<span x-text="detail.runs[0].filesChanged.length - 20"></span> more
+                        </span>
+                      </template>
+                    </div>
+                  </div>
+                </template>
+
+                <hr class="detail-divider">
+
+                <!-- Agent Logs -->
+                <div class="log-section">
+                  <div class="log-section-title">Agent Execution</div>
+                  <div class="log-tabs">
+                    <button class="log-tab" :class="{ active: logTab === 'result' }" @click="logTab = 'result'">Result</button>
+                    <button class="log-tab" :class="{ active: logTab === 'prompt' }" @click="logTab = 'prompt'">Prompt</button>
+                    <button class="log-tab" :class="{ active: logTab === 'error' }" @click="logTab = 'error'">
+                      Errors
+                      <template x-if="selectedJob?.errorMessage || detail.sessions?.[0]?.error">
+                        <span style="color: var(--error); margin-left: 2px;">*</span>
+                      </template>
+                    </button>
+                  </div>
+                  <div class="log-viewer" x-text="getLogContent()"></div>
+                </div>
+
+              </div>
+            </div>
+          </template>
+
+          <!-- No selection placeholder (shouldn't normally show) -->
+          <template x-if="!detail && !detailLoading && !detailError">
+            <div class="detail-empty">Select a job to view details</div>
+          </template>
+
+        </div>
+
+        <!-- Placeholder when nothing selected -->
+        <div class="detail-panel" x-show="!selectedId" style="display: flex;">
+          <div class="detail-empty">Select a job to view details</div>
+        </div>
+
+      </div>
+
+      <!-- Pagination -->
+      <div class="pagination" x-show="totalPages > 1">
+        <button class="btn btn-secondary" :disabled="page <= 1" @click="goToPage(page - 1)">Prev</button>
+        <span class="page-info">Page <span x-text="page"></span> of <span x-text="totalPages"></span></span>
+        <button class="btn btn-secondary" :disabled="page >= totalPages" @click="goToPage(page + 1)">Next</button>
+      </div>
+
+    </div>
+  </div>
+</body>
+</html>
