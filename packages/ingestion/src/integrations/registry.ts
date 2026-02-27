@@ -41,7 +41,16 @@ export class IntegrationRegistry {
 
     if (Object.keys(creds).length > 0) {
       status = "configured";
-      const cached = this.healthCache.get(id);
+      // Auto-run health check on first access if not cached
+      let cached = this.healthCache.get(id);
+      if (!cached) {
+        try {
+          cached = await provider.checkHealth(tenantId);
+          this.healthCache.set(id, cached);
+        } catch {
+          // Ignore — leave as "configured"
+        }
+      }
       if (cached?.healthy) {
         status = "connected";
       } else if (cached && !cached.healthy) {

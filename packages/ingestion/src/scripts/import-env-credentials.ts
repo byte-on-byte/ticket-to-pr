@@ -27,6 +27,10 @@ async function main() {
     process.exit(1);
   }
 
+  if (!config.DATABASE_URL) {
+    console.error("Error: DATABASE_URL must be set.");
+    process.exit(1);
+  }
   const db = getDb(config.DATABASE_URL);
   const resolver = new CredentialResolver(db, config);
 

@@ -1,10 +1,51 @@
 import chalk from "chalk";
 import ora, { type Ora } from "ora";
 import type { IntegrationId, ConnectionStatus } from "../integrations/types.js";
+import type { OnboardingState } from "./onboarding-state.js";
+
+const STEP_LABELS = [
+  "Infrastructure",
+  "Database",
+  "Base URL",
+  "GitHub",
+  "Orchestrator",
+  "Coding Agent",
+  "Webhooks",
+  "Complete",
+];
 
 export function banner(): void {
   console.log();
-  console.log(chalk.bold.cyan("  ticket-to-pr Setup Wizard"));
+  console.log(chalk.bold.cyan("  ttpr Setup Wizard"));
+  console.log();
+}
+
+export function renderProgress(state: OnboardingState): void {
+  const current = state.currentStep;
+  const completed = new Set(state.completedSteps);
+
+  console.log();
+  const parts = STEP_LABELS.map((label, i) => {
+    const stepNum = i + 1;
+    if (completed.has(stepNum)) {
+      return chalk.green(`✔ ${stepNum}`);
+    }
+    if (stepNum === current) {
+      return chalk.cyan.bold(`● ${stepNum}`);
+    }
+    return chalk.gray(`○ ${stepNum}`);
+  });
+  console.log(`  ${parts.join("  ")}`);
+
+  // Label line
+  const labelParts = STEP_LABELS.map((label, i) => {
+    const stepNum = i + 1;
+    const short = label.length > 10 ? label.slice(0, 9) + "…" : label;
+    if (completed.has(stepNum)) return chalk.green(short.padEnd(6));
+    if (stepNum === current) return chalk.cyan.bold(short.padEnd(6));
+    return chalk.gray(short.padEnd(6));
+  });
+  console.log(`  ${labelParts.join("")}`);
   console.log();
 }
 

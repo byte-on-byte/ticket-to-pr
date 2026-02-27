@@ -1,4 +1,4 @@
-import { password } from "@inquirer/prompts";
+import { select, input, password, confirm } from "@inquirer/prompts";
 import type { CredentialResolver } from "../../services/credential-resolver.js";
 import type { SlackProvider } from "../../integrations/slack/provider.js";
 import { heading, success, error, info, spinner } from "../ui.js";
@@ -16,11 +16,107 @@ export async function runSlackFlow(
 ): Promise<SlackFlowResult> {
   heading("Slack");
 
+  const method = await select<"create" | "existing">({
+    message: "How would you like to configure Slack?",
+    choices: [
+      { name: "Create a new Slack App (opens browser)", value: "create" },
+      { name: "Use an existing Slack App (enter credentials)", value: "existing" },
+    ],
+  });
+
+  if (method === "create") {
+    return runCreateFlow(provider, credentialResolver, tenantId, baseUrl);
+  }
+
+  return runExistingFlow(provider, credentialResolver, tenantId, baseUrl);
+}
+
+/**
+ * Guide the user through creating a brand-new Slack App via manifest,
+ * then collect the OAuth token and signing secret.
+ */
+async function runCreateFlow(
+  provider: SlackProvider,
+  credentialResolver: CredentialResolver,
+  tenantId: string,
+  baseUrl: string,
+): Promise<SlackFlowResult> {
+  const appName = await input({
+    message: "App name for your Slack bot:",
+    default: "ticket-to-pr",
+    validate: (val) => (val.trim().length > 0 ? true : "App name is required"),
+  });
+
+  const manifest = buildSlackManifest(appName.trim(), baseUrl);
+  const manifestYaml = JSON.stringify(manifest);
+  const createUrl = `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(manifestYaml)}`;
+
+  console.log();
+  info("Opening browser to create your Slack App...");
+  info("This will pre-fill the app manifest with the correct settings.");
+  console.log();
+
+  try {
+    const open = (await import("open")).default;
+    await open(createUrl);
+  } catch {
+    info("Could not open browser automatically.");
+  }
+
+  info("If the browser didn't open, visit this URL:");
+  console.log(`    ${createUrl}`);
+  console.log();
+
+  info("In the browser:");
+  console.log("    1. Review the manifest and click \"Create\"");
+  console.log("    2. Go to \"OAuth & Permissions\" in the sidebar");
+  console.log("    3. Click \"Install to Workspace\" and authorize");
+  console.log("    4. Copy the \"Bot User OAuth Token\" (starts with xoxb-)");
+  console.log();
+
+  const botToken = await password({
+    message: "Paste the Bot User OAuth Token (xoxb-...):",
+    validate: (val) => {
+      if (!val) return "Bot token is required";
+      if (!val.startsWith("xoxb-")) return "Token should start with xoxb-";
+      return true;
+    },
+  });
+
+  console.log();
+  info("Now go to \"Basic Information\" in the sidebar:");
+  console.log("    Scroll to \"App Credentials\" and copy the \"Signing Secret\"");
+  console.log();
+
+  const signingSecret = await password({
+    message: "Paste the Signing Secret:",
+    validate: (val) => (val.length > 0 ? true : "Signing secret is required"),
+  });
+
+  return storeAndFinish(provider, credentialResolver, tenantId, baseUrl, botToken, signingSecret);
+}
+
+/**
+ * User already has a Slack App — just collect bot token and signing secret.
+ */
+async function runExistingFlow(
+  provider: SlackProvider,
+  credentialResolver: CredentialResolver,
+  tenantId: string,
+  baseUrl: string,
+): Promise<SlackFlowResult> {
+  console.log();
+  info("You can find these values in your Slack App settings:");
+  console.log("    https://api.slack.com/apps");
+  console.log("    Bot Token:      OAuth & Permissions → Bot User OAuth Token");
+  console.log("    Signing Secret: Basic Information → App Credentials");
+  console.log();
+
   const botToken = await password({
     message: "Bot User OAuth Token (xoxb-...):",
     validate: (val) => {
       if (!val) return "Bot token is required";
-      if (!val.startsWith("xoxb-")) return "Bot token should start with xoxb-";
+      if (!val.startsWith("xoxb-")) return "Token should start with xoxb-";
       return true;
     },
   });
@@ -30,6 +126,20 @@ export async function runSlackFlow(
     validate: (val) => (val.length > 0 ? true : "Signing secret is required"),
   });
 
+  return storeAndFinish(provider, credentialResolver, tenantId, baseUrl, botToken, signingSecret);
+}
+
+/**
+ * Validate, store, and print next steps.
+ */
+async function storeAndFinish(
+  provider: SlackProvider,
+  credentialResolver: CredentialResolver,
+  tenantId: string,
+  baseUrl: string,
+  botToken: string,
+  signingSecret: string,
+): Promise<SlackFlowResult> {
   const credentials: Record<string, string> = {
     botToken,
     signingSecret,
@@ -40,16 +150,19 @@ export async function runSlackFlow(
   const validation = await provider.validateCredentials(credentials);
   if (!validation.valid) {
     validateSpin.fail(`Validation failed: ${validation.error}`);
-    return { configured: false };
+
+    const storeAnyway = await confirm({ message: "Store anyway?", default: false });
+    if (!storeAnyway) return { configured: false };
+  } else {
+    validateSpin.succeed("Bot token verified");
   }
-  validateSpin.succeed("Bot token verified");
 
   // Store
   const storeSpin = spinner("Storing credentials...");
   await credentialResolver.store("slack", tenantId, credentials);
   storeSpin.succeed("Credentials stored encrypted in database");
 
-  // Display webhook info and next steps
+  // Display webhook setup instructions
   console.log();
   info("Configure Event Subscriptions in your Slack App settings:");
   console.log(`    https://api.slack.com/apps`);
@@ -67,4 +180,45 @@ export async function runSlackFlow(
   success("Slack configured");
 
   return { configured: true, team: undefined };
+}
+
+/**
+ * Build a Slack App manifest with the correct webhook URL and permissions.
+ */
+function buildSlackManifest(appName: string, baseUrl: string): Record<string, unknown> {
+  return {
+    display_information: {
+      name: appName,
+      description: "Turns support tickets into pull requests",
+      background_color: "#0f1117",
+    },
+    features: {
+      bot_user: {
+        display_name: appName,
+        always_online: true,
+      },
+    },
+    oauth_config: {
+      scopes: {
+        bot: [
+          "app_mentions:read",
+          "chat:write",
+          "channels:history",
+          "groups:history",
+          "im:history",
+          "mpim:history",
+          "users:read",
+        ],
+      },
+    },
+    settings: {
+      event_subscriptions: {
+        request_url: `${baseUrl}/webhooks/slack`,
+        bot_events: ["app_mention"],
+      },
+      org_deploy_enabled: false,
+      socket_mode_enabled: false,
+      token_rotation_enabled: false,
+    },
+  };
 }

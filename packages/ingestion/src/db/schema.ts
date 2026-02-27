@@ -233,6 +233,20 @@ export const agentSessions = pgTable(
   ],
 );
 
+export const onboardingProgress = pgTable("onboarding_progress", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: varchar("tenant_id", { length: 255 }).unique(),
+  currentStep: integer("current_step").notNull().default(1),
+  completedSteps: jsonb("completed_steps").notNull().default([]),
+  metadata: jsonb("metadata").notNull().default({}),
+  startedAt: timestamp("started_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
 export const agentRuns = pgTable(
   "agent_runs",
   {

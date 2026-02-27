@@ -16,10 +16,7 @@
         <h1>ticket-to-pr</h1>
         <div class="subtitle">Integration Dashboard</div>
       </div>
-      <div style="display: flex; align-items: center; gap: 1rem;">
-        <a href="/admin/jobs/" class="btn btn-secondary">Jobs</a>
-        <button class="btn btn-secondary" @click="loadIntegrations()">Refresh</button>
-      </div>
+      <button class="btn btn-secondary" @click="loadIntegrations()">Refresh</button>
     </header>
 
     <!-- Setup status banner -->
@@ -300,54 +297,6 @@
                             </button>
                           </div>
                         </template>
-                      </div>
-                    </template>
-                  </div>
-                </template>
-
-                <!-- Slack setup -->
-                <template x-if="integration.id === 'slack'">
-                  <div x-data="slackSetup">
-                    <h3>Connect Slack</h3>
-
-                    <template x-if="error">
-                      <div class="alert alert-error" x-text="error"></div>
-                    </template>
-                    <template x-if="success">
-                      <div class="alert alert-success" x-text="success"></div>
-                    </template>
-
-                    <template x-if="!success">
-                      <div>
-                        <div class="form-group">
-                          <label>Bot User OAuth Token</label>
-                          <input type="password" x-model="botToken" placeholder="xoxb-...">
-                          <div class="help-text">Found under OAuth &amp; Permissions in your Slack App settings</div>
-                        </div>
-                        <div class="form-group">
-                          <label>Signing Secret</label>
-                          <input type="password" x-model="signingSecret" placeholder="Signing secret">
-                          <div class="help-text">Found under Basic Information &gt; App Credentials</div>
-                        </div>
-
-                        <button class="btn btn-primary" @click="submitCredentials()" :disabled="loading || !botToken || !signingSecret">
-                          <span x-show="!loading">Connect Slack</span>
-                          <span x-show="loading">Connecting...</span>
-                        </button>
-                      </div>
-                    </template>
-
-                    <template x-if="webhookUrl">
-                      <div class="alert alert-info" style="margin-top: 1rem;">
-                        <p><strong>Next step:</strong> Enable Event Subscriptions in your Slack App settings.</p>
-                        <div class="form-group" style="margin: 0.5rem 0;">
-                          <label>Request URL (copy this):</label>
-                          <div class="copy-field">
-                            <input type="text" :value="webhookUrl" readonly>
-                            <button class="btn btn-secondary" @click="copyToClipboard()">Copy</button>
-                          </div>
-                        </div>
-                        <p style="font-size: 0.85rem;">Subscribe to bot events: <strong>app_mention</strong>. Then invite the bot to channels with <code>/invite @BotName</code>.</p>
                       </div>
                     </template>
                   </div>
