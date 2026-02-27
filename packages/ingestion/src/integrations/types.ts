@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 
-export type IntegrationId = "github" | "zendesk" | "gchat" | "codex" | "claude_code" | "opencode";
+export type IntegrationId = "github" | "zendesk" | "gchat" | "slack" | "codex" | "claude_code" | "opencode";
 
 export type IntegrationCategory = "source" | "coding_agent";
 

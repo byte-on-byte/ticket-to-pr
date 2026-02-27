@@ -89,6 +89,9 @@ export function createResultWorker(
               errorMessage: data.failureReason,
               prUrl: data.prUrl,
               prNumber: data.prNumbers ? Object.values(data.prNumbers as Record<string, number>)[0] : undefined,
+              stagesCompleted: (data.stagesCompleted ?? data.stages_completed ?? []) as string[],
+              failedStage: (data.failedStage ?? data.failed_stage ?? null) as string | undefined,
+              startedAt: data.startedAt ? new Date(data.startedAt) : (data.started_at ? new Date(data.started_at) : null),
             }).returning({ id: agentRuns.id });
             agentRunId = inserted?.id;
           } catch (insertErr) {

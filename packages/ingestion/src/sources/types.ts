@@ -7,7 +7,7 @@ export interface ThreadMessage {
   isAgent?: boolean;
 }
 
-export type TicketSourceType = "zendesk" | "gchat";
+export type TicketSourceType = "zendesk" | "gchat" | "slack";
 
 export interface NormalizedTicket {
   id: string;

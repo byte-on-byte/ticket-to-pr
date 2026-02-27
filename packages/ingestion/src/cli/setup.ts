@@ -9,6 +9,7 @@ import type { CredentialResolver } from "../services/credential-resolver.js";
 import type { GitHubProvider } from "../integrations/github/provider.js";
 import type { ZendeskProvider } from "../integrations/zendesk/provider.js";
 import type { GChatProvider } from "../integrations/gchat/provider.js";
+import type { SlackProvider } from "../integrations/slack/provider.js";
 import type { CodexProvider } from "../integrations/codex/provider.js";
 import type { ClaudeCodeProvider } from "../integrations/claude-code/provider.js";
 import type { OpenCodeProvider } from "../integrations/opencode/provider.js";
@@ -20,6 +21,7 @@ import { banner, success, error, info, summary, type IntegrationSummaryItem } fr
 import { runGitHubFlow } from "./flows/github.js";
 import { runZendeskFlow } from "./flows/zendesk.js";
 import { runGChatFlow } from "./flows/gchat.js";
+import { runSlackFlow } from "./flows/slack.js";
 import { runCodexFlow } from "./flows/codex.js";
 import { runClaudeCodeFlow } from "./flows/claude-code.js";
 import { runOpenCodeFlow } from "./flows/opencode.js";
@@ -34,6 +36,7 @@ type MenuChoice =
   | "github"
   | "zendesk"
   | "gchat"
+  | "slack"
   | "coding_agent"
   | "environment"
   | "done";
@@ -85,6 +88,10 @@ export async function runSetup(
         {
           name: formatMenuItem("Google Chat", "Connect Google Chat for ticket ingestion", configured.gchat),
           value: "gchat" as MenuChoice,
+        },
+        {
+          name: formatMenuItem("Slack", "Connect Slack for ticket ingestion", configured.slack),
+          value: "slack" as MenuChoice,
         },
         {
           name: formatMenuItem("Coding Agent", "Select and configure a coding agent", configured.coding_agent),
@@ -139,6 +146,19 @@ export async function runSetup(
         const result = await runGChatFlow(provider, credentialResolver, config, tenantId, baseUrl);
         if (result.configured) {
           configured.gchat = { configured: true, detail: result.projectId ? `project: ${result.projectId}` : undefined };
+        }
+        break;
+      }
+
+      case "slack": {
+        const provider = registry.get("slack") as SlackProvider | undefined;
+        if (!provider) {
+          error("Slack provider not found");
+          break;
+        }
+        const result = await runSlackFlow(provider, credentialResolver, tenantId, baseUrl);
+        if (result.configured) {
+          configured.slack = { configured: true, detail: result.team ? `workspace: ${result.team}` : undefined };
         }
         break;
       }
@@ -215,6 +235,7 @@ export async function runSetup(
     { id: "github", name: "GitHub", status: configured.github?.configured ? "configured" : "not_configured", detail: configured.github?.detail },
     { id: "zendesk", name: "Zendesk", status: configured.zendesk?.configured ? "configured" : "not_configured", detail: configured.zendesk?.detail },
     { id: "gchat", name: "Google Chat", status: configured.gchat?.configured ? "configured" : "not_configured", detail: configured.gchat?.detail },
+    { id: "slack", name: "Slack", status: configured.slack?.configured ? "configured" : "not_configured", detail: configured.slack?.detail },
   ];
 
   if (configured.coding_agent) {
@@ -259,7 +280,7 @@ async function runNonInteractiveSetup(
   registry: IntegrationRegistry,
   credentialResolver: CredentialResolver,
 ): Promise<void> {
-  const tenantId = config.ZENDESK_TENANT_ID ?? config.GCHAT_TENANT_ID ?? "default";
+  const tenantId = config.ZENDESK_TENANT_ID ?? config.GCHAT_TENANT_ID ?? config.SLACK_TENANT_ID ?? "default";
 
   info("Running in non-interactive mode");
   info(`Tenant ID: ${tenantId}`);
@@ -350,6 +371,29 @@ async function runNonInteractiveSetup(
     }
   } else {
     results.push({ id: "gchat", name: "Google Chat", status: "not_configured" });
+  }
+
+  // Slack
+  if (config.SLACK_BOT_TOKEN && config.SLACK_SIGNING_SECRET) {
+    const credentials: Record<string, string> = {
+      botToken: config.SLACK_BOT_TOKEN,
+      signingSecret: config.SLACK_SIGNING_SECRET,
+    };
+
+    const provider = registry.get("slack");
+    if (provider?.validateCredentials) {
+      const validation = await provider.validateCredentials(credentials);
+      if (validation.valid) {
+        await credentialResolver.store("slack", tenantId, credentials);
+        success("Slack credentials stored");
+        results.push({ id: "slack", name: "Slack", status: "configured" });
+      } else {
+        error(`Slack validation failed: ${validation.error}`);
+        results.push({ id: "slack", name: "Slack", status: "error" });
+      }
+    }
+  } else {
+    results.push({ id: "slack", name: "Slack", status: "not_configured" });
   }
 
   // Coding agent (non-interactive)
