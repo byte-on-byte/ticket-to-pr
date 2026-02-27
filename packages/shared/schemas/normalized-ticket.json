@@ -17,7 +17,7 @@
     },
     "source": {
       "type": "string",
-      "enum": ["zendesk", "gchat"],
+      "enum": ["zendesk", "gchat", "slack"],
       "description": "Source system that originated this ticket"
     },
     "externalId": {

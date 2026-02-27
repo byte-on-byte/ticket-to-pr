@@ -105,6 +105,7 @@ document.addEventListener("alpine:init", () => {
         github: "GH",
         zendesk: "ZD",
         gchat: "GC",
+        slack: "SL",
         codex: "CX",
         claude_code: "CC",
         opencode: "OC",
@@ -367,6 +368,48 @@ document.addEventListener("alpine:init", () => {
         this.error = err.message;
         this.loading = false;
       }
+    },
+  }));
+
+  Alpine.data("slackSetup", () => ({
+    botToken: "",
+    signingSecret: "",
+    loading: false,
+    error: null,
+    success: null,
+    webhookUrl: null,
+
+    async submitCredentials() {
+      this.loading = true;
+      this.error = null;
+      this.success = null;
+      try {
+        const response = await fetch(
+          "/api/admin/integrations/slack/configure",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              credentials: {
+                botToken: this.botToken,
+                signingSecret: this.signingSecret,
+              },
+            }),
+          },
+        );
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        this.success = "Slack connected successfully!";
+        this.webhookUrl = window.location.origin + "/webhooks/slack";
+      } catch (err) {
+        this.error = err.message;
+      } finally {
+        this.loading = false;
+      }
+    },
+
+    copyToClipboard() {
+      navigator.clipboard.writeText(this.webhookUrl);
     },
   }));
 

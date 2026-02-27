@@ -1,11 +1,11 @@
-import { eq, desc } from "drizzle-orm";
+import { eq, desc, sql, inArray } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Config } from "../config.js";
 import type { IntegrationRegistry } from "../integrations/registry.js";
 import type { CredentialResolver } from "../services/credential-resolver.js";
 import type { IntegrationId } from "../integrations/types.js";
-import { tenants, environmentConfigs, agentSessions } from "../db/schema.js";
+import { tenants, environmentConfigs, agentSessions, tickets, agentRuns } from "../db/schema.js";
 import { logger } from "../shared/logger.js";
 
 export function registerAdminRoutes(
@@ -541,5 +541,170 @@ export function registerAdminRoutes(
       .where(eq(agentSessions.id, id));
 
     return { success: true, message: "Session cancelled" };
+  });
+
+  // --- Jobs Dashboard ---
+
+  // Compute effective display status from run + session state
+  const effectiveStatus = (
+    ticketStatus: string,
+    runStatus: string | undefined,
+    sessionStatus: string | undefined,
+  ): string => {
+    // If an agent_run exists with a terminal status, use it
+    if (runStatus && runStatus !== "pending") return runStatus;
+    // Infer from session lifecycle
+    if (sessionStatus === "running") return "running";
+    if (sessionStatus === "provisioning" || sessionStatus === "setup") return "setup";
+    if (sessionStatus === "awaiting_input") return "awaiting_input";
+    if (sessionStatus === "completed") return "processing";
+    if (sessionStatus === "failed") return "failed";
+    return ticketStatus; // "pending" = queued
+  };
+
+  // GET /api/admin/jobs — paginated list of pipeline jobs with stage progress
+  app.get("/api/admin/jobs", async (request) => {
+    const query = request.query as Record<string, string>;
+    const limit = Math.min(parseInt(query?.limit ?? "20", 10), 100);
+    const offset = parseInt(query?.offset ?? "0", 10);
+
+    // 1. Count total tickets
+    const [{ count: totalCount }] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(tickets);
+
+    // 2. Paginated tickets (most recent first)
+    const ticketRows = await db
+      .select()
+      .from(tickets)
+      .orderBy(desc(tickets.createdAt))
+      .limit(limit)
+      .offset(offset);
+
+    if (ticketRows.length === 0) {
+      return {
+        jobs: [],
+        totalCount,
+        stats: { total: totalCount, running: 0, completed: 0, failed: 0 },
+      };
+    }
+
+    // 3. Batch-fetch agent_runs for these ticket IDs
+    const ticketIds = ticketRows.map((t) => t.id);
+    const runs = await db
+      .select()
+      .from(agentRuns)
+      .where(inArray(agentRuns.ticketId, ticketIds));
+
+    // 4. Batch-fetch agent_sessions for these ticket IDs
+    const sessions = await db
+      .select()
+      .from(agentSessions)
+      .where(inArray(agentSessions.ticketId, ticketIds));
+
+    // 5. Build lookup maps
+    const runsByTicket = new Map<string, (typeof runs)[number][]>();
+    for (const r of runs) {
+      const arr = runsByTicket.get(r.ticketId) ?? [];
+      arr.push(r);
+      runsByTicket.set(r.ticketId, arr);
+    }
+    const sessionsByTicket = new Map<string, (typeof sessions)[number][]>();
+    for (const s of sessions) {
+      const arr = sessionsByTicket.get(s.ticketId) ?? [];
+      arr.push(s);
+      sessionsByTicket.set(s.ticketId, arr);
+    }
+
+    // 6. Compute stats
+    const runStatsRows = await db
+      .select({
+        status: agentRuns.status,
+        count: sql<number>`count(*)::int`,
+      })
+      .from(agentRuns)
+      .groupBy(agentRuns.status);
+    const statMap = Object.fromEntries(
+      runStatsRows.map((r) => [r.status, r.count]),
+    );
+    // Count active sessions (running jobs that don't have an agent_run yet)
+    const [{ count: activeSessions }] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(agentSessions)
+      .where(inArray(agentSessions.status, ["provisioning", "setup", "running", "awaiting_input"]));
+
+    // 7. Assemble response
+    const jobs = ticketRows.map((t) => {
+      const tRuns = runsByTicket.get(t.id) ?? [];
+      const tSessions = sessionsByTicket.get(t.id) ?? [];
+      const latestRun = tRuns[0];
+      const latestSession = tSessions[0];
+
+      return {
+        ticketId: t.id,
+        source: t.source,
+        title: t.title,
+        description: t.description,
+        classification: t.classification,
+        classificationConfidence: t.classificationConfidence,
+        status: effectiveStatus(t.status, latestRun?.status, latestSession?.status),
+        runStatus: latestRun?.status ?? null,
+        sessionStatus: latestSession?.status ?? null,
+        sessionId: latestSession?.id ?? null,
+        targetRepo: latestRun?.targetRepo ?? null,
+        stagesCompleted: latestRun?.stagesCompleted ?? [],
+        failedStage: latestRun?.failedStage ?? null,
+        errorMessage: latestRun?.errorMessage ?? latestSession?.error ?? null,
+        branchName: latestRun?.branchName ?? null,
+        prUrl: latestRun?.prUrl ?? null,
+        prNumber: latestRun?.prNumber ?? null,
+        filesChanged: latestRun?.filesChanged ?? [],
+        durationSeconds: latestRun?.durationSeconds ?? null,
+        agentBackend: latestSession?.agentBackend ?? null,
+        createdAt: t.createdAt,
+        startedAt: latestRun?.startedAt ?? latestSession?.startedAt ?? null,
+        completedAt: latestRun?.completedAt ?? latestSession?.completedAt ?? null,
+      };
+    });
+
+    return {
+      jobs,
+      totalCount,
+      stats: {
+        total: totalCount,
+        running: activeSessions,
+        completed: (statMap.pr_created ?? 0) + (statMap.resolved ?? 0),
+        failed: statMap.failed ?? 0,
+      },
+    };
+  });
+
+  // GET /api/admin/jobs/:ticketId/detail — full job detail with session logs
+  app.get("/api/admin/jobs/:ticketId/detail", async (request, reply) => {
+    const { ticketId } = request.params as { ticketId: string };
+
+    const [ticket] = await db
+      .select()
+      .from(tickets)
+      .where(eq(tickets.id, ticketId))
+      .limit(1);
+
+    if (!ticket) {
+      return reply.status(404).send({ error: "Ticket not found" });
+    }
+
+    const ticketRuns = await db
+      .select()
+      .from(agentRuns)
+      .where(eq(agentRuns.ticketId, ticketId))
+      .orderBy(desc(agentRuns.completedAt));
+
+    const ticketSessions = await db
+      .select()
+      .from(agentSessions)
+      .where(eq(agentSessions.ticketId, ticketId))
+      .orderBy(desc(agentSessions.createdAt));
+
+    return { ticket, runs: ticketRuns, sessions: ticketSessions };
   });
 }

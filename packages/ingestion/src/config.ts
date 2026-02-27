@@ -24,6 +24,11 @@ const configSchema = z.object({
   GCHAT_OAUTH_REFRESH_TOKEN: z.string().optional(),
   GCHAT_TENANT_ID: z.string().optional(),
 
+  // Slack
+  SLACK_BOT_TOKEN: z.string().optional(),
+  SLACK_SIGNING_SECRET: z.string().optional(),
+  SLACK_TENANT_ID: z.string().optional(),
+
   // GitHub App
   GITHUB_APP_ID: z.string().optional(),
   GITHUB_APP_PRIVATE_KEY_PATH: z.string().optional(),
