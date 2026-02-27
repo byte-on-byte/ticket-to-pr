@@ -156,8 +156,11 @@ class E2BEnvironment(DevEnvironment):
                 f"echo '{git_token}' | gh auth login --with-token 2>/dev/null || true"
             )
 
-            # Write .env.agent for agent tools
-            env_lines = [f"export GITHUB_TOKEN={git_token}"]
+            # Write .env.agent for agent tools (include user-local bin for CLI installs)
+            env_lines = [
+                'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"',
+                f"export GITHUB_TOKEN={git_token}",
+            ]
             if env_vars:
                 for k, v in env_vars.items():
                     env_lines.append(f"export {k}={v}")

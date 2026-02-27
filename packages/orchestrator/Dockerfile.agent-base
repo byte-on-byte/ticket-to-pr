@@ -31,9 +31,10 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
     && apt-get update && apt-get install -y gh \
     && rm -rf /var/lib/apt/lists/*
 
-# Coding agent CLIs
-RUN npm install -g @anthropic-ai/claude-code
-RUN pip install --no-cache-dir codex-cli opencode
+# Coding agent CLIs (all npm-based)
+RUN npm install -g @anthropic-ai/claude-code@latest \
+    && npm install -g @openai/codex@latest \
+    && npm install -g opencode-ai@latest
 
 # Optional: Database clients (uncomment if needed)
 # RUN apt-get update && apt-get install -y \

@@ -4,6 +4,8 @@ from src.pipeline.types import PipelineContext, PipelineStage
 from src.repo_registry.registry import RepoRegistry
 from src.shared.logger import logger
 
+CONFIDENCE_THRESHOLD = 0.7
+
 
 class RepoResolverStage(PipelineStage):
     @property
@@ -26,14 +28,6 @@ class RepoResolverStage(PipelineStage):
         # Store registry on context for downstream stages to reuse
         ctx.repo_registry = registry
 
-        # Fast path: single repo — auto-select, skip LLM call
-        if len(registry.repos) == 1:
-            repo_name = registry.repos[0]["name"]
-            ctx.target_repos = [repo_name]
-            ctx.repo_resolution_methods = {repo_name: "single"}
-            log.info("Single repo auto-selected", repo=repo_name)
-            return ctx
-
         # Build ticket data for LLM resolution
         ticket_data = {
             "title": ctx.title,
@@ -42,9 +36,12 @@ class RepoResolverStage(PipelineStage):
             "replyMetadata": ctx.reply_metadata,
         }
 
-        # LLM resolution with rich profile context
-        ranked = await registry.llm_resolve_multi(ticket_data, registry.repos)
-        accepted = [(name, conf) for name, conf in ranked if conf >= 0.6]
+        # LLM resolution — always run, even for single repo.
+        # Pass user hint if they previously replied to a repo selection question.
+        ranked = await registry.llm_resolve_multi(
+            ticket_data, registry.repos, user_hint=ctx.repo_selection_hint,
+        )
+        accepted = [(name, conf) for name, conf in ranked if conf >= CONFIDENCE_THRESHOLD]
 
         if accepted:
             ctx.target_repos = [name for name, _ in accepted]
@@ -53,16 +50,27 @@ class RepoResolverStage(PipelineStage):
                 "Repos resolved by LLM",
                 repos=ctx.target_repos,
                 confidences={name: conf for name, conf in accepted},
+                had_user_hint=bool(ctx.repo_selection_hint),
             )
         else:
-            # Fallback: first repo in list
-            fallback = registry.repos[0]["name"]
-            ctx.target_repos = [fallback]
-            ctx.repo_resolution_methods = {fallback: "fallback"}
+            # All repos below threshold — ask the user
+            repo_lines = "\n".join(
+                f"- {name} ({conf:.0%} confidence)"
+                for name, conf in ranked
+            )
+            repo_names = ", ".join(name for name, _ in ranked)
+
+            ctx.needs_input = True
+            ctx.pending_question = (
+                f"I'm not confident which repo to target for this ticket. "
+                f"Here's what I found:\n\n{repo_lines}\n\n"
+                f"Which repo(s) should I work on? ({repo_names})"
+            )
             log.info(
-                "Using fallback repo (LLM confidence too low)",
-                repo=fallback,
+                "All repos below confidence threshold, requesting user input",
+                threshold=CONFIDENCE_THRESHOLD,
                 llm_results=ranked,
+                had_user_hint=bool(ctx.repo_selection_hint),
             )
 
         return ctx

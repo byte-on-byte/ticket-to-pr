@@ -31,6 +31,10 @@ class PipelineRunner:
                 ctx.stages_completed.append(stage.name)
                 stage_log.info("Stage completed", duration_seconds=round(elapsed, 2))
 
+                if ctx.needs_input:
+                    stage_log.info("Stage requested user input, stopping pipeline")
+                    break
+
             except Exception as e:
                 stage_log.error("Stage failed", error=str(e))
                 ctx.error = str(e)

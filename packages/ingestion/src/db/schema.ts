@@ -222,6 +222,19 @@ export const agentSessions = pgTable(
     progressKey: varchar("progress_key", { length: 255 }),
     result: jsonb("result"),
     error: text("error"),
+    // Observability columns
+    tokenUsage: jsonb("token_usage"),
+    turnsCompleted: integer("turns_completed"),
+    costUsd: numeric("cost_usd"),
+    llmModel: varchar("llm_model", { length: 100 }),
+    claudeSessionId: varchar("claude_session_id", { length: 255 }),
+    mcpServersLoaded: text("mcp_servers_loaded").array(),
+    retryCount: integer("retry_count").notNull().default(0),
+    retryErrors: jsonb("retry_errors"),
+    // Phase 4: investigation support
+    investigationResult: jsonb("investigation_result"),
+    investigationDurationSeconds: numeric("investigation_duration_seconds"),
+    agentPhase: varchar("agent_phase", { length: 50 }),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -230,6 +243,63 @@ export const agentSessions = pgTable(
     index("agent_sessions_ticket_idx").on(table.ticketId),
     index("agent_sessions_tenant_idx").on(table.tenantId),
     index("agent_sessions_status_idx").on(table.status),
+  ],
+);
+
+export const tenantEnvironmentProfiles = pgTable(
+  "tenant_environment_profiles",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 255 })
+      .notNull()
+      .references(() => tenants.tenantId),
+    profileKey: varchar("profile_key", { length: 100 }).notNull(),
+    content: jsonb("content").notNull().default({}),
+    description: text("description"),
+    isActive: boolean("is_active").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("tenant_env_profiles_tenant_key_idx").on(
+      table.tenantId,
+      table.profileKey,
+    ),
+    index("tenant_env_profiles_tenant_idx").on(table.tenantId),
+  ],
+);
+
+export const agentMemories = pgTable(
+  "agent_memories",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 255 })
+      .notNull()
+      .references(() => tenants.tenantId),
+    repoFullName: varchar("repo_full_name", { length: 500 }).notNull(),
+    ticketId: varchar("ticket_id", { length: 255 }).notNull(),
+    sessionId: varchar("session_id", { length: 255 }),
+    classification: varchar("classification", { length: 50 }).notNull(),
+    summary: text("summary").notNull(),
+    keywords: text("keywords").array().notNull().default([]),
+    resolutionType: varchar("resolution_type", { length: 50 }).notNull(),
+    filesChanged: text("files_changed").array().notNull().default([]),
+    prUrl: varchar("pr_url", { length: 500 }),
+    qualityScore: numeric("quality_score"),
+    memoryMetadata: jsonb("memory_metadata"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("agent_memories_tenant_repo_idx").on(
+      table.tenantId,
+      table.repoFullName,
+    ),
   ],
 );
 

@@ -1,7 +1,6 @@
 import pytest
-from unittest.mock import AsyncMock, MagicMock
 
-from src.pipeline.types import PipelineContext, PipelineStage, TicketClassification
+from src.pipeline.types import PipelineContext, PipelineStage
 from src.pipeline.runner import PipelineRunner
 
 

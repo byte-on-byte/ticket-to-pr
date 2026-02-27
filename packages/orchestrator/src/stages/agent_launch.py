@@ -24,6 +24,9 @@ Navigate to the relevant repo(s) to make changes.
 {config_advisory}
 {follow_up_section}
 {validation_retry_section}
+{environment_profiles_section}
+{memory_section}
+{investigation_section}
 
 ## Outcome Instructions
 
@@ -67,9 +70,16 @@ def _global_fallback_credentials(backend_id: str) -> dict:
     if backend_id in ("claude", "claude_code"):
         return {}  # Claude Code SDK reads ANTHROPIC_API_KEY from env
     if backend_id == "opencode":
-        creds = {}
+        creds: dict = {}
         if settings.opencode_model:
             creds["model"] = settings.opencode_model
+        # OpenCode can use OpenAI or Anthropic — fall back to available API key
+        if settings.codex_api_key:
+            creds["apiKey"] = settings.codex_api_key
+            creds["provider"] = "openai"
+        elif settings.openai_api_key:
+            creds["apiKey"] = settings.openai_api_key
+            creds["provider"] = "openai"
         return creds
     return {}
 
@@ -153,6 +163,20 @@ class AgentLaunchStage(PipelineStage):
             if cap_lines:
                 capabilities_section = "## Environment Capabilities\n" + "\n".join(cap_lines)
 
+        # Environment profiles section
+        environment_profiles_section = ""
+        if ctx.tenant_environment_profiles:
+            from src.services.environment_profiles import render_environment_profiles_section
+            environment_profiles_section = render_environment_profiles_section(
+                ctx.tenant_environment_profiles
+            )
+
+        # Agent memory section
+        memory_section = ""
+        if ctx.relevant_memories:
+            from src.services.agent_memory import render_memories_section
+            memory_section = render_memories_section(ctx.relevant_memories)
+
         # Build the full prompt
         title_short = ctx.title[:80].replace('"', '\\"')
         ticket_id_short = ctx.ticket_id[:8]
@@ -167,6 +191,9 @@ class AgentLaunchStage(PipelineStage):
             config_advisory=config_advisory,
             follow_up_section=follow_up_section,
             validation_retry_section=validation_retry_section,
+            environment_profiles_section=environment_profiles_section,
+            memory_section=memory_section,
+            investigation_section="",  # Filled by agent_worker after investigation runs
             branch_name=branch_name,
             title_short=title_short,
             ticket_id_short=ticket_id_short,
@@ -174,6 +201,9 @@ class AgentLaunchStage(PipelineStage):
         )
 
         ctx.agent_prompt = prompt
+
+        # Collect repo profiles for the agent's instruction files
+        ctx.agent_repo_profiles = self._collect_repo_profiles(ctx)
 
         # Resolve per-tenant coding agent and credentials
         backend_id = settings.coding_agent
@@ -199,11 +229,43 @@ class AgentLaunchStage(PipelineStage):
         ctx.agent_credentials = credentials
         ctx.timeout_seconds = settings.agent_timeout_seconds
 
+        # Persist agent_backend to session record (wasn't known at session creation time)
+        if ctx.session_id:
+            try:
+                from src.db.session import async_session_factory
+                from src.sessions.manager import SessionManager
+                session_mgr = SessionManager()
+                async with async_session_factory() as db_session:
+                    await session_mgr.update_status(
+                        db_session, ctx.session_id, "setup",
+                        agent_backend=backend_id,
+                        llm_model=credentials.get("model", ""),
+                    )
+                    await db_session.commit()
+            except Exception as e:
+                log.warning("Failed to update session agent_backend", error=str(e))
+
         log.info(
             "Agent launch prepared",
             backend=backend_id,
             branch_name=branch_name,
             prompt_length=len(prompt),
+            repo_profiles_count=len(ctx.agent_repo_profiles),
         )
 
         return ctx
+
+    @staticmethod
+    def _collect_repo_profiles(ctx: PipelineContext) -> dict[str, dict]:
+        """Extract repo profile data from the registry for instruction files."""
+        profiles: dict[str, dict] = {}
+        registry = ctx.repo_registry
+        if not registry:
+            return profiles
+
+        for repo_name in ctx.target_repos:
+            repo_config = registry.get_repo_config(repo_name)
+            if repo_config and repo_config.get("profile"):
+                profiles[repo_name] = repo_config["profile"]
+
+        return profiles

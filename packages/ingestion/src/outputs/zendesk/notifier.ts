@@ -48,10 +48,12 @@ export class ZendeskNotifierChannel implements OutputChannel {
 
       case "pr_created": {
         const prLinks = this.collectPrLinks(payload);
+        const fileCount = this.countFiles(payload);
+        const fileSuffix = fileCount > 0 ? ` (${fileCount} file${fileCount !== 1 ? "s" : ""} changed)` : "";
         const lines = [
           "**[Ticket-to-PR Agent] PR Created**",
           "",
-          `A pull request has been created to address this ticket:`,
+          `A pull request has been created to address this ticket${fileSuffix}:`,
         ];
         if (prLinks.length > 0) {
           lines.push(...prLinks);
@@ -62,14 +64,17 @@ export class ZendeskNotifierChannel implements OutputChannel {
         return lines.join("\n");
       }
 
-      case "pr_updated":
+      case "pr_updated": {
+        const updateFileCount = this.countFiles(payload);
+        const updateFileSuffix = updateFileCount > 0 ? ` (${updateFileCount} file${updateFileCount !== 1 ? "s" : ""} updated)` : "";
         return [
           "**[Ticket-to-PR Agent] PR Updated**",
           "",
-          `Additional changes pushed to: ${payload.prUrl ?? "(PR URL pending)"}`,
+          `Additional changes pushed to: ${payload.prUrl ?? "(PR URL pending)"}${updateFileSuffix}`,
           "",
           `Classification: ${payload.classification}`,
         ].join("\n");
+      }
 
       case "needs_input":
         return [
@@ -101,6 +106,16 @@ export class ZendeskNotifierChannel implements OutputChannel {
       default:
         return `[Ticket-to-PR Agent] Status: ${payload.type}`;
     }
+  }
+
+  private countFiles(payload: OutputPayload): number {
+    if (payload.filesChanged) {
+      return Object.values(payload.filesChanged).reduce((sum, files) => sum + files.length, 0);
+    }
+    if (payload.filesChangedSummary) {
+      return Object.values(payload.filesChangedSummary).reduce((sum, files) => sum + files.length, 0);
+    }
+    return 0;
   }
 
   private collectPrLinks(payload: OutputPayload): string[] {

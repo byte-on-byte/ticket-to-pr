@@ -7,8 +7,11 @@ from bullmq import Queue, Worker
 
 from src.config import settings
 from src.shared.logger import logger
+from src.db.models import AgentSession
+from src.db.session import async_session_factory
 from src.pipeline.runner import PipelineRunner
 from src.pipeline.types import PipelineContext
+from src.sessions.manager import SessionManager
 from src.stages.triage import TriageStage
 from src.stages.repo_resolver import RepoResolverStage
 from src.stages.context_assembly import ContextAssemblyStage
@@ -71,6 +74,11 @@ async def process_ticket_job(job, token):
         follow_up_context = job.data.get("followUpContext")
         ctx = PipelineContext.from_ticket(ticket_data, follow_up_context)
 
+        # Pass user's repo selection hint (from reply to a needs_input question)
+        repo_hint = job.data.get("repoSelectionHint")
+        if repo_hint:
+            ctx.repo_selection_hint = repo_hint
+
         # Thread lock: serialize pipeline runs for the same thread
         thread_id = ticket_data.get("threadId")
         if thread_id:
@@ -97,6 +105,57 @@ async def process_ticket_job(job, token):
             await _publish_result(result)
             return result
 
+        if ctx.needs_input:
+            # Pipeline stage needs user input (e.g. repo resolver low confidence)
+            session_mgr = SessionManager()
+            async with async_session_factory() as db_session:
+                session_id = await session_mgr.create(
+                    db_session,
+                    ticket_id=ctx.ticket_id,
+                    tenant_id=ctx.tenant_id,
+                    agent_backend="",
+                    timeout_seconds=0,
+                )
+                await session_mgr.set_awaiting_input(
+                    db_session, session_id, ctx.pending_question,
+                )
+                # Store original ticket data for re-enqueue on resume
+                await session_mgr.set_result(db_session, session_id, {
+                    "agentPhase": "repo_selection",
+                    "originalTicket": ticket_data,
+                    "tenantId": ctx.tenant_id,
+                    "followUpContext": follow_up_context,
+                })
+                # Update agent_phase for resume worker to detect
+                await db_session.execute(
+                    AgentSession.__table__.update()
+                    .where(AgentSession.__table__.c.id == session_id)
+                    .values(agent_phase="repo_selection")
+                )
+                await db_session.commit()
+
+            needs_input_payload = {
+                "ticketId": ctx.ticket_id,
+                "tenantId": ctx.tenant_id,
+                "status": "needs_input",
+                "classification": ctx.classification.value,
+                "classificationConfidence": ctx.classification_confidence,
+                "question": ctx.pending_question,
+                "sessionId": session_id,
+                "replyMetadata": ctx.reply_metadata,
+                "completedAt": datetime.now(timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%S.%f"
+                )[:-3] + "Z",
+            }
+            await _publish_result(needs_input_payload)
+
+            log.info(
+                "Pipeline needs user input",
+                session_id=session_id,
+                stage=ctx.stages_completed[-1] if ctx.stages_completed else "unknown",
+            )
+            return {"status": "needs_input", "sessionId": session_id}
+
         # Enqueue agent.execute job for the agent worker
         agent_execute_payload = {
             "sessionId": ctx.session_id,
@@ -118,6 +177,10 @@ async def process_ticket_job(job, token):
             "previousPrUrl": ctx.previous_pr_url,
             "previousPrNumber": ctx.previous_pr_number,
             "timeoutSeconds": ctx.timeout_seconds,
+            "repoProfiles": ctx.agent_repo_profiles,
+            "tenantEnvironmentProfiles": ctx.tenant_environment_profiles,
+            "ticketTitle": ctx.title,
+            "ticketDescription": ctx.description,
         }
 
         execute_queue = Queue(

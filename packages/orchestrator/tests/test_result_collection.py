@@ -1,6 +1,6 @@
 import json
 import pytest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 from src.stages.result_collection import detect_outcome, collect_pr_details
 from src.environments.types import CommandResult

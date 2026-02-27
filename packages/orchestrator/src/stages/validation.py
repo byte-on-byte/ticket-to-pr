@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from src.config import settings
+from src.mcp.error_categories import categorize_error, retry_prompt_for_category
 from src.pipeline.types import PipelineContext, PipelineStage
 from src.repo_registry.registry import RepoRegistry
 from src.shared.logger import logger
@@ -28,6 +29,16 @@ SKIP_SIZE_CHECK = {
     "poetry.lock",
     "composer.lock",
     "Gemfile.lock",
+}
+
+# Dependency manifest files to watch for unexpected additions
+_DEPENDENCY_FILES = {
+    "package.json",
+    "requirements.txt",
+    "pyproject.toml",
+    "Cargo.toml",
+    "Gemfile",
+    "go.mod",
 }
 
 
@@ -83,6 +94,10 @@ class ValidationStage(PipelineStage):
             if "\x00" in content:
                 errors.append(f"Binary content detected: {f['path']}")
 
+        # Check for unexpected new dependency additions
+        _check_new_dependencies(all_files, log)
+        # Dependency additions are warnings, not blocking errors
+
         if errors:
             error_msg = "Safety check failures:\n" + "\n".join(f"- {e}" for e in errors)
             ctx.error = error_msg
@@ -114,7 +129,9 @@ class ValidationStage(PipelineStage):
                     log.warning("Lint failed", repo=repo_name, stderr=result.stderr[:500])
                     if ctx.validation_attempts < settings.max_validation_attempts:
                         ctx.validation_attempts += 1
-                        ctx.error = f"Lint failed in {repo_name}:\n{result.stdout}\n{result.stderr}"
+                        raw_error = f"Lint failed in {repo_name}:\n{result.stdout}\n{result.stderr}"
+                        category = categorize_error(raw_error)
+                        ctx.error = retry_prompt_for_category(category, raw_error)
                         return ctx
             else:
                 if settings.skip_lint and lint_cmd:
@@ -129,7 +146,9 @@ class ValidationStage(PipelineStage):
                     log.warning("Tests failed", repo=repo_name, stderr=result.stderr[:500])
                     if ctx.validation_attempts < settings.max_validation_attempts:
                         ctx.validation_attempts += 1
-                        ctx.error = f"Tests failed in {repo_name}:\n{result.stdout}\n{result.stderr}"
+                        raw_error = f"Tests failed in {repo_name}:\n{result.stdout}\n{result.stderr}"
+                        category = categorize_error(raw_error)
+                        ctx.error = retry_prompt_for_category(category, raw_error)
                         return ctx
             else:
                 if settings.skip_tests and test_cmd:
@@ -144,3 +163,15 @@ class ValidationStage(PipelineStage):
         )
 
         return ctx
+
+
+def _check_new_dependencies(files: list[dict], log) -> list[str]:
+    """Check for dependency manifest files being modified and log warnings."""
+    warnings = []
+    for f in files:
+        filename = f["path"].rsplit("/", 1)[-1]
+        if filename in _DEPENDENCY_FILES and f.get("status") != "deleted":
+            msg = f"Dependency file modified: {f['path']}"
+            warnings.append(msg)
+            log.warning("New dependencies detected", file=f["path"])
+    return warnings

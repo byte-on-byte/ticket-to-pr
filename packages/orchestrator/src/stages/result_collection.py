@@ -30,7 +30,6 @@ async def _detect_from_git_state(env: DevEnvironment) -> dict:
     if result.exit_code != 0 or not result.stdout.strip():
         return {"outcome": "failed", "error": "No repos found and no _result.json"}
 
-    pr_urls: dict[str, str] = {}
     for repo_dir in result.stdout.strip().split("\n"):
         repo_dir = repo_dir.strip()
         if not repo_dir:

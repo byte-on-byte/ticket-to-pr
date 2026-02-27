@@ -1,15 +1,11 @@
-import asyncio
 import os
 import pytest
 
 from src.environments.types import (
     CommandResult,
-    DevEnvironment,
     EnvironmentBackend,
     EnvironmentConfig,
     EnvironmentCapability,
-    EnvironmentInfo,
-    StreamChunk,
 )
 from src.environments.factory import get_environment
 from src.environments.local_backend import LocalEnvironment

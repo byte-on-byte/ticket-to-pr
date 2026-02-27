@@ -210,4 +210,57 @@ class AgentSession(Base):
     progress_key = Column(String(255), nullable=True)  # Redis pub/sub channel
     result = Column(JSONB, nullable=True)
     error = Column(Text, nullable=True)
+    # Observability columns
+    token_usage = Column(JSONB, nullable=True)            # {input: N, output: N}
+    turns_completed = Column(Integer, nullable=True)      # agentic turns used
+    cost_usd = Column(Float, nullable=True)               # LLM spend
+    llm_model = Column(String(100), nullable=True)        # model used
+    claude_session_id = Column(String(255), nullable=True) # for native resume
+    mcp_servers_loaded = Column(ARRAY(Text), nullable=True) # which MCP servers activated
+    retry_count = Column(Integer, nullable=False, default=0)
+    retry_errors = Column(JSONB, nullable=True)            # error history
+    # Phase 4: investigation support
+    investigation_result = Column(JSONB, nullable=True)
+    investigation_duration_seconds = Column(Float, nullable=True)
+    agent_phase = Column(String(50), nullable=True)        # "investigation" | "coding"
+    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+
+
+class TenantEnvironmentProfile(Base):
+    __tablename__ = "tenant_environment_profiles"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "profile_key", name="tenant_env_profiles_tenant_key_idx"),
+        Index("tenant_env_profiles_tenant_idx", "tenant_id"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id = Column(String(255), ForeignKey("tenants.tenant_id"), nullable=False)
+    profile_key = Column(String(100), nullable=False)  # services|databases|cicd|deployment|debugging
+    content = Column(JSONB, nullable=False, default=dict)
+    description = Column(Text, nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class AgentMemory(Base):
+    __tablename__ = "agent_memories"
+    __table_args__ = (
+        Index("agent_memories_tenant_repo_idx", "tenant_id", "repo_full_name"),
+        Index("agent_memories_keywords_idx", "keywords", postgresql_using="gin"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id = Column(String(255), ForeignKey("tenants.tenant_id"), nullable=False)
+    repo_full_name = Column(String(500), nullable=False)
+    ticket_id = Column(String(255), nullable=False)
+    session_id = Column(String(255), nullable=True)
+    classification = Column(String(50), nullable=False)
+    summary = Column(Text, nullable=False)
+    keywords = Column(ARRAY(Text), nullable=False, default=list)
+    resolution_type = Column(String(50), nullable=False)  # pr_created|resolved
+    files_changed = Column(ARRAY(Text), nullable=False, default=list)
+    pr_url = Column(String(500), nullable=True)
+    quality_score = Column(Float, nullable=True)
+    memory_metadata = Column("memory_metadata", JSONB, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)

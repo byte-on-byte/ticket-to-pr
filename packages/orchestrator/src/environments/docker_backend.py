@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import time
 import uuid
 from typing import AsyncIterator
@@ -142,10 +141,24 @@ class DockerEnvironment(DevEnvironment):
             # Authenticate gh CLI
             await self._exec(f"echo '{git_token}' | gh auth login --with-token 2>/dev/null || true")
 
-        # Set environment variables
-        if env_vars:
-            env_lines = "\n".join(f"export {k}={v}" for k, v in env_vars.items())
-            await self._exec(f"echo '{env_lines}' >> /root/.bashrc")
+            # Write .env.agent for agent tools (sourced by run_command)
+            env_lines = [
+                'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"',
+                f"export GITHUB_TOKEN={git_token}",
+            ]
+            if env_vars:
+                for k, v in env_vars.items():
+                    env_lines.append(f"export {k}={v}")
+            env_content = "\n".join(env_lines) + "\n"
+            import base64
+            encoded = base64.b64encode(env_content.encode()).decode()
+            await self._exec(f"echo '{encoded}' | base64 -d > {self._work_dir}/.env.agent")
+        elif env_vars:
+            env_lines = [f"export {k}={v}" for k, v in env_vars.items()]
+            env_content = "\n".join(env_lines) + "\n"
+            import base64
+            encoded = base64.b64encode(env_content.encode()).decode()
+            await self._exec(f"echo '{encoded}' | base64 -d > {self._work_dir}/.env.agent")
 
         # Clone repos
         for repo_url, branch in repos:
@@ -184,7 +197,10 @@ class DockerEnvironment(DevEnvironment):
     # --- Execution ---
 
     async def run_command(self, cmd: str, timeout: int = 300) -> CommandResult:
-        return await self._exec(cmd, timeout=timeout)
+        # Source env file if it exists (same pattern as local and E2B backends)
+        env_file = f"{self._work_dir}/.env.agent"
+        full_cmd = f"test -f {env_file} && source {env_file}; {cmd}"
+        return await self._exec(full_cmd, timeout=timeout)
 
     async def run_command_streaming(
         self, cmd: str, timeout: int = 1800

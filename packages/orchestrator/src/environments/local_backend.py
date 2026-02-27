@@ -108,6 +108,16 @@ class LocalEnvironment(DevEnvironment):
                 "/usr/local/bin",
                 "/opt/homebrew/bin",
             ]
+            # Include fnm node bin directories (covers opencode, codex, npx etc.)
+            import glob
+            for fnm_dir in [
+                os.path.join(home, "Library", "Application Support", "fnm-arm64"),
+                os.path.join(home, "Library", "Application Support", "fnm"),
+            ]:
+                for node_bin in glob.glob(os.path.join(fnm_dir, "node-versions", "*", "installation", "bin")):
+                    if os.path.isdir(node_bin):
+                        extra_paths.append(node_bin)
+                        break  # Use first (latest) version found per fnm dir
             path_ext = ":".join(p for p in extra_paths if os.path.isdir(p))
             with open(env_path, "w") as f:
                 if path_ext:

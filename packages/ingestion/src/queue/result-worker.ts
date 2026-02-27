@@ -126,7 +126,10 @@ export function createResultWorker(
           payload.prUrl = data.prUrl;
           payload.prUrls = data.prUrls;
           payload.prNumbers = data.prNumbers;
-          // Don't pass filesChanged/diffs — PR creation is skipped
+          // Pass filesChangedSummary so notifiers can report file counts
+          if (data.filesChangedSummary) {
+            payload.filesChangedSummary = data.filesChangedSummary as Record<string, Array<{ path: string; status: string }>>;
+          }
         } else {
           // Legacy diff-return model
           payload.diffs = data.diffs;

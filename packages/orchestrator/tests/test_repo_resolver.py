@@ -2,7 +2,7 @@ import pytest
 from unittest.mock import patch, MagicMock, AsyncMock
 
 from src.pipeline.types import PipelineContext, TicketClassification
-from src.stages.repo_resolver import RepoResolverStage
+from src.stages.repo_resolver import RepoResolverStage, CONFIDENCE_THRESHOLD
 
 
 SAMPLE_REPOS = [
@@ -54,8 +54,8 @@ class TestRepoResolverStage:
             assert await stage.should_run(ctx) is True
 
     @pytest.mark.asyncio
-    async def test_single_repo_auto_select(self):
-        """When tenant has only one repo, auto-select it without LLM call."""
+    async def test_single_repo_high_confidence(self):
+        """Single repo with high LLM confidence should be accepted."""
         stage = RepoResolverStage()
         ctx = PipelineContext(
             ticket_id="test-123",
@@ -65,21 +65,48 @@ class TestRepoResolverStage:
         )
 
         mock_registry = _make_mock_registry(repos=[SAMPLE_REPOS[0]])
+        mock_registry.llm_resolve_multi.return_value = [
+            ("acme/web-app", 0.9),
+        ]
 
         with patch("src.stages.repo_resolver.RepoRegistry") as MockRegistry:
             MockRegistry.return_value = mock_registry
             result = await stage.execute(ctx)
 
         assert result.target_repos == ["acme/web-app"]
-        assert result.repo_resolution_methods == {"acme/web-app": "single"}
-        # LLM should NOT have been called
-        mock_registry.llm_resolve_multi.assert_not_called()
-        # Registry should be stored on context
+        assert result.repo_resolution_methods == {"acme/web-app": "llm"}
+        # LLM should have been called even for single repo
+        mock_registry.llm_resolve_multi.assert_called_once()
         assert result.repo_registry is mock_registry
+        assert result.needs_input is False
+
+    @pytest.mark.asyncio
+    async def test_single_repo_low_confidence_needs_input(self):
+        """Single repo with low LLM confidence should trigger needs_input."""
+        stage = RepoResolverStage()
+        ctx = PipelineContext(
+            ticket_id="test-124",
+            tenant_id="acme",
+            classification=TicketClassification.BUG,
+            tags=["random"],
+        )
+
+        mock_registry = _make_mock_registry(repos=[SAMPLE_REPOS[0]])
+        mock_registry.llm_resolve_multi.return_value = [
+            ("acme/web-app", 0.4),
+        ]
+
+        with patch("src.stages.repo_resolver.RepoRegistry") as MockRegistry:
+            MockRegistry.return_value = mock_registry
+            result = await stage.execute(ctx)
+
+        assert result.needs_input is True
+        assert "acme/web-app" in result.pending_question
+        assert result.target_repos == []
 
     @pytest.mark.asyncio
     async def test_llm_resolution_multi(self):
-        """When multiple repos, use LLM to resolve. Accept repos with confidence >= 0.6."""
+        """Multiple repos with confidence >= threshold should all be accepted."""
         stage = RepoResolverStage()
         ctx = PipelineContext(
             ticket_id="test-456",
@@ -91,7 +118,7 @@ class TestRepoResolverStage:
         mock_registry = _make_mock_registry()
         mock_registry.llm_resolve_multi.return_value = [
             ("acme/web-app", 0.9),
-            ("acme/api-server", 0.7),
+            ("acme/api-server", 0.75),
         ]
 
         with patch("src.stages.repo_resolver.RepoRegistry") as MockRegistry:
@@ -103,10 +130,11 @@ class TestRepoResolverStage:
             "acme/web-app": "llm",
             "acme/api-server": "llm",
         }
+        assert result.needs_input is False
 
     @pytest.mark.asyncio
     async def test_llm_filters_low_confidence(self):
-        """Repos below 0.6 confidence should be filtered out."""
+        """Repos below threshold should be filtered out."""
         stage = RepoResolverStage()
         ctx = PipelineContext(
             ticket_id="test-789",
@@ -127,10 +155,11 @@ class TestRepoResolverStage:
 
         assert result.target_repos == ["acme/api-server"]
         assert result.repo_resolution_methods == {"acme/api-server": "llm"}
+        assert result.needs_input is False
 
     @pytest.mark.asyncio
-    async def test_fallback_when_all_low_confidence(self):
-        """When all repos have low confidence, fall back to first repo."""
+    async def test_needs_input_when_all_low_confidence(self):
+        """When all repos have low confidence, set needs_input instead of fallback."""
         stage = RepoResolverStage()
         ctx = PipelineContext(
             ticket_id="test-999",
@@ -149,8 +178,63 @@ class TestRepoResolverStage:
             MockRegistry.return_value = mock_registry
             result = await stage.execute(ctx)
 
+        assert result.needs_input is True
+        assert "acme/web-app" in result.pending_question
+        assert "acme/api-server" in result.pending_question
+        assert result.target_repos == []
+
+    @pytest.mark.asyncio
+    async def test_user_hint_passed_to_llm(self):
+        """When repo_selection_hint is set, it's forwarded to the LLM call."""
+        stage = RepoResolverStage()
+        ctx = PipelineContext(
+            ticket_id="test-hint",
+            tenant_id="acme",
+            classification=TicketClassification.BUG,
+            repo_selection_hint="use the web app",
+        )
+
+        mock_registry = _make_mock_registry()
+        mock_registry.llm_resolve_multi.return_value = [
+            ("acme/web-app", 0.95),
+            ("acme/api-server", 0.1),
+        ]
+
+        with patch("src.stages.repo_resolver.RepoRegistry") as MockRegistry:
+            MockRegistry.return_value = mock_registry
+            result = await stage.execute(ctx)
+
+        # Verify hint was passed to LLM
+        call_args = mock_registry.llm_resolve_multi.call_args
+        assert call_args.kwargs.get("user_hint") == "use the web app"
+
         assert result.target_repos == ["acme/web-app"]
-        assert result.repo_resolution_methods == {"acme/web-app": "fallback"}
+        assert result.needs_input is False
+
+    @pytest.mark.asyncio
+    async def test_user_hint_still_validates_confidence(self):
+        """Even with a user hint, low confidence still triggers needs_input."""
+        stage = RepoResolverStage()
+        ctx = PipelineContext(
+            ticket_id="test-hint-low",
+            tenant_id="acme",
+            classification=TicketClassification.BUG,
+            repo_selection_hint="maybe the api?",
+        )
+
+        mock_registry = _make_mock_registry()
+        mock_registry.llm_resolve_multi.return_value = [
+            ("acme/web-app", 0.4),
+            ("acme/api-server", 0.5),
+        ]
+
+        with patch("src.stages.repo_resolver.RepoRegistry") as MockRegistry:
+            MockRegistry.return_value = mock_registry
+            result = await stage.execute(ctx)
+
+        # Still below threshold even with hint
+        assert result.needs_input is True
+        assert result.target_repos == []
 
     @pytest.mark.asyncio
     async def test_empty_registry_raises(self):
@@ -169,3 +253,8 @@ class TestRepoResolverStage:
 
             with pytest.raises(ValueError, match="No repos configured"):
                 await stage.execute(ctx)
+
+    @pytest.mark.asyncio
+    async def test_confidence_threshold_is_0_7(self):
+        """Verify the confidence threshold is 0.7."""
+        assert CONFIDENCE_THRESHOLD == 0.7

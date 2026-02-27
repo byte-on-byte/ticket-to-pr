@@ -38,9 +38,22 @@ class Settings(BaseSettings):
     skip_lint: bool = False
     skip_tests: bool = False
 
+    # Agent execution controls
+    agent_max_turns: int = 30           # Max agentic turns per run (Claude Code)
+    agent_budget_usd: float = 5.0      # Max spend per run (Claude Code)
+    agent_model: str = "sonnet"         # Default model for coding agents
+
     # Agent session management
     awaiting_input_timeout_hours: int = 24
     max_resume_count: int = 5
+
+    # Phase 4: investigation + memory
+    enable_investigation: bool = True
+    enable_agent_memory: bool = True
+    investigation_timeout_fraction: float = 0.25
+    investigation_max_timeout: int = 300
+    memory_limit_per_repo: int = 50
+    memory_retrieval_limit: int = 5
 
     # Docker environment defaults
     docker_base_image: str = "ghcr.io/ticket-to-pr/agent-base:latest"
