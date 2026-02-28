@@ -11,11 +11,10 @@ import asyncio
 from datetime import datetime, timezone, timedelta
 
 import httpx
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.config import settings
 from src.db.models import Tenant, RepoProfile
 from src.db.session import async_session_factory
 from src.services.credential_reader import CredentialReader
@@ -109,7 +108,7 @@ async def sync_tenant_repos(session: AsyncSession, tenant: Tenant) -> None:
     result = await session.execute(
         select(RepoProfile).where(
             RepoProfile.tenant_id == tenant.tenant_id,
-            RepoProfile.is_active == True,
+            RepoProfile.is_active.is_(True),
         )
     )
     all_active = result.scalars().all()
@@ -126,7 +125,7 @@ async def sync_tenant_repos(session: AsyncSession, tenant: Tenant) -> None:
     result = await session.execute(
         select(RepoProfile).where(
             RepoProfile.tenant_id == tenant.tenant_id,
-            RepoProfile.is_active == True,
+            RepoProfile.is_active.is_(True),
         )
     )
     active_repos = result.scalars().all()

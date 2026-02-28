@@ -62,9 +62,9 @@ export class GChatNotifierChannel implements OutputChannel {
         const prLinks = this.collectPrLinks(payload);
         const fileCount = this.countFiles(payload);
 
-        const lines = [
-          `I've opened a draft PR for this — ${fileCount} file${fileCount !== 1 ? "s" : ""} changed.`,
-        ];
+        const lines = fileCount > 0
+          ? [`I've opened a draft PR for this — ${fileCount} file${fileCount !== 1 ? "s" : ""} changed.`]
+          : ["I've opened a draft PR for this."];
 
         if (prLinks.length === 1) {
           lines.push("", prLinks[0]);
@@ -80,9 +80,9 @@ export class GChatNotifierChannel implements OutputChannel {
         const updatePrLinks = this.collectPrLinks(payload);
         const updateFileCount = this.countFiles(payload);
 
-        const updateLines = [
-          `I've pushed additional changes to the existing PR — ${updateFileCount} file${updateFileCount !== 1 ? "s" : ""} updated.`,
-        ];
+        const updateLines = updateFileCount > 0
+          ? [`I've pushed additional changes to the existing PR — ${updateFileCount} file${updateFileCount !== 1 ? "s" : ""} updated.`]
+          : ["I've pushed additional changes to the existing PR."];
 
         if (updatePrLinks.length === 1) {
           updateLines.push("", updatePrLinks[0]);

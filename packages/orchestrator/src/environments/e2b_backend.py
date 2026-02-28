@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from typing import AsyncIterator
@@ -156,8 +157,11 @@ class E2BEnvironment(DevEnvironment):
                 f"echo '{git_token}' | gh auth login --with-token 2>/dev/null || true"
             )
 
-            # Write .env.agent for agent tools
-            env_lines = [f"export GITHUB_TOKEN={git_token}"]
+            # Write .env.agent for agent tools (include user-local bin for CLI installs)
+            env_lines = [
+                'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"',
+                f"export GITHUB_TOKEN={git_token}",
+            ]
             if env_vars:
                 for k, v in env_vars.items():
                     env_lines.append(f"export {k}={v}")
@@ -219,28 +223,49 @@ class E2BEnvironment(DevEnvironment):
         env_file = f"{self._work_dir}/.env.agent"
         full_cmd = f"test -f {env_file} && source {env_file}; cd {self._work_dir} && {cmd}"
 
-        try:
-            result = self._sandbox.commands.run(full_cmd, timeout=timeout)
-            stdout = result.stdout or ""
-            stderr = result.stderr or ""
-        except CommandExitException as e:
-            stdout = e.stdout or ""
-            stderr = e.stderr or ""
+        loop = asyncio.get_event_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+        _DONE = object()
 
-        if stdout:
-            for line in stdout.splitlines(keepends=True):
-                yield StreamChunk(
-                    text=line,
-                    stream="stdout",
-                    timestamp=time.time(),
+        def _on_stdout(data) -> None:
+            text = data.line if hasattr(data, "line") else str(data)
+            loop.call_soon_threadsafe(
+                queue.put_nowait,
+                StreamChunk(text=text + "\n", stream="stdout", timestamp=time.time()),
+            )
+
+        def _on_stderr(data) -> None:
+            text = data.line if hasattr(data, "line") else str(data)
+            loop.call_soon_threadsafe(
+                queue.put_nowait,
+                StreamChunk(text=text + "\n", stream="stderr", timestamp=time.time()),
+            )
+
+        def _run_blocking() -> None:
+            try:
+                self._sandbox.commands.run(
+                    full_cmd,
+                    timeout=timeout,
+                    on_stdout=_on_stdout,
+                    on_stderr=_on_stderr,
                 )
-        if stderr:
-            for line in stderr.splitlines(keepends=True):
-                yield StreamChunk(
-                    text=line,
-                    stream="stderr",
-                    timestamp=time.time(),
-                )
+            except CommandExitException:
+                pass  # Output already streamed via callbacks
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, _DONE)
+
+        # Run the blocking E2B call in a thread
+        fut = loop.run_in_executor(None, _run_blocking)
+
+        # Yield chunks as they arrive
+        while True:
+            item = await queue.get()
+            if item is _DONE:
+                break
+            yield item
+
+        # Ensure the executor thread is done
+        await fut
 
     # --- File operations ---
 

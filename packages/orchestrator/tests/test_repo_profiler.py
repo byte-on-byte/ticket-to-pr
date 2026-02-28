@@ -1,7 +1,6 @@
 import json
 import pytest
-from unittest.mock import patch, MagicMock, AsyncMock
-from pathlib import Path
+from unittest.mock import patch, MagicMock
 
 from src.services.repo_profiler import (
     generate_profile_for_repo,

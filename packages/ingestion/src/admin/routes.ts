@@ -1,6 +1,7 @@
 import { eq, desc, sql, inArray } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
+import Redis from "ioredis";
 import type { Config } from "../config.js";
 import type { IntegrationRegistry } from "../integrations/registry.js";
 import type { CredentialResolver } from "../services/credential-resolver.js";
@@ -731,4 +732,232 @@ export function registerAdminRoutes(
     return { ticket, runs: ticketRuns, sessions: ticketSessions };
   });
 
+  // --- Live Output SSE ---
+
+  // GET /api/admin/tickets/:id/stream — SSE stream for full pipeline lifecycle
+  app.get("/api/admin/tickets/:id/stream", async (request, reply) => {
+    const { id } = request.params as { id: string };
+
+    // Validate ticket exists
+    const [ticket] = await db
+      .select()
+      .from(tickets)
+      .where(eq(tickets.id, id))
+      .limit(1);
+    if (!ticket) {
+      return reply.status(404).send({ error: "Ticket not found" });
+    }
+
+    const listKey = `ticket:log:${id}`;
+    const channel = `ticket:progress:${id}`;
+
+    const redisOpts: { host: string; port: number; password?: string } = {
+      host: config.REDIS_HOST,
+      port: config.REDIS_PORT,
+    };
+    if (config.REDIS_PASSWORD) {
+      redisOpts.password = config.REDIS_PASSWORD;
+    }
+
+    const raw = reply.raw;
+    raw.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+
+    const keepAlive = setInterval(() => {
+      try { raw.write(":\n\n"); } catch { /* client gone */ }
+    }, 15000);
+
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(keepAlive);
+      sub.unsubscribe().catch(() => {});
+      sub.quit().catch(() => {});
+      reader.quit().catch(() => {});
+    };
+
+    const sub = new Redis(redisOpts);
+    const reader = new Redis(redisOpts);
+    request.raw.on("close", cleanup);
+
+    try {
+      const history = await reader.lrange(listKey, 0, -1);
+      for (const entry of history) {
+        if (closed) break;
+        raw.write(`data: ${entry}\n\n`);
+      }
+
+      // Determine terminal state from latest run/session.
+      const [latestRun] = await db
+        .select()
+        .from(agentRuns)
+        .where(eq(agentRuns.ticketId, id))
+        .orderBy(desc(agentRuns.completedAt))
+        .limit(1);
+      const [latestSession] = await db
+        .select()
+        .from(agentSessions)
+        .where(eq(agentSessions.ticketId, id))
+        .orderBy(desc(agentSessions.createdAt))
+        .limit(1);
+
+      const runTerminal = latestRun && ["pr_created", "resolved", "failed"].includes(latestRun.status);
+      const sessionTerminal = latestSession && ["completed", "failed", "awaiting_input"].includes(latestSession.status);
+      if (runTerminal || sessionTerminal) {
+        const lastEntry = history[history.length - 1];
+        let hasDone = false;
+        if (lastEntry) {
+          try {
+            const parsed = JSON.parse(lastEntry);
+            hasDone = parsed.type === "done";
+          } catch { /* ignore */ }
+        }
+        if (!hasDone) {
+          raw.write(`data: ${JSON.stringify({ type: "done", seq: -1 })}\n\n`);
+        }
+        raw.end();
+        cleanup();
+        return reply;
+      }
+
+      await sub.subscribe(channel);
+      sub.on("message", (_ch: string, message: string) => {
+        if (closed) return;
+        try {
+          raw.write(`data: ${message}\n\n`);
+          const parsed = JSON.parse(message);
+          if (parsed.type === "done") {
+            raw.end();
+            cleanup();
+          }
+        } catch {
+          /* ignore parse errors */
+        }
+      });
+    } catch (err) {
+      logger.error({ ticketId: id, error: err }, "Ticket SSE stream error");
+      if (!closed) {
+        raw.end();
+        cleanup();
+      }
+    }
+
+    return reply;
+  });
+
+  // GET /api/admin/sessions/:id/stream — SSE stream of agent stdout/stderr
+  app.get("/api/admin/sessions/:id/stream", async (request, reply) => {
+    const { id } = request.params as { id: string };
+
+    // Validate session exists
+    const [session] = await db
+      .select()
+      .from(agentSessions)
+      .where(eq(agentSessions.id, id))
+      .limit(1);
+
+    if (!session) {
+      return reply.status(404).send({ error: "Session not found" });
+    }
+
+    const listKey = `session:log:${id}`;
+    const channel = `session:progress:${id}`;
+
+    const redisOpts: { host: string; port: number; password?: string } = {
+      host: config.REDIS_HOST,
+      port: config.REDIS_PORT,
+    };
+    if (config.REDIS_PASSWORD) {
+      redisOpts.password = config.REDIS_PASSWORD;
+    }
+
+    // Use raw response for SSE
+    const raw = reply.raw;
+    raw.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+
+    // Keep-alive to prevent proxy timeouts
+    const keepAlive = setInterval(() => {
+      try { raw.write(":\n\n"); } catch { /* client gone */ }
+    }, 15000);
+
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(keepAlive);
+      sub.unsubscribe().catch(() => {});
+      sub.quit().catch(() => {});
+      reader.quit().catch(() => {});
+    };
+
+    // Separate connections: ioredis requires dedicated connection for subscribe
+    const sub = new Redis(redisOpts);
+    const reader = new Redis(redisOpts);
+
+    request.raw.on("close", cleanup);
+
+    try {
+      // Replay history
+      const history = await reader.lrange(listKey, 0, -1);
+      for (const entry of history) {
+        if (closed) break;
+        raw.write(`data: ${entry}\n\n`);
+      }
+
+      // If session is already terminal, send done and close
+      const terminalStatuses = ["completed", "failed"];
+      if (terminalStatuses.includes(session.status)) {
+        // Check if history already included a done message
+        const lastEntry = history[history.length - 1];
+        let hasDone = false;
+        if (lastEntry) {
+          try {
+            const parsed = JSON.parse(lastEntry);
+            hasDone = parsed.type === "done";
+          } catch { /* ignore */ }
+        }
+        if (!hasDone) {
+          raw.write(`data: ${JSON.stringify({ type: "done", seq: -1 })}\n\n`);
+        }
+        raw.end();
+        cleanup();
+        return reply;
+      }
+
+      // Subscribe for live updates
+      await sub.subscribe(channel);
+      sub.on("message", (_ch: string, message: string) => {
+        if (closed) return;
+        try {
+          raw.write(`data: ${message}\n\n`);
+          // Close on done signal
+          const parsed = JSON.parse(message);
+          if (parsed.type === "done") {
+            raw.end();
+            cleanup();
+          }
+        } catch {
+          /* ignore parse errors */
+        }
+      });
+    } catch (err) {
+      logger.error({ sessionId: id, error: err }, "SSE stream error");
+      if (!closed) {
+        raw.end();
+        cleanup();
+      }
+    }
+
+    return reply;
+  });
 }

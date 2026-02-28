@@ -33,6 +33,9 @@ class PipelineContext:
     classification_reasoning: str = ""
     config_resolution: str | None = None
 
+    # Repo resolver input (user guidance from previous needs_input)
+    repo_selection_hint: str = ""
+
     # Repo resolver output
     target_repos: list[str] = field(default_factory=list)
     repo_resolution_methods: dict[str, str] = field(default_factory=dict)  # repo -> "rule" | "llm" | "default"
@@ -51,6 +54,10 @@ class PipelineContext:
     lint_passed: bool | None = None
     tests_passed: bool | None = None
     validation_attempts: int = 0
+
+    # Pipeline-level needs_input (e.g. repo resolver low confidence)
+    needs_input: bool = False
+    pending_question: str = ""
 
     # Error tracking
     error: str | None = None
@@ -80,7 +87,12 @@ class PipelineContext:
     agent_prompt: str = ""
     agent_credentials: dict[str, Any] = field(default_factory=dict)
     agent_backend: str = ""
+    agent_repo_profiles: dict[str, dict] = field(default_factory=dict)  # repo_name -> profile dict
     timeout_seconds: int = 1800
+
+    # Phase 4: environment profiles + agent memory
+    tenant_environment_profiles: dict[str, dict] = field(default_factory=dict)
+    relevant_memories: list[dict] = field(default_factory=list)
 
     # Loaded repo registry (not serialized, reused across stages)
     repo_registry: Any = None

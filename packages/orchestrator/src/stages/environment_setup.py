@@ -146,7 +146,7 @@ class EnvironmentSetupStage(PipelineStage):
                 result = await session.execute(
                     select(EnvironmentConfigModel)
                     .where(EnvironmentConfigModel.tenant_id == tenant_id)
-                    .where(EnvironmentConfigModel.is_default == True)
+                    .where(EnvironmentConfigModel.is_default.is_(True))
                 )
                 db_config = result.scalar_one_or_none()
 

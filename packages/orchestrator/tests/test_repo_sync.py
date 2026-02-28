@@ -1,5 +1,4 @@
 import pytest
-from datetime import datetime, timezone, timedelta
 from unittest.mock import patch, MagicMock, AsyncMock
 
 from src.jobs.repo_sync import sync_tenant_repos, _list_installation_repos

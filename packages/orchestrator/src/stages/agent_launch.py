@@ -4,12 +4,11 @@ from src.config import settings
 from src.pipeline.types import PipelineContext, PipelineStage
 from src.shared.logger import logger
 
-AGENT_PROMPT = """You are fixing a support ticket. Here is the context:
+AGENT_PROMPT = """You are an autonomous support engineer. A user has submitted a support ticket. Your job is to **investigate first, then decide what action to take**.
 
 ## Ticket
 - Title: {title}
 - Description: {description}
-- Classification: {classification}
 
 ## Thread
 {thread}
@@ -17,19 +16,49 @@ AGENT_PROMPT = """You are fixing a support ticket. Here is the context:
 ## Workspace
 You have the following repos cloned as subdirectories:
 {repo_layout}
-Navigate to the relevant repo(s) to make changes.
+Navigate to the relevant repo(s) to investigate.
 
 ## Repository Context
 {assembled_context}
-{config_advisory}
 {follow_up_section}
 {validation_retry_section}
+{environment_profiles_section}
+{memory_section}
+{investigation_section}
+
+## Your Process
+
+**Step 1 — Understand the request.** Read the ticket carefully. What is the user actually asking for? Is it a question, a config problem, a bug report, or a feature request?
+
+**Step 2 — Investigate the code.** Look at the relevant source files, configs, and documentation. Understand the current behavior before deciding what to do.
+
+**Step 3 — Classify the issue.** Determine what kind of issue this is:
+- `config_issue` — a configuration question or environment setup problem that doesn't require code changes
+- `bug` — a defect in the code that needs fixing
+- `feature` — a new capability or enhancement that needs implementing
+- `unknown` — you can't determine the nature of the issue without more information from the user
+
+**Step 4 — Take the right action.** PR creation is NOT the default. Only create a PR when a code change is genuinely needed.
 
 ## Outcome Instructions
 
-Based on your analysis, choose ONE of these outcomes:
+Based on your investigation, choose ONE of these outcomes:
 
-### If code changes are needed:
+### Configuration issue or question you can answer directly:
+Write your answer to `_result.json`:
+```
+echo '{{"outcome": "resolved", "response": "Your detailed answer here...", "classification": "config_issue"}}' > _result.json
+```
+Do NOT create a PR for config/informational answers.
+
+### You need clarification from the user:
+Write your question to `_result.json`:
+```
+echo '{{"outcome": "needs_input", "question": "Your specific question here...", "classification": "unknown"}}' > _result.json
+```
+Then STOP. Do not make any code changes.
+
+### Bug fix or feature that requires code changes:
 1. Make your changes in the relevant repo subdirectories
 2. Run existing tests to verify your changes
 3. For EACH repo you modified:
@@ -38,19 +67,18 @@ Based on your analysis, choose ONE of these outcomes:
    - git push origin {branch_name}
    - gh pr create --draft --title "fix: {title_short}" --body "Resolves ticket {ticket_id_short}\\n\\nChanges:\\n- <summary of changes>"
 4. Write the PR URL(s) to `_result.json`:
-   echo '{{"outcome": "pr_created", "prUrls": {{"owner/repo": "https://github.com/owner/repo/pull/N"}}}}' > _result.json
+```
+echo '{{"outcome": "pr_created", "prUrls": {{"owner/repo": "https://github.com/owner/repo/pull/N"}}, "classification": "bug"}}' > _result.json
+```
+Use `"classification": "bug"` or `"classification": "feature"` as appropriate.
 
-### If this is a configuration issue or question you can answer directly:
-1. Write your answer to `_result.json`:
-   echo '{{"outcome": "resolved", "response": "Your detailed answer here..."}}' > _result.json
-   Do NOT create a PR for pure config/informational answers.
+### Unable to resolve:
+If you investigated but cannot fix the issue:
+```
+echo '{{"outcome": "failed", "error": "Explanation of why...", "classification": "bug"}}' > _result.json
+```
 
-### If you need clarification from the user to proceed:
-1. Write your question to `_result.json`:
-   echo '{{"outcome": "needs_input", "question": "Your question here..."}}' > _result.json
-   Then STOP. Do not make any code changes.
-
-IMPORTANT: You MUST write _result.json before finishing. The system reads this file to determine what happened.
+IMPORTANT: You MUST write `_result.json` before finishing. Always include the `classification` field. The system reads this file to determine what happened.
 
 {capabilities_section}"""
 
@@ -67,9 +95,16 @@ def _global_fallback_credentials(backend_id: str) -> dict:
     if backend_id in ("claude", "claude_code"):
         return {}  # Claude Code SDK reads ANTHROPIC_API_KEY from env
     if backend_id == "opencode":
-        creds = {}
+        creds: dict = {}
         if settings.opencode_model:
             creds["model"] = settings.opencode_model
+        # OpenCode can use OpenAI or Anthropic — fall back to available API key
+        if settings.codex_api_key:
+            creds["apiKey"] = settings.codex_api_key
+            creds["provider"] = "openai"
+        elif settings.openai_api_key:
+            creds["apiKey"] = settings.openai_api_key
+            creds["provider"] = "openai"
         return creds
     return {}
 
@@ -102,16 +137,6 @@ class AgentLaunchStage(PipelineStage):
             f"- {repo.replace('/', '--')}/ → {repo}"
             for repo in ctx.target_repos
         )
-
-        # Config advisory
-        config_advisory = ""
-        if ctx.config_resolution:
-            config_advisory = (
-                "## Config Advisory (from triage)\n"
-                f"The triage system suggests this may be a config issue: {ctx.config_resolution}\n"
-                "Verify this against the actual code. If it's correct, respond with a resolved outcome.\n"
-                "If code changes are needed instead, implement them.\n\n"
-            )
 
         # Follow-up context
         follow_up_section = ""
@@ -153,6 +178,20 @@ class AgentLaunchStage(PipelineStage):
             if cap_lines:
                 capabilities_section = "## Environment Capabilities\n" + "\n".join(cap_lines)
 
+        # Environment profiles section
+        environment_profiles_section = ""
+        if ctx.tenant_environment_profiles:
+            from src.services.environment_profiles import render_environment_profiles_section
+            environment_profiles_section = render_environment_profiles_section(
+                ctx.tenant_environment_profiles
+            )
+
+        # Agent memory section
+        memory_section = ""
+        if ctx.relevant_memories:
+            from src.services.agent_memory import render_memories_section
+            memory_section = render_memories_section(ctx.relevant_memories)
+
         # Build the full prompt
         title_short = ctx.title[:80].replace('"', '\\"')
         ticket_id_short = ctx.ticket_id[:8]
@@ -160,13 +199,14 @@ class AgentLaunchStage(PipelineStage):
         prompt = AGENT_PROMPT.format(
             title=ctx.title,
             description=ctx.description,
-            classification=ctx.classification.value,
             thread=thread_text,
             repo_layout=repo_layout,
             assembled_context=ctx.assembled_context[:5000],
-            config_advisory=config_advisory,
             follow_up_section=follow_up_section,
             validation_retry_section=validation_retry_section,
+            environment_profiles_section=environment_profiles_section,
+            memory_section=memory_section,
+            investigation_section="",  # Filled by agent_worker after investigation runs
             branch_name=branch_name,
             title_short=title_short,
             ticket_id_short=ticket_id_short,
@@ -174,6 +214,9 @@ class AgentLaunchStage(PipelineStage):
         )
 
         ctx.agent_prompt = prompt
+
+        # Collect repo profiles for the agent's instruction files
+        ctx.agent_repo_profiles = self._collect_repo_profiles(ctx)
 
         # Resolve per-tenant coding agent and credentials
         backend_id = settings.coding_agent
@@ -199,11 +242,43 @@ class AgentLaunchStage(PipelineStage):
         ctx.agent_credentials = credentials
         ctx.timeout_seconds = settings.agent_timeout_seconds
 
+        # Persist agent_backend to session record (wasn't known at session creation time)
+        if ctx.session_id:
+            try:
+                from src.db.session import async_session_factory
+                from src.sessions.manager import SessionManager
+                session_mgr = SessionManager()
+                async with async_session_factory() as db_session:
+                    await session_mgr.update_status(
+                        db_session, ctx.session_id, "setup",
+                        agent_backend=backend_id,
+                        llm_model=credentials.get("model", ""),
+                    )
+                    await db_session.commit()
+            except Exception as e:
+                log.warning("Failed to update session agent_backend", error=str(e))
+
         log.info(
             "Agent launch prepared",
             backend=backend_id,
             branch_name=branch_name,
             prompt_length=len(prompt),
+            repo_profiles_count=len(ctx.agent_repo_profiles),
         )
 
         return ctx
+
+    @staticmethod
+    def _collect_repo_profiles(ctx: PipelineContext) -> dict[str, dict]:
+        """Extract repo profile data from the registry for instruction files."""
+        profiles: dict[str, dict] = {}
+        registry = ctx.repo_registry
+        if not registry:
+            return profiles
+
+        for repo_name in ctx.target_repos:
+            repo_config = registry.get_repo_config(repo_name)
+            if repo_config and repo_config.get("profile"):
+                profiles[repo_name] = repo_config["profile"]
+
+        return profiles

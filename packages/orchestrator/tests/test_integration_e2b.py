@@ -18,7 +18,6 @@ import json
 import pytest
 
 from src.environments.types import EnvironmentBackend, EnvironmentConfig
-from src.environments.factory import get_environment
 from src.environments.e2b_backend import E2BEnvironment
 
 

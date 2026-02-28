@@ -16,7 +16,7 @@ export class CodexProvider implements IntegrationProvider {
     id: "codex",
     name: "Codex",
     description:
-      "OpenAI Codex CLI agent. Authenticate with an API key or log in via ChatGPT device code flow.",
+      "OpenAI Codex CLI agent. Authenticate with an API key or device code (ChatGPT) login.",
     icon: "codex",
     category: "coding_agent",
     setupMethods: ["api_key", "device_code"],
@@ -230,6 +230,7 @@ export class CodexProvider implements IntegrationProvider {
         return reply.status(500).send({ error: "Poll failed" });
       }
     });
+
   }
 
   async checkHealth(tenantId: string): Promise<HealthCheckResult> {

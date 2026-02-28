@@ -520,17 +520,82 @@ document.addEventListener("alpine:init", () => {
   // --- Coding Agent Setup Components ---
 
   Alpine.data("codexSetup", () => ({
+    authMethod: null, // null | 'device_code' | 'api_key'
     apiKey: "",
     model: "",
     loading: false,
     error: null,
     success: null,
-    deviceCodeActive: false,
+    // Device code state
     userCode: "",
     verificationUrl: "",
     sessionId: null,
     pollTimer: null,
 
+    resetMethod() {
+      this.authMethod = null;
+      this.error = null;
+      this.loading = false;
+      if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null; }
+    },
+
+    // --- Device Code ---
+    async startDeviceCode() {
+      this.authMethod = "device_code";
+      this.error = null;
+      try {
+        const response = await fetch(
+          "/api/admin/integrations/codex/device-code/start",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+          },
+        );
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+
+        this.userCode = data.userCode;
+        this.verificationUrl = data.verificationUrl;
+        this.sessionId = data.sessionId;
+
+        // Start polling
+        this.pollTimer = setInterval(() => this.pollDeviceCode(), (data.interval || 5) * 1000);
+      } catch (err) {
+        this.error = err.message;
+        this.authMethod = null;
+      }
+    },
+
+    async pollDeviceCode() {
+      try {
+        const response = await fetch(
+          "/api/admin/integrations/codex/device-code/poll",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sessionId: this.sessionId }),
+          },
+        );
+        const data = await response.json();
+
+        if (data.status === "complete") {
+          clearInterval(this.pollTimer);
+          this.pollTimer = null;
+          this.success = "Codex connected via ChatGPT login!";
+        } else if (data.status === "error") {
+          clearInterval(this.pollTimer);
+          this.pollTimer = null;
+          this.error = data.error || "Device code flow failed";
+          this.authMethod = null;
+        }
+        // "pending" — keep polling
+      } catch {
+        // Network error — keep polling
+      }
+    },
+
+    // --- API Key ---
     async submitApiKey() {
       this.loading = true;
       this.error = null;
@@ -554,62 +619,6 @@ document.addEventListener("alpine:init", () => {
         this.error = err.message;
       } finally {
         this.loading = false;
-      }
-    },
-
-    async startDeviceCode() {
-      this.loading = true;
-      this.error = null;
-      try {
-        const response = await fetch(
-          "/api/admin/integrations/codex/device-code/start",
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({}),
-          },
-        );
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-
-        this.userCode = data.userCode;
-        this.verificationUrl = data.verificationUrl;
-        this.sessionId = data.sessionId;
-        this.deviceCodeActive = true;
-        this.loading = false;
-
-        // Start polling
-        this.pollTimer = setInterval(() => this.pollDeviceCode(), (data.interval || 5) * 1000);
-      } catch (err) {
-        this.error = err.message;
-        this.loading = false;
-      }
-    },
-
-    async pollDeviceCode() {
-      try {
-        const response = await fetch(
-          "/api/admin/integrations/codex/device-code/poll",
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ sessionId: this.sessionId }),
-          },
-        );
-        const data = await response.json();
-
-        if (data.status === "complete") {
-          clearInterval(this.pollTimer);
-          this.deviceCodeActive = false;
-          this.success = "Codex connected via ChatGPT login!";
-        } else if (data.status === "error") {
-          clearInterval(this.pollTimer);
-          this.deviceCodeActive = false;
-          this.error = data.error || "Device code flow failed";
-        }
-        // "pending" — keep polling
-      } catch {
-        // Network error — keep polling
       }
     },
 

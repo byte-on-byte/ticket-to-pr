@@ -22,7 +22,7 @@ async def detect_outcome(env: DevEnvironment) -> dict:
 
 
 async def _detect_from_git_state(env: DevEnvironment) -> dict:
-    """Fallback: detect outcome by checking if any branches were pushed."""
+    """Fallback: detect outcome by checking if any repos have new commits."""
     # Check if any repos have new branches
     result = await env.run_command(
         "find . -maxdepth 2 -name .git -type d -exec dirname {} \\; 2>/dev/null"
@@ -30,21 +30,74 @@ async def _detect_from_git_state(env: DevEnvironment) -> dict:
     if result.exit_code != 0 or not result.stdout.strip():
         return {"outcome": "failed", "error": "No repos found and no _result.json"}
 
-    pr_urls: dict[str, str] = {}
+    has_changes = False
     for repo_dir in result.stdout.strip().split("\n"):
         repo_dir = repo_dir.strip()
         if not repo_dir:
             continue
 
-        # Check for unpushed branches (agent may have committed but not pushed)
+        # Check for unpushed commits (agent may have committed but not pushed)
         branch_result = await env.run_command(
             f"cd {repo_dir} && git log --oneline HEAD --not --remotes 2>/dev/null | head -1"
         )
         if branch_result.stdout.strip():
-            # There are unpushed commits — agent made changes but didn't follow protocol
+            has_changes = True
+            # Push the branch so it can become a PR
+            logger.info(
+                "Git fallback: found unpushed commits, pushing branch",
+                repo_dir=repo_dir,
+                commit=branch_result.stdout.strip()[:80],
+            )
+            branch_name_result = await env.run_command(
+                f"cd {repo_dir} && git rev-parse --abbrev-ref HEAD"
+            )
+            branch = branch_name_result.stdout.strip()
+            push_result = await env.run_command(
+                f"cd {repo_dir} && git push origin {branch} 2>&1",
+                timeout=60,
+            )
+            if push_result.exit_code != 0:
+                logger.warning(
+                    "Git fallback: push failed",
+                    stderr=push_result.stderr[:300],
+                )
+
+    if has_changes:
+        return {
+            "outcome": "pr_created",
+            "response": "Changes committed and pushed (detected via git fallback).",
+            "classification": "bug",
+        }
+
+    # Second check: agent may have already pushed. Look for non-main branches
+    # with commits ahead of origin/main.
+    for repo_dir in result.stdout.strip().split("\n"):
+        repo_dir = repo_dir.strip()
+        if not repo_dir:
+            continue
+
+        branch_result = await env.run_command(
+            f"cd {repo_dir} && git rev-parse --abbrev-ref HEAD"
+        )
+        branch = branch_result.stdout.strip()
+        if branch in ("main", "master", "HEAD", ""):
+            continue
+
+        # Branch is not main — check if it has commits ahead of origin/main
+        ahead_result = await env.run_command(
+            f"cd {repo_dir} && git log --oneline {branch} --not origin/main 2>/dev/null | head -1"
+        )
+        if ahead_result.stdout.strip():
+            logger.info(
+                "Git fallback: found pushed branch with commits ahead of main",
+                repo_dir=repo_dir,
+                branch=branch,
+                commit=ahead_result.stdout.strip()[:80],
+            )
             return {
-                "outcome": "failed",
-                "error": "Agent made commits but did not write _result.json or push/create PR",
+                "outcome": "pr_created",
+                "response": f"Changes on branch {branch} (detected via git fallback).",
+                "classification": "bug",
             }
 
     # No changes detected

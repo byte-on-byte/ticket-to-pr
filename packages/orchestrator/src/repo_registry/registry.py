@@ -28,7 +28,7 @@ class RepoRegistry:
             result = await s.execute(
                 select(RepoProfile).where(
                     RepoProfile.tenant_id == self._tenant_id,
-                    RepoProfile.is_active == True,
+                    RepoProfile.is_active.is_(True),
                 )
             )
             profiles = result.scalars().all()
@@ -65,9 +65,16 @@ class RepoRegistry:
         return None
 
     async def llm_resolve_multi(
-        self, ticket_data: dict[str, Any], repo_list: list[dict[str, Any]]
+        self,
+        ticket_data: dict[str, Any],
+        repo_list: list[dict[str, Any]],
+        user_hint: str = "",
     ) -> list[tuple[str, float]]:
-        """Use LLM to resolve multiple relevant repos using rich profile context."""
+        """Use LLM to resolve multiple relevant repos using rich profile context.
+
+        If user_hint is provided (e.g. user replied "use the web app"), it's included
+        as additional context so the LLM can interpret the user's intent.
+        """
         client = openai.OpenAI(api_key=settings.openai_api_key)
 
         repo_descriptions = []
@@ -92,6 +99,14 @@ class RepoRegistry:
 
         repos_text = "\n".join(repo_descriptions)
 
+        user_hint_section = ""
+        if user_hint:
+            user_hint_section = (
+                f"\n\nUser guidance (the user was asked which repo to use and replied):\n"
+                f'"{user_hint}"\n'
+                f"Use this to strongly inform your selection. The user knows their codebase."
+            )
+
         prompt = f"""Given this support ticket, which repositories are relevant for making changes?
 A ticket may involve multiple repos (e.g., frontend + backend).
 
@@ -101,7 +116,7 @@ Ticket:
 - Tags: {', '.join(ticket_data.get('tags', []))}
 
 Available repositories:
-{repos_text}
+{repos_text}{user_hint_section}
 
 Respond with ONLY a JSON object:
 {{"repos": [{{"repo": "<repo_name>", "confidence": <0.0-1.0>}}, ...], "reasoning": "<brief explanation>"}}"""

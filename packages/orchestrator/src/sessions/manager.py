@@ -142,6 +142,55 @@ class SessionManager:
             )
         )
 
+    async def store_metadata(
+        self,
+        session: AsyncSession,
+        session_id: str,
+        *,
+        token_usage: dict | None = None,
+        turns_completed: int | None = None,
+        cost_usd: float | None = None,
+        llm_model: str | None = None,
+        claude_session_id: str | None = None,
+        mcp_servers_loaded: list[str] | None = None,
+    ) -> None:
+        """Store observability metadata on the session."""
+        values: dict = {}
+        if token_usage is not None:
+            values["token_usage"] = token_usage
+        if turns_completed is not None:
+            values["turns_completed"] = turns_completed
+        if cost_usd is not None:
+            values["cost_usd"] = cost_usd
+        if llm_model is not None:
+            values["llm_model"] = llm_model
+        if claude_session_id is not None:
+            values["claude_session_id"] = claude_session_id
+        if mcp_servers_loaded is not None:
+            values["mcp_servers_loaded"] = mcp_servers_loaded
+
+        if not values:
+            return
+
+        await session.execute(
+            update(AgentSession).where(AgentSession.id == session_id).values(**values)
+        )
+        logger.debug("Stored session metadata", session_id=session_id, keys=list(values.keys()))
+
+    async def set_pipeline_summary(
+        self,
+        session: AsyncSession,
+        session_id: str,
+        summary: dict,
+    ) -> None:
+        """Persist condensed pipeline/agent summary for historical observability."""
+        await session.execute(
+            update(AgentSession)
+            .where(AgentSession.id == session_id)
+            .values(pipeline_summary=summary)
+        )
+        logger.debug("Stored pipeline summary", session_id=session_id)
+
     async def get(self, session: AsyncSession, session_id: str) -> AgentSession | None:
         """Retrieve a session by ID."""
         result = await session.execute(

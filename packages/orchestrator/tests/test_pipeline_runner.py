@@ -1,12 +1,15 @@
-import pytest
-from unittest.mock import AsyncMock, MagicMock
+from __future__ import annotations
 
-from src.pipeline.types import PipelineContext, PipelineStage, TicketClassification
+from typing import Optional
+
+import pytest
+
+from src.pipeline.types import PipelineContext, PipelineStage
 from src.pipeline.runner import PipelineRunner
 
 
 class MockStage(PipelineStage):
-    def __init__(self, stage_name: str, should_run_val: bool = True, raises: Exception | None = None):
+    def __init__(self, stage_name: str, should_run_val: bool = True, raises: Optional[Exception] = None):
         self._name = stage_name
         self._should_run_val = should_run_val
         self._raises = raises

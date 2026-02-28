@@ -12,3 +12,4 @@ cryptography>=42.0.0
 ruff>=0.8
 aiodocker>=0.22
 asyncssh>=2.17
+redis>=5.0

@@ -15,6 +15,19 @@ document.addEventListener("alpine:init", () => {
     logTab: "result",
     pollTimer: null,
     detailPollTimer: null,
+    streaming: false,
+    streamLines: [],
+    streamSource: null,
+    streamSessionId: null,
+    streamTicketId: null,
+    streamSeenSeqs: null,
+    stageProgress: {},
+
+    // Prompt-echo filtering state (reset per stream)
+    _inPromptEcho: false,
+    _promptEchoCount: 0,
+    _seenAssistant: false,
+    _inSessionHeader: false,
 
     stats: { total: 0, running: 0, completed: 0, failed: 0 },
 
@@ -45,26 +58,49 @@ document.addEventListener("alpine:init", () => {
 
     // ---- Selection & detail ----
 
+    _stageRevealTimers: [],
+
     async selectJob(ticketId) {
       if (this.selectedId === ticketId) {
-        // Deselect
         this.selectedId = null;
         this.detail = null;
         this.stopDetailPoll();
+        this.stopStream();
+        this.streamLines = [];
+        this.stageProgress = {};
+        this._cancelStageReveal();
+        this.logTab = "result";
         return;
       }
+      this.stopStream();
+      this.streamLines = [];
+      this.stageProgress = {};
+      this._cancelStageReveal();
+      const job = this.jobs.find((j) => j.ticketId === ticketId);
+      const isActive = job && ["pending", "running", "setup", "awaiting_input", "processing"].includes(job.status);
+      this.logTab = isActive ? "stream" : "result";
       this.selectedId = ticketId;
-      await this.loadDetail(ticketId);
+      await this.loadDetail(ticketId, false, isActive);
       this.startDetailPoll(ticketId);
+      if (isActive) this.startTicketStream(ticketId);
     },
 
-    async loadDetail(ticketId, silent = false) {
+    _cancelStageReveal() {
+      for (const t of this._stageRevealTimers) clearTimeout(t);
+      this._stageRevealTimers = [];
+    },
+
+    async loadDetail(ticketId, silent = false, skipHydrate = false) {
       if (!silent) this.detailLoading = true;
       this.detailError = null;
       try {
         const res = await fetch(`/api/admin/jobs/${ticketId}/detail`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         this.detail = await res.json();
+        // On first load do progressive reveal; silent polls skip re-animation
+        if (!skipHydrate && !silent) {
+          this.hydrateStageProgressFromDetail();
+        }
       } catch (err) {
         if (!silent) this.detailError = `Failed to load: ${err.message}`;
       } finally {
@@ -88,6 +124,277 @@ document.addEventListener("alpine:init", () => {
       }
     },
 
+    // ---- Live output streaming ----
+
+    startStream() {
+      if (!this.selectedId) return;
+      this.startTicketStream(this.selectedId);
+    },
+
+    _resetPromptFilter() {
+      this._inPromptEcho = false;
+      this._promptEchoCount = 0;
+      this._seenAssistant = false;
+      this._inSessionHeader = false;
+    },
+
+    _classifyChunk(text) {
+      const t = (text || "").trim();
+
+      // Codex session header lines (model, workdir, etc.) — collapse
+      if (/^OpenAI Codex\s+v[\d.]+/.test(t) || /^Claude Code\s+v[\d.]+/.test(t)) {
+        this._inSessionHeader = true;
+        return "header";
+      }
+      if (this._inSessionHeader) {
+        if (t === "--------") return "header";
+        if (/^(workdir|model|provider|approval|sandbox|reasoning|session id):/.test(t)) return "header";
+        this._inSessionHeader = false;
+      }
+
+      // Prompt echo detection
+      if (!this._inPromptEcho) {
+        if (t === "user" || t.startsWith("You are fixing a support ticket")) {
+          this._inPromptEcho = true;
+          this._promptEchoCount = 0;
+          return "prompt";
+        }
+        return "show";
+      }
+      this._promptEchoCount++;
+      if (t === "assistant") {
+        this._inPromptEcho = false;
+        this._seenAssistant = true;
+        return "prompt_end";
+      }
+      return "prompt";
+    },
+
+    startTicketStream(ticketId) {
+      if (!ticketId) return;
+      if (this.streamSource && this.streamTicketId === ticketId) return;
+
+      this.stopStream();
+      this.streamLines = [];
+      this.streamSeenSeqs = new Set();
+      this.streamTicketId = ticketId;
+      this.streaming = true;
+      this._resetPromptFilter();
+      this._cancelStageReveal();
+
+      // Buffer for history replay — stage events get staggered reveal
+      let replayBuffer = [];
+      let replayDone = false;
+
+      const es = new EventSource(`/api/admin/tickets/${ticketId}/stream`);
+      this.streamSource = es;
+
+      const pushSystem = (msg, text) => {
+        this.streamLines.push({
+          seq: msg.seq || `sys-${Date.now()}-${Math.random()}`,
+          kind: "system",
+          text,
+          timestamp: msg.timestamp || Date.now() / 1000,
+        });
+      };
+
+      const processMsg = (msg) => {
+        if (msg.type === "chunk") {
+          const text = (msg.text || "").replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
+          const cls = this._classifyChunk(text);
+          if (cls === "header") return;
+          if (cls === "prompt") return;
+          if (cls === "prompt_end") {
+            if (this._promptEchoCount > 0) {
+              pushSystem(msg, `Prompt sent to agent (${this._promptEchoCount} lines — see Prompt tab)`);
+            }
+            return;
+          }
+          if (!text.trim()) return;
+          this.streamLines.push({
+            seq: msg.seq,
+            kind: msg.stream === "stderr" ? "stderr" : "stdout",
+            text,
+            timestamp: msg.timestamp,
+          });
+        } else if (msg.type === "stage_start") {
+          this.upsertStageProgress(msg.stage, {
+            status: "active",
+            startedAt: msg.started_at || null,
+          });
+          pushSystem(msg, `Stage started: ${this.stageLabel(msg.stage)}`);
+        } else if (msg.type === "stage_complete") {
+          this.upsertStageProgress(msg.stage, {
+            status: "completed",
+            startedAt: msg.started_at || null,
+            durationMs: msg.duration_ms || null,
+            output: msg.output || {},
+          });
+          const dur = msg.duration_ms ? ` (${this.fmtMs(msg.duration_ms)})` : "";
+          let detail = "";
+          if (msg.output) {
+            if (msg.stage === "repo_resolver" && msg.output.target_repos?.length)
+              detail = ` → ${msg.output.target_repos.join(", ")}`;
+            else if (msg.stage === "agent_launch" && msg.output.backend)
+              detail = ` → ${msg.output.backend}`;
+          }
+          pushSystem(msg, `Stage completed: ${this.stageLabel(msg.stage)}${dur}${detail}`);
+        } else if (msg.type === "stage_failed") {
+          this.upsertStageProgress(msg.stage, {
+            status: "failed",
+            durationMs: msg.duration_ms || null,
+            error: msg.error || null,
+          });
+          pushSystem(msg, `Stage failed: ${this.stageLabel(msg.stage)} — ${msg.error || "unknown error"}`);
+        } else if (msg.type === "stage_skipped") {
+          this.upsertStageProgress(msg.stage, { status: "skipped" });
+        } else if (msg.type === "pipeline_start") {
+          pushSystem(msg, "Pipeline started");
+        } else if (msg.type === "pipeline_failed") {
+          pushSystem(msg, `Pipeline failed: ${msg.error || "unknown error"}`);
+        } else if (msg.type === "agent_start") {
+          pushSystem(msg, `Agent started — ${msg.backend || "unknown"} (${msg.phase || "coding"})`);
+        } else if (msg.type === "agent_phase") {
+          pushSystem(msg, `Agent phase: ${msg.phase}`);
+        } else if (msg.type === "agent_enqueued") {
+          pushSystem(msg, "Agent execution enqueued");
+        } else if (msg.type === "agent_complete") {
+          pushSystem(msg, `Agent finished — outcome: ${msg.outcome || "unknown"}`);
+        }
+      };
+
+      const flushReplayBuffer = () => {
+        replayDone = true;
+        if (replayBuffer.length === 0) return;
+
+        // Separate stage events from non-stage events.
+        // Stage events get staggered reveal; others apply immediately.
+        const stageEvents = [];
+        const otherEvents = [];
+        for (const msg of replayBuffer) {
+          if (msg.type?.startsWith("stage_")) {
+            stageEvents.push(msg);
+          } else {
+            otherEvents.push(msg);
+          }
+        }
+        replayBuffer = [];
+
+        for (const msg of otherEvents) processMsg(msg);
+
+        // Stagger stage events 300ms apart for progressive reveal
+        const STAGE_DELAY = 300;
+        stageEvents.forEach((msg, i) => {
+          const timer = setTimeout(() => {
+            processMsg(msg);
+            this.$nextTick(() => {
+              const viewer = this.$refs.streamViewer;
+              if (viewer) viewer.scrollTop = viewer.scrollHeight;
+            });
+          }, i * STAGE_DELAY);
+          this._stageRevealTimers.push(timer);
+        });
+      };
+
+      // SSE history arrives in a burst; debounce then flush
+      let replayFlushTimer = null;
+      const scheduleFlush = () => {
+        if (replayFlushTimer) clearTimeout(replayFlushTimer);
+        replayFlushTimer = setTimeout(flushReplayBuffer, 50);
+      };
+
+      es.onmessage = (e) => {
+        try {
+          const msg = JSON.parse(e.data);
+          if (msg.seq && this.streamSeenSeqs.has(msg.seq)) return;
+          if (msg.seq) this.streamSeenSeqs.add(msg.seq);
+
+          if (msg.type === "done") {
+            if (!replayDone) {
+              if (replayFlushTimer) clearTimeout(replayFlushTimer);
+              flushReplayBuffer();
+            }
+            this.streaming = false;
+            es.close();
+            this.streamSource = null;
+            return;
+          }
+
+          // During history replay, buffer events for staggered reveal
+          if (!replayDone) {
+            replayBuffer.push(msg);
+            scheduleFlush();
+            return;
+          }
+
+          // Live messages — process immediately
+          processMsg(msg);
+          this.$nextTick(() => {
+            const viewer = this.$refs.streamViewer;
+            if (viewer) viewer.scrollTop = viewer.scrollHeight;
+          });
+        } catch { /* ignore */ }
+      };
+
+      es.onerror = () => {
+        this.streaming = false;
+        es.close();
+        this.streamSource = null;
+      };
+    },
+
+    stopStream() {
+      if (this.streamSource) {
+        this.streamSource.close();
+        this.streamSource = null;
+      }
+      this.streaming = false;
+      this.streamSessionId = null;
+      this.streamTicketId = null;
+    },
+
+    upsertStageProgress(stageName, patch) {
+      const current = this.stageProgress[stageName] || {};
+      this.stageProgress = {
+        ...this.stageProgress,
+        [stageName]: { ...current, ...patch },
+      };
+    },
+
+    hydrateStageProgressFromDetail() {
+      const summary = this.detail?.sessions?.[0]?.pipelineSummary || this.detail?.sessions?.[0]?.pipeline_summary;
+      if (!summary || !Array.isArray(summary.stages)) return;
+
+      this._cancelStageReveal();
+
+      const stages = summary.stages.filter((s) => s?.name);
+      if (stages.length === 0) return;
+
+      // Progressive reveal: show each stage 300ms apart
+      const STAGE_DELAY = 300;
+      stages.forEach((stage, i) => {
+        const timer = setTimeout(() => {
+          this.upsertStageProgress(stage.name, {
+            status: stage.status || "pending",
+            startedAt: stage.started_at || null,
+            durationMs: stage.duration_ms || null,
+            output: stage.output || null,
+            error: stage.error || null,
+          });
+        }, i * STAGE_DELAY);
+        this._stageRevealTimers.push(timer);
+      });
+    },
+
+    formatStreamTs(ts) {
+      if (!ts) return "";
+      const d = new Date(ts * 1000);
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mm = String(d.getMinutes()).padStart(2, "0");
+      const ss = String(d.getSeconds()).padStart(2, "0");
+      return `${hh}:${mm}:${ss}`;
+    },
+
     // Current selected job from list
     get selectedJob() {
       if (!this.selectedId) return null;
@@ -97,7 +404,6 @@ document.addEventListener("alpine:init", () => {
     // ---- Pipeline stages ----
 
     allStages: [
-      "triage",
       "repo_resolver",
       "environment_setup",
       "context_assembly",
@@ -107,7 +413,6 @@ document.addEventListener("alpine:init", () => {
     ],
 
     preStages: [
-      "triage",
       "repo_resolver",
       "environment_setup",
       "context_assembly",
@@ -117,7 +422,6 @@ document.addEventListener("alpine:init", () => {
     stageLabel(s) {
       return (
         {
-          triage: "Triage",
           repo_resolver: "Resolve Repo",
           environment_setup: "Setup Env",
           context_assembly: "Context",
@@ -131,7 +435,6 @@ document.addEventListener("alpine:init", () => {
     stageDescription(s) {
       return (
         {
-          triage: "Classify ticket as bug, feature, config, or unknown",
           repo_resolver: "Identify the target repository",
           environment_setup: "Clone repo and provision environment",
           context_assembly: "Read README, CLAUDE.md, file structure",
@@ -142,39 +445,37 @@ document.addEventListener("alpine:init", () => {
       );
     },
 
-    /**
-     * Determine stage state for a job.
-     *
-     * Key insight: agent_sessions are only created AFTER all 5 pre-stages complete.
-     * If a session exists, all pre-stages are implicitly completed.
-     * agent_runs are only created after the entire pipeline finishes.
-     */
     stageState(job, stageName) {
+      if (this.selectedId === job.ticketId && this.stageProgress[stageName]?.status) {
+        const mapped = {
+          running: "active",
+          completed: "completed",
+          failed: "failed",
+          skipped: "completed",
+          active: "active",
+          pending: "pending",
+        };
+        return mapped[this.stageProgress[stageName].status] || "pending";
+      }
       const hasSession = !!job.sessionId || !!job.sessionStatus;
       const hasRun = !!job.runStatus;
       const completed = job.stagesCompleted || [];
 
-      // --- Terminal states (run exists) ---
       if (hasRun) {
         const terminalSuccess =
           job.runStatus === "pr_created" || job.runStatus === "resolved";
         const terminalFail = job.runStatus === "failed";
 
-        // Pre-stages: if run exists, all pre-stages were completed
         if (this.preStages.includes(stageName)) {
-          // Check if this specific stage failed (from stagesCompleted data)
           if (job.failedStage === stageName) return "failed";
-          // If run exists AND stagesCompleted has data, use it
           if (completed.length > 0 && !completed.includes(stageName))
             return "failed";
           return "completed";
         }
 
-        // Execution stage
         if (stageName === "execution") {
           if (terminalSuccess) return "completed";
           if (terminalFail) {
-            // Check if failure was in a pre-stage
             if (
               job.failedStage &&
               this.preStages.includes(job.failedStage)
@@ -185,11 +486,9 @@ document.addEventListener("alpine:init", () => {
           return "completed";
         }
 
-        // Result stage
         if (stageName === "result") {
           if (terminalSuccess) return "completed";
           if (terminalFail) {
-            // Only failed at result if execution completed
             if (
               !job.failedStage ||
               !this.preStages.includes(job.failedStage)
@@ -201,14 +500,11 @@ document.addEventListener("alpine:init", () => {
         }
       }
 
-      // --- Active states (session exists, no run yet) ---
       if (hasSession) {
-        // All pre-stages completed (session creation = pre-stages done)
         if (this.preStages.includes(stageName)) {
           return "completed";
         }
 
-        // Execution
         if (stageName === "execution") {
           if (
             job.sessionStatus === "running" ||
@@ -223,20 +519,16 @@ document.addEventListener("alpine:init", () => {
           return "active";
         }
 
-        // Result
         if (stageName === "result") {
           if (job.sessionStatus === "completed") return "active";
           return "pending";
         }
       }
 
-      // --- No session, no run: ticket is queued or pre-stages running ---
-      // Use stagesCompleted from run data if available
       if (completed.length > 0) {
         if (this.preStages.includes(stageName)) {
           if (completed.includes(stageName)) return "completed";
           if (job.failedStage === stageName) return "failed";
-          // Next stage after last completed
           const lastIdx = Math.max(
             ...this.preStages.map((s, i) =>
               completed.includes(s) ? i : -1,
@@ -255,13 +547,11 @@ document.addEventListener("alpine:init", () => {
         return "pending";
       }
 
-      // Truly pending — no data at all
       if (
         job.status === "running" ||
         job.status === "setup"
       ) {
-        // First stage is active
-        if (stageName === "triage") return "active";
+        if (stageName === "repo_resolver") return "active";
         return "pending";
       }
       return "pending";
@@ -270,29 +560,46 @@ document.addEventListener("alpine:init", () => {
     // ---- Stage values for detail panel ----
 
     stageValue(stageName) {
+      const streamStage = this.stageProgress[stageName];
+      if (streamStage?.output) {
+        if (stageName === "repo_resolver" && streamStage.output.target_repos?.length) {
+          return {
+            label: "Target Repo",
+            value: streamStage.output.target_repos.join(", "),
+            mono: true,
+          };
+        }
+        if (stageName === "environment_setup" && streamStage.output.backend) {
+          return {
+            label: "Environment",
+            value: `${streamStage.output.backend}${streamStage.output.environment_id ? ` (${streamStage.output.environment_id})` : ""}`,
+            mono: true,
+          };
+        }
+        if (stageName === "context_assembly") {
+          const parts = [];
+          if (streamStage.output.context_length) parts.push(`${streamStage.output.context_length} chars`);
+          if (streamStage.output.files_found) parts.push(`${streamStage.output.files_found} files`);
+          if (parts.length) return { label: "Context", value: parts.join(", ") };
+        }
+        if (stageName === "agent_launch" && streamStage.output.backend) {
+          return {
+            label: "Agent Backend",
+            value: streamStage.output.backend,
+            extra: streamStage.output.prompt_length ? `Prompt: ${streamStage.output.prompt_length} chars` : null,
+          };
+        }
+      }
       if (!this.detail) return null;
       const ticket = this.detail.ticket;
       const run = this.detail.runs?.[0];
       const session = this.detail.sessions?.[0];
 
       switch (stageName) {
-        case "triage":
-          if (ticket?.classification) {
-            return {
-              label: "Classification",
-              value: ticket.classification,
-              extra: ticket.classificationConfidence
-                ? `${(Number(ticket.classificationConfidence) * 100).toFixed(0)}% confidence`
-                : null,
-            };
-          }
-          return null;
-
         case "repo_resolver":
           if (run?.targetRepo) {
             return { label: "Target Repo", value: run.targetRepo, mono: true };
           }
-          // Check session result for targetRepos
           if (session?.result?.targetRepos) {
             const repos = session.result.targetRepos;
             return {
@@ -431,13 +738,23 @@ document.addEventListener("alpine:init", () => {
           const parts = [];
           if (run.status)
             parts.push(`Status: ${run.status}`);
+          // Show agent response for resolved/needs_input outcomes
+          const agentResponse = session?.result?.response;
+          const agentQuestion = session?.result?.question;
+          const agentClassification = session?.result?.classification;
+          if (agentClassification)
+            parts.push(`Classification: ${agentClassification}`);
+          if (agentResponse)
+            parts.push(`\nResponse:\n${agentResponse}`);
+          if (agentQuestion)
+            parts.push(`\nQuestion for user:\n${agentQuestion}`);
           if (run.branchName)
             parts.push(`Branch: ${run.branchName}`);
           if (run.prUrl)
             parts.push(`PR: ${run.prUrl}`);
           if (run.targetRepo)
             parts.push(`Repo: ${run.targetRepo}`);
-          if (run.durationSeconds)
+          if (run.durationSeconds && Number(run.durationSeconds) > 0)
             parts.push(`Duration: ${this.formatDuration(run.durationSeconds)}`);
           if (run.stagesCompleted?.length)
             parts.push(
@@ -454,7 +771,6 @@ document.addEventListener("alpine:init", () => {
           if (run.diff) parts.push(`\n--- Diff ---\n${run.diff}`);
           return parts.join("\n") || "(no run data)";
         }
-        // Fall back to session result
         if (session?.result) {
           return JSON.stringify(session.result, null, 2);
         }
@@ -489,13 +805,39 @@ document.addEventListener("alpine:init", () => {
 
     formatDuration(seconds) {
       if (!seconds) return "";
-      const s = Math.round(Number(seconds));
-      if (s < 60) return `${s}s`;
+      const s = Number(seconds);
+      if (s < 1) return `${Math.round(s * 1000)}ms`;
+      if (s < 60) return `${s.toFixed(1)}s`;
       const m = Math.floor(s / 60);
-      const rem = s % 60;
+      const rem = Math.round(s % 60);
       if (m < 60) return `${m}m ${rem}s`;
       const h = Math.floor(m / 60);
       return `${h}h ${m % 60}m`;
+    },
+
+    fmtMs(ms) {
+      if (!ms && ms !== 0) return "";
+      const val = Number(ms);
+      if (val < 1000) return `${Math.round(val)}ms`;
+      return this.formatDuration(val / 1000);
+    },
+
+    stageDuration(stageName) {
+      const info = this.stageProgress[stageName];
+      if (!info?.durationMs) return "";
+      return this.fmtMs(info.durationMs);
+    },
+
+    jobDuration(job) {
+      if (!job) return "";
+      if (job.durationSeconds && Number(job.durationSeconds) > 0) {
+        return this.formatDuration(Number(job.durationSeconds));
+      }
+      if (job.startedAt && job.completedAt) {
+        const ms = new Date(job.completedAt).getTime() - new Date(job.startedAt).getTime();
+        if (ms > 0) return this.fmtMs(ms);
+      }
+      return "";
     },
 
     formatDate(date) {
@@ -527,6 +869,8 @@ document.addEventListener("alpine:init", () => {
     destroy() {
       if (this.pollTimer) clearInterval(this.pollTimer);
       this.stopDetailPoll();
+      this.stopStream();
+      this._cancelStageReveal();
     },
   }));
 });
