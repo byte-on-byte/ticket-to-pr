@@ -2,6 +2,7 @@ import { checkbox, confirm } from "@inquirer/prompts";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { IntegrationRegistry } from "../../integrations/registry.js";
 import type { CredentialResolver } from "../../services/credential-resolver.js";
+import type { TenantResolver } from "../../services/tenant-resolver.js";
 import type { Config } from "../../config.js";
 import type { SlackProvider } from "../../integrations/slack/provider.js";
 import type { ZendeskProvider } from "../../integrations/zendesk/provider.js";
@@ -18,6 +19,7 @@ export async function runWebhooksStep(
   config: Config,
   registry: IntegrationRegistry,
   credentialResolver: CredentialResolver,
+  tenantResolver: TenantResolver,
 ): Promise<void> {
   heading("Step 7 · Webhook Sources");
 
@@ -58,7 +60,7 @@ export async function runWebhooksStep(
       case "slack": {
         const provider = registry.get("slack") as SlackProvider | undefined;
         if (provider) {
-          const result = await runSlackFlow(provider, credentialResolver, tenantId, baseUrl);
+          const result = await runSlackFlow(provider, credentialResolver, tenantId, baseUrl, tenantResolver);
           if (result.configured) configured.push("Slack");
         }
         break;

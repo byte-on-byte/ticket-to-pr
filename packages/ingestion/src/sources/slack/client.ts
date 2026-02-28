@@ -21,6 +21,7 @@ interface SlackAuthTestResponse {
   ok: boolean;
   user_id?: string;
   team?: string;
+  team_id?: string;
   error?: string;
 }
 
@@ -158,7 +159,7 @@ export class SlackClient {
    * Verify the bot token by calling auth.test.
    * Returns the team name on success.
    */
-  async authTest(): Promise<{ ok: boolean; team?: string; error?: string }> {
+  async authTest(): Promise<{ ok: boolean; team?: string; teamId?: string; error?: string }> {
     const response = await fetch(`${SLACK_API_BASE}/auth.test`, {
       headers: { Authorization: `Bearer ${this.botToken}` },
     });
@@ -168,6 +169,6 @@ export class SlackClient {
     }
 
     const data = (await response.json()) as SlackAuthTestResponse;
-    return { ok: data.ok, team: data.team, error: data.error };
+    return { ok: data.ok, team: data.team, teamId: data.team_id, error: data.error };
   }
 }

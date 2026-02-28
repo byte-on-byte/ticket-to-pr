@@ -69,16 +69,33 @@ export class SlackSource implements TicketSource {
 
   /**
    * Resolve the signing secret — from env var first, then from DB credentials.
+   * Uses source_connections to map Slack team_id → tenant before looking up creds.
    */
   private async resolveSigningSecret(teamId?: string): Promise<string | null> {
     if (this.config.SLACK_SIGNING_SECRET) {
       return this.config.SLACK_SIGNING_SECRET;
     }
     if (!this.credentialResolver) return null;
-    // Try to resolve from DB — look up tenant by team_id or use first available
-    const tenantId = this.config.SLACK_TENANT_ID || teamId;
+
+    // Resolve the tenant for this Slack workspace via source_connections
+    let tenantId = this.config.SLACK_TENANT_ID;
+    if (!tenantId && teamId) {
+      const { sourceConnections } = await import("../../db/schema.js");
+      const [conn] = await this.db
+        .select({ tenantId: sourceConnections.tenantId })
+        .from(sourceConnections)
+        .where(
+          and(
+            eq(sourceConnections.sourceType, "slack"),
+            eq(sourceConnections.sourceIdentifier, teamId),
+          ),
+        )
+        .limit(1);
+      if (conn) tenantId = conn.tenantId;
+    }
+
     if (!tenantId) {
-      // Resolve the first active tenant that has slack credentials
+      // Fall back to first active tenant
       const { tenants: tenantsTable } = await import("../../db/schema.js");
       const [first] = await this.db
         .select({ tenantId: tenantsTable.tenantId })
@@ -86,9 +103,9 @@ export class SlackSource implements TicketSource {
         .where(eq(tenantsTable.status, "active"))
         .limit(1);
       if (!first) return null;
-      const creds = await this.credentialResolver.resolve("slack", first.tenantId);
-      return creds.signingSecret || null;
+      tenantId = first.tenantId;
     }
+
     const creds = await this.credentialResolver.resolve("slack", tenantId);
     return creds.signingSecret || null;
   }

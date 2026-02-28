@@ -139,9 +139,9 @@ async function main() {
   if (config.GCHAT_SERVICE_ACCOUNT_KEY_PATH) {
     outputRegistry.register(new GChatNotifierChannel(config));
   }
-  if (config.SLACK_BOT_TOKEN) {
-    outputRegistry.register(new SlackNotifierChannel(config));
-  }
+  // Always register Slack notifier — bot token is resolved from env var
+  // or from DB-stored credentials (via CredentialResolver) at delivery time.
+  outputRegistry.register(new SlackNotifierChannel(config, credentialResolver));
 
   // Start result worker
   const resultWorker = createResultWorker(config, db, outputRegistry);

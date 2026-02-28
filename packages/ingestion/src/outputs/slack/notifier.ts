@@ -1,14 +1,19 @@
 import type { OutputChannel, OutputPayload } from "../types.js";
 import type { Config } from "../../config.js";
+import type { CredentialResolver } from "../../services/credential-resolver.js";
 import { SlackClient } from "../../sources/slack/client.js";
 import { logger } from "../../shared/logger.js";
 
 export class SlackNotifierChannel implements OutputChannel {
   readonly channelId = "slack-notifier";
-  private client: SlackClient;
+  private client: SlackClient | null;
+  private credentialResolver: CredentialResolver | null;
 
-  constructor(config: Config) {
-    this.client = new SlackClient(config.SLACK_BOT_TOKEN!);
+  constructor(config: Config, credentialResolver?: CredentialResolver) {
+    this.client = config.SLACK_BOT_TOKEN
+      ? new SlackClient(config.SLACK_BOT_TOKEN)
+      : null;
+    this.credentialResolver = credentialResolver ?? null;
   }
 
   canHandle(payload: OutputPayload): boolean {
@@ -19,13 +24,41 @@ export class SlackNotifierChannel implements OutputChannel {
     );
   }
 
+  /**
+   * Resolve a SlackClient — use env-var client if available, otherwise
+   * look up the bot token from DB-stored credentials for this tenant.
+   */
+  private async ensureClient(tenantId: string): Promise<SlackClient | null> {
+    if (this.client) return this.client;
+    if (!this.credentialResolver) return null;
+
+    try {
+      const creds = await this.credentialResolver.resolve("slack", tenantId);
+      if (creds.botToken) {
+        return new SlackClient(creds.botToken);
+      }
+    } catch (err) {
+      logger.warn({ tenantId, error: err }, "Failed to resolve Slack credentials from DB");
+    }
+    return null;
+  }
+
   async deliver(payload: OutputPayload): Promise<void> {
     const channel = payload.replyMetadata!.slack_channel as string;
     const threadTs = payload.replyMetadata!.slack_thread_ts as string;
     const message = this.formatMessage(payload);
 
+    const client = await this.ensureClient(payload.tenantId);
+    if (!client) {
+      logger.warn(
+        { tenantId: payload.tenantId, channel },
+        "No Slack bot token available — skipping notification",
+      );
+      return;
+    }
+
     try {
-      await this.client.postMessage(channel, message, threadTs);
+      await client.postMessage(channel, message, threadTs);
       logger.info(
         { channel, threadTs, type: payload.type },
         "Slack notification sent",
@@ -141,6 +174,9 @@ export class SlackNotifierChannel implements OutputChannel {
   private countFiles(payload: OutputPayload): number {
     if (payload.filesChanged) {
       return Object.values(payload.filesChanged).reduce((sum, files) => sum + files.length, 0);
+    }
+    if (payload.filesChangedSummary) {
+      return Object.values(payload.filesChangedSummary).reduce((sum, files) => sum + files.length, 0);
     }
     return 0;
   }

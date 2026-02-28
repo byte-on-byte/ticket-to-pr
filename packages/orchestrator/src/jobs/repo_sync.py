@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.config import settings
 from src.db.models import Tenant, RepoProfile
 from src.db.session import async_session_factory
+from src.services.credential_reader import CredentialReader
 from src.services.github_auth import get_installation_token
 from src.services.repo_profiler import generate_profile_for_repo
 from src.shared.logger import logger
@@ -62,8 +63,17 @@ async def sync_tenant_repos(session: AsyncSession, tenant: Tenant) -> None:
         log.warning("Tenant has no GitHub installation ID, skipping")
         return
 
-    # Get installation token
-    token = await get_installation_token(tenant.github_installation_id)
+    # Get installation token (load credentials from DB)
+    github_creds = await CredentialReader.get_credentials(
+        "github", tenant.tenant_id, session
+    )
+    app_id = github_creds.get("appId") if github_creds else None
+    private_key = github_creds.get("privateKey") if github_creds else None
+    token = await get_installation_token(
+        tenant.github_installation_id,
+        app_id=app_id,
+        private_key=private_key,
+    )
 
     # List repos from GitHub
     github_repos = await _list_installation_repos(token)

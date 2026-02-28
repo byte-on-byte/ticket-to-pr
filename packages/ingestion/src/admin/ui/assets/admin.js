@@ -8,6 +8,11 @@ document.addEventListener("alpine:init", () => {
     expandedId: null,
     setupMessage: null,
     activeCodingAgent: null,
+    activeTab: "sources",
+
+    setTab(tab) {
+      this.activeTab = tab;
+    },
 
     get sourceIntegrations() {
       return this.integrations.filter(
@@ -20,6 +25,8 @@ document.addEventListener("alpine:init", () => {
         (i) => i.manifest.category === "coding_agent"
       );
     },
+
+    _healthPollTimer: null,
 
     async init() {
       // Check URL params for setup status
@@ -39,6 +46,30 @@ document.addEventListener("alpine:init", () => {
 
       await this.loadIntegrations();
       await this.loadActiveCodingAgent();
+
+      // Periodically re-check integration statuses (every 30s)
+      this._healthPollTimer = setInterval(() => this.pollStatuses(), 30000);
+    },
+
+    async pollStatuses() {
+      try {
+        const response = await fetch("/api/admin/integrations");
+        if (!response.ok) return;
+        const freshData = await response.json();
+        // Merge status updates without resetting UI state (expandedId, etc.)
+        for (const fresh of freshData) {
+          const idx = this.integrations.findIndex((i) => i.id === fresh.id);
+          if (idx !== -1) {
+            this.integrations[idx].status = fresh.status;
+          }
+        }
+      } catch {
+        // Silently ignore polling errors
+      }
+    },
+
+    destroy() {
+      if (this._healthPollTimer) clearInterval(this._healthPollTimer);
     },
 
     async loadIntegrations() {
@@ -101,16 +132,29 @@ document.addEventListener("alpine:init", () => {
     },
 
     iconForIntegration(id) {
-      const icons = {
-        github: "GH",
-        zendesk: "ZD",
-        gchat: "GC",
-        slack: "SL",
-        codex: "CX",
-        claude_code: "CC",
-        opencode: "OC",
+      const svgs = {
+        github: '<svg viewBox="0 0 24 24" width="22" height="22" fill="#e4e6eb"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>',
+        zendesk: '<svg viewBox="0 0 24 24" width="22" height="22" fill="#fff"><path d="M22.903.842H9.748l13.155 18.486V.842zM1.097 23.158h13.155L1.097 4.672v18.486zM9.748.842L1.097 14.4h8.651V.842zM14.252 23.158l8.651-13.558h-8.651v13.558z"/></svg>',
+        gchat: '<svg viewBox="0 0 24 24" width="22" height="22" fill="#fff"><path d="M11.856 0C5.312 0 0 4.97 0 11.101c0 3.24 1.47 6.128 3.768 8.076l-.408 3.893a.96.96 0 0 0 1.344.984l4.14-1.776c.984.288 2.028.444 3.12.444 6.544 0 11.856-4.97 11.856-11.101V10.86C23.628 4.828 18.4 0 11.856 0zm5.184 8.352l-3.6 5.256a1.2 1.2 0 0 1-1.764.264l-2.64-2.112a.48.48 0 0 0-.6.012l-3.24 2.676a.36.36 0 0 1-.528-.468l3.6-5.256a1.2 1.2 0 0 1 1.764-.264l2.64 2.112a.48.48 0 0 0 .6-.012l3.24-2.676a.36.36 0 0 1 .528.468z"/></svg>',
+        slack: '<svg viewBox="0 0 24 24" width="22" height="22" fill="#fff"><path d="M5.042 15.165a2.528 2.528 0 0 1-2.52 2.523A2.528 2.528 0 0 1 0 15.165a2.527 2.527 0 0 1 2.522-2.52h2.52v2.52zM6.313 15.165a2.527 2.527 0 0 1 2.521-2.52 2.527 2.527 0 0 1 2.521 2.52v6.313A2.528 2.528 0 0 1 8.834 24a2.528 2.528 0 0 1-2.521-2.522v-6.313zM8.834 5.042a2.528 2.528 0 0 1-2.521-2.52A2.528 2.528 0 0 1 8.834 0a2.528 2.528 0 0 1 2.521 2.522v2.52H8.834zM8.834 6.313a2.528 2.528 0 0 1 2.521 2.521 2.528 2.528 0 0 1-2.521 2.521H2.522A2.528 2.528 0 0 1 0 8.834a2.528 2.528 0 0 1 2.522-2.521h6.312zM18.956 8.834a2.528 2.528 0 0 1 2.522-2.521A2.528 2.528 0 0 1 24 8.834a2.528 2.528 0 0 1-2.522 2.521h-2.522V8.834zM17.688 8.834a2.528 2.528 0 0 1-2.523 2.521 2.527 2.527 0 0 1-2.52-2.521V2.522A2.527 2.527 0 0 1 15.165 0a2.528 2.528 0 0 1 2.523 2.522v6.312zM15.165 18.956a2.528 2.528 0 0 1 2.523 2.522A2.528 2.528 0 0 1 15.165 24a2.527 2.527 0 0 1-2.52-2.522v-2.522h2.52zM15.165 17.688a2.527 2.527 0 0 1-2.52-2.523 2.526 2.526 0 0 1 2.52-2.52h6.313A2.528 2.528 0 0 1 24 15.165a2.528 2.528 0 0 1-2.522 2.523h-6.313z"/></svg>',
+        codex: '<svg viewBox="0 0 24 24" width="22" height="22" fill="#fff"><path d="M22.282 9.821a5.985 5.985 0 0 0-.516-4.91 6.046 6.046 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a5.985 5.985 0 0 0-3.998 2.9 6.046 6.046 0 0 0 .743 7.097 5.98 5.98 0 0 0 .51 4.911 6.051 6.051 0 0 0 6.515 2.9A5.985 5.985 0 0 0 13.26 24a6.056 6.056 0 0 0 5.772-4.206 5.99 5.99 0 0 0 3.997-2.9 6.056 6.056 0 0 0-.747-7.073zM13.26 22.43a4.476 4.476 0 0 1-2.876-1.04l.141-.081 4.779-2.758a.795.795 0 0 0 .392-.681v-6.737l2.02 1.168a.071.071 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494zM3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085 4.783 2.759a.771.771 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646zM2.34 7.896a4.485 4.485 0 0 1 2.366-1.973V11.6a.766.766 0 0 0 .388.676l5.815 3.355-2.02 1.168a.076.076 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855l-5.833-3.387L15.119 7.2a.076.076 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667zm2.01-3.023l-.141-.085-4.774-2.782a.776.776 0 0 0-.785 0L9.409 9.23V6.897a.066.066 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135l-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.795.795 0 0 0-.393.681zm1.097-2.365l2.602-1.5 2.607 1.5v2.999l-2.597 1.5-2.607-1.5z"/></svg>',
+        claude_code: '<svg viewBox="0 0 24 24" width="22" height="22" fill="#fff"><path d="M4.709 15.955l4.397-2.85-.93-1.56-3.467 2.248V8.397l3.468 2.248.929-1.56-4.397-2.85V2.397h7.582v1.83h-5.752v2.14l3.975 2.578-3.975 2.578v2.14h5.752v1.83H4.709v-3.538zm14.582 3.538h-7.582v-1.83h5.752v-2.14l-3.975-2.578 3.975-2.578v-2.14h-5.752V6.397h7.582v3.838l-4.397 2.85.93 1.56 3.467-2.248v5.396l-3.468-2.248-.929 1.56 4.397 2.85v3.538z"/></svg>',
+        opencode: '<svg viewBox="0 0 24 24" width="22" height="22" fill="#fff"><path d="M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z"/></svg>',
       };
-      return icons[id] || "??";
+      return svgs[id] || "??";
+    },
+
+    iconBgForIntegration(id) {
+      const bgs = {
+        github: "background: #24292f",
+        zendesk: "background: #03363D",
+        gchat: "background: #00AC47",
+        slack: "background: #4A154B",
+        codex: "background: #0D0D0D",
+        claude_code: "background: #D97757",
+        opencode: "background: #3178C6",
+      };
+      return bgs[id] || "";
     },
 
     async runHealthCheck(id) {
@@ -139,14 +183,25 @@ document.addEventListener("alpine:init", () => {
         return;
       }
       try {
-        await fetch(`/api/admin/integrations/${id}/disconnect`, {
+        const response = await fetch(`/api/admin/integrations/${id}/disconnect`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({}),
         });
+        if (!response.ok) {
+          const data = await response.json();
+          throw new Error(data.error || `HTTP ${response.status}`);
+        }
+        // Immediately update local state so the UI reflects the disconnect
+        const idx = this.integrations.findIndex((i) => i.id === id);
+        if (idx !== -1) {
+          this.integrations[idx].status = "not_configured";
+          this.integrations[idx].lastHealthCheck = null;
+        }
         if (this.activeCodingAgent === id) {
           this.activeCodingAgent = null;
         }
+        // Re-fetch from server to confirm
         await this.loadIntegrations();
       } catch (err) {
         this.error = `Disconnect failed: ${err.message}`;
@@ -372,12 +427,59 @@ document.addEventListener("alpine:init", () => {
   }));
 
   Alpine.data("slackSetup", () => ({
+    mode: null, // null = choose, "create", "existing"
+    step: 1,
+    appName: "ticket-to-pr",
     botToken: "",
     signingSecret: "",
     loading: false,
     error: null,
     success: null,
     webhookUrl: null,
+    copied: null,
+
+    openManifestFlow() {
+      const baseUrl = window.location.origin;
+      const manifest = {
+        display_information: {
+          name: this.appName,
+          description: "Turns support tickets into pull requests",
+          background_color: "#0f1117",
+        },
+        features: {
+          bot_user: {
+            display_name: this.appName,
+            always_online: true,
+          },
+        },
+        oauth_config: {
+          scopes: {
+            bot: [
+              "app_mentions:read",
+              "chat:write",
+              "channels:history",
+              "groups:history",
+              "im:history",
+              "mpim:history",
+              "users:read",
+            ],
+          },
+        },
+        settings: {
+          event_subscriptions: {
+            request_url: `${baseUrl}/webhooks/slack`,
+            bot_events: ["app_mention"],
+          },
+          org_deploy_enabled: false,
+          socket_mode_enabled: false,
+          token_rotation_enabled: false,
+        },
+      };
+
+      const createUrl = `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(manifest))}`;
+      window.open(createUrl, "_blank");
+      this.step = 2;
+    },
 
     async submitCredentials() {
       this.loading = true;
@@ -398,7 +500,7 @@ document.addEventListener("alpine:init", () => {
           },
         );
         const data = await response.json();
-        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        if (!response.ok) throw new Error(data.error || data.details || `HTTP ${response.status}`);
         this.success = "Slack connected successfully!";
         this.webhookUrl = window.location.origin + "/webhooks/slack";
       } catch (err) {
@@ -408,8 +510,10 @@ document.addEventListener("alpine:init", () => {
       }
     },
 
-    copyToClipboard() {
-      navigator.clipboard.writeText(this.webhookUrl);
+    copyToClipboard(text, label) {
+      navigator.clipboard.writeText(text);
+      this.copied = label;
+      setTimeout(() => { this.copied = null; }, 2000);
     },
   }));
 

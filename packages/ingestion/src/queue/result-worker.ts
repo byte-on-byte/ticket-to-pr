@@ -129,7 +129,7 @@ export function createResultWorker(
           payload.prUrl = data.prUrl;
           payload.prUrls = data.prUrls;
           payload.prNumbers = data.prNumbers;
-          // Don't pass filesChanged/diffs — PR creation is skipped
+          payload.filesChangedSummary = data.filesChangedSummary;
         } else {
           // Legacy diff-return model
           payload.diffs = data.diffs;

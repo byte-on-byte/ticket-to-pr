@@ -1,5 +1,7 @@
 import { select, input, password, confirm } from "@inquirer/prompts";
+import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { CredentialResolver } from "../../services/credential-resolver.js";
+import type { TenantResolver } from "../../services/tenant-resolver.js";
 import type { SlackProvider } from "../../integrations/slack/provider.js";
 import { heading, success, error, info, spinner } from "../ui.js";
 
@@ -13,6 +15,7 @@ export async function runSlackFlow(
   credentialResolver: CredentialResolver,
   tenantId: string,
   baseUrl: string,
+  tenantResolver?: TenantResolver,
 ): Promise<SlackFlowResult> {
   heading("Slack");
 
@@ -25,10 +28,10 @@ export async function runSlackFlow(
   });
 
   if (method === "create") {
-    return runCreateFlow(provider, credentialResolver, tenantId, baseUrl);
+    return runCreateFlow(provider, credentialResolver, tenantId, baseUrl, tenantResolver);
   }
 
-  return runExistingFlow(provider, credentialResolver, tenantId, baseUrl);
+  return runExistingFlow(provider, credentialResolver, tenantId, baseUrl, tenantResolver);
 }
 
 /**
@@ -40,6 +43,7 @@ async function runCreateFlow(
   credentialResolver: CredentialResolver,
   tenantId: string,
   baseUrl: string,
+  tenantResolver?: TenantResolver,
 ): Promise<SlackFlowResult> {
   const appName = await input({
     message: "App name for your Slack bot:",
@@ -93,7 +97,7 @@ async function runCreateFlow(
     validate: (val) => (val.length > 0 ? true : "Signing secret is required"),
   });
 
-  return storeAndFinish(provider, credentialResolver, tenantId, baseUrl, botToken, signingSecret);
+  return storeAndFinish(provider, credentialResolver, tenantId, baseUrl, botToken, signingSecret, tenantResolver);
 }
 
 /**
@@ -104,6 +108,7 @@ async function runExistingFlow(
   credentialResolver: CredentialResolver,
   tenantId: string,
   baseUrl: string,
+  tenantResolver?: TenantResolver,
 ): Promise<SlackFlowResult> {
   console.log();
   info("You can find these values in your Slack App settings:");
@@ -126,7 +131,7 @@ async function runExistingFlow(
     validate: (val) => (val.length > 0 ? true : "Signing secret is required"),
   });
 
-  return storeAndFinish(provider, credentialResolver, tenantId, baseUrl, botToken, signingSecret);
+  return storeAndFinish(provider, credentialResolver, tenantId, baseUrl, botToken, signingSecret, tenantResolver);
 }
 
 /**
@@ -139,17 +144,21 @@ async function storeAndFinish(
   baseUrl: string,
   botToken: string,
   signingSecret: string,
+  tenantResolver?: TenantResolver,
 ): Promise<SlackFlowResult> {
   const credentials: Record<string, string> = {
     botToken,
     signingSecret,
   };
 
-  // Validate
+  // Validate and get team_id for source connection mapping
   const validateSpin = spinner("Validating Slack credentials...");
-  const validation = await provider.validateCredentials(credentials);
-  if (!validation.valid) {
-    validateSpin.fail(`Validation failed: ${validation.error}`);
+  const { SlackClient } = await import("../../sources/slack/client.js");
+  const client = new SlackClient(botToken);
+  const authResult = await client.authTest();
+
+  if (!authResult.ok) {
+    validateSpin.fail(`Validation failed: ${authResult.error}`);
 
     const storeAnyway = await confirm({ message: "Store anyway?", default: false });
     if (!storeAnyway) return { configured: false };
@@ -161,6 +170,15 @@ async function storeAndFinish(
   const storeSpin = spinner("Storing credentials...");
   await credentialResolver.store("slack", tenantId, credentials);
   storeSpin.succeed("Credentials stored encrypted in database");
+
+  // Register source connection so Slack team_id resolves to this tenant at runtime
+  if (tenantResolver && authResult.teamId) {
+    await tenantResolver.resolve("slack", authResult.teamId, {
+      explicitTenantId: tenantId,
+      metadata: { slack_team: authResult.teamId },
+    });
+    info(`Slack workspace ${authResult.team ?? authResult.teamId} linked to tenant "${tenantId}"`);
+  }
 
   // Display webhook setup instructions
   console.log();

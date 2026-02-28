@@ -30,6 +30,9 @@ class EnvironmentCodingAgent(CodingAgent):
         # Write prompt to file to avoid shell escaping issues
         await self._env.write_file("_prompt.md", prompt)
 
+        # Run any pre-auth setup the agent CLI needs
+        await self._setup_auth()
+
         # Build agent CLI command
         cmd = self._build_command()
 
@@ -52,6 +55,20 @@ class EnvironmentCodingAgent(CodingAgent):
         )
 
         return CodingAgentResult(output=output)
+
+    async def _setup_auth(self) -> None:
+        """Run any pre-auth setup required by the agent CLI."""
+        api_key = self._credentials.get("apiKey", "")
+        if not api_key:
+            return
+
+        if self._backend_id in ("codex",):
+            # Codex CLI requires explicit login; it does not read OPENAI_API_KEY directly
+            result = await self._env.run_command(
+                f'echo "{api_key}" | codex login --with-api-key 2>&1'
+            )
+            if result.exit_code != 0:
+                logger.warning("Codex login failed", stderr=result.stderr[:200])
 
     def _build_command(self) -> str:
         """Build the agent CLI command based on backend."""

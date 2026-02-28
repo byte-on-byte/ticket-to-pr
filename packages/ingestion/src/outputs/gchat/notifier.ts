@@ -142,6 +142,9 @@ export class GChatNotifierChannel implements OutputChannel {
     if (payload.filesChanged) {
       return Object.values(payload.filesChanged).reduce((sum, files) => sum + files.length, 0);
     }
+    if (payload.filesChangedSummary) {
+      return Object.values(payload.filesChangedSummary).reduce((sum, files) => sum + files.length, 0);
+    }
     return 0;
   }
 }

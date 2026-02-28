@@ -46,6 +46,7 @@ export interface OutputPayload {
 
   // Agent-push PR fields (agent created PR directly)
   agentCreatedPr?: boolean;
+  filesChangedSummary?: Record<string, Array<{ path: string; status?: string }>>;
 
   // Non-PR response (for resolved/answered outcomes)
   agentResponse?: string;

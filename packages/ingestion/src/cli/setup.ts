@@ -1,7 +1,7 @@
-import { execFile as execFileCb, spawn, type ChildProcess } from "node:child_process";
+import { execFile as execFileCb } from "node:child_process";
 import { createConnection } from "node:net";
 import { promisify } from "node:util";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { confirm } from "@inquirer/prompts";
@@ -20,6 +20,7 @@ import { runOrchestratorStep } from "./steps/orchestrator.js";
 import { runCodingAgentStep } from "./steps/coding-agent.js";
 import { runWebhooksStep } from "./steps/webhooks.js";
 import { runCompleteStep } from "./steps/complete.js";
+import { TenantResolver } from "../services/tenant-resolver.js";
 import { tenants, environmentConfigs } from "../db/schema.js";
 
 export interface SetupOptions {
@@ -116,12 +117,12 @@ export async function runSetup(
     config = options.reloadConfig();
   }
 
-  // Start the ingestion server in the background so localhost:{PORT} is functional
+  // Start the ingestion server in Docker so localhost:{PORT} is functional
   // (needed for GitHub manifest callback, webhook URL verification, etc.)
   const port = config.PORT;
   const serverAlreadyRunning = await isPortInUse(port);
   if (!serverAlreadyRunning) {
-    await startIngestionServer(port, state);
+    await startIngestionDocker(port);
   } else {
     info(`Ingestion server already running on port ${port}`);
   }
@@ -178,7 +179,8 @@ export async function runSetup(
   if (!state.completedSteps.includes(7)) {
     state.currentStep = 7;
     await stateManager.save(state);
-    await runWebhooksStep(state, db, config, registry, credentialResolver);
+    const tenantResolver = new TenantResolver(db);
+    await runWebhooksStep(state, db, config, registry, credentialResolver, tenantResolver);
     state.completedSteps.push(7);
     state.currentStep = 8;
     await stateManager.save(state);
@@ -428,6 +430,8 @@ async function runNonInteractiveSetup(
 
 // --- Helpers: ingestion server management ---
 
+const execFile = promisify(execFileCb);
+
 function isPortInUse(port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = createConnection({ port, host: "127.0.0.1" });
@@ -441,71 +445,39 @@ function isPortInUse(port: number): Promise<boolean> {
   });
 }
 
-function findIngestionRoot(): string {
+function findProjectRoot(): string {
   let dir = process.cwd();
   for (let i = 0; i < 5; i++) {
-    if (existsSync(join(dir, "package.json"))) {
-      try {
-        const raw = readFileSync(join(dir, "package.json"), "utf-8");
-        const pkg = JSON.parse(raw);
-        if (pkg.name === "@ticket-to-pr/ingestion") return dir;
-      } catch {
-        // ignore
-      }
-    }
-    if (existsSync(join(dir, "src", "cli", "index.ts"))) return dir;
+    if (existsSync(join(dir, "docker-compose.yml"))) return dir;
     dir = join(dir, "..");
   }
-  return process.cwd();
+  return join(process.cwd(), "..", "..");
 }
 
-async function startIngestionServer(
-  port: number,
-  state: OnboardingState,
-): Promise<ChildProcess | null> {
-  const ingestionRoot = findIngestionRoot();
-
-  // Build env for the server process
-  const env: Record<string, string> = { ...process.env } as Record<string, string>;
-  if (state.metadata.postgresUri) env.DATABASE_URL = state.metadata.postgresUri;
-  if (state.metadata.redisUri) env.TTPR_REDIS_URI = state.metadata.redisUri;
-  if (state.metadata.encryptionKey) env.ENCRYPTION_KEY = state.metadata.encryptionKey;
-  env.PORT = String(port);
-
-  info(`Starting ingestion server on port ${port}...`);
+async function startIngestionDocker(port: number): Promise<void> {
+  const projectRoot = findProjectRoot();
+  info(`Starting ingestion server in Docker on port ${port}...`);
 
   try {
-    const child = spawn("npx", ["tsx", "src/index.ts"], {
-      cwd: ingestionRoot,
-      env,
-      stdio: "ignore",
-      detached: true,
+    await execFile("docker", ["compose", "up", "-d", "--build", "ingestion"], {
+      cwd: projectRoot,
+      timeout: 120_000,
     });
 
-    child.unref();
-
-    // Wait a few seconds for the server to start, then verify
-    await new Promise((r) => setTimeout(r, 3000));
-    const running = await isPortInUse(port);
-    if (running) {
-      success(`Ingestion server started (PID: ${child.pid})`);
-      return child;
+    // Wait for the container to start and the port to be available
+    for (let i = 0; i < 15; i++) {
+      const running = await isPortInUse(port);
+      if (running) {
+        success(`Ingestion server running in Docker on port ${port}`);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 2000));
     }
 
-    // Try a bit longer
-    await new Promise((r) => setTimeout(r, 3000));
-    const runningRetry = await isPortInUse(port);
-    if (runningRetry) {
-      success(`Ingestion server started (PID: ${child.pid})`);
-      return child;
-    }
-
-    error("Ingestion server did not start. Continuing without it.");
-    info("You can start it manually later: npm run dev");
-    return null;
+    error("Ingestion container started but port not reachable. Continuing without it.");
+    info("Check logs: docker compose logs ingestion");
   } catch (err) {
-    error(`Could not start ingestion server: ${err instanceof Error ? err.message : String(err)}`);
-    info("You can start it manually later: npm run dev");
-    return null;
+    error(`Could not start ingestion container: ${err instanceof Error ? err.message : String(err)}`);
+    info("You can start it manually later: docker compose up -d ingestion");
   }
 }
