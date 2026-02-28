@@ -28,6 +28,10 @@ document.addEventListener("alpine:init", () => {
     _promptEchoCount: 0,
     _seenAssistant: false,
     _inSessionHeader: false,
+    // Tool block & dedup state (reset per stream)
+    _inToolBlock: false,
+    _toolBlockLineCount: 0,
+    _contentFingerprints: null,
 
     stats: { total: 0, running: 0, completed: 0, failed: 0 },
 
@@ -136,6 +140,9 @@ document.addEventListener("alpine:init", () => {
       this._promptEchoCount = 0;
       this._seenAssistant = false;
       this._inSessionHeader = false;
+      this._inToolBlock = false;
+      this._toolBlockLineCount = 0;
+      this._contentFingerprints = new Set();
     },
 
     _classifyChunk(text) {
@@ -210,11 +217,102 @@ document.addEventListener("alpine:init", () => {
             }
             return;
           }
-          if (!text.trim()) return;
+
+          const trimmed = text.trim();
+          if (!trimmed) return;
+
+          // Detect tool markers: [Bash], [Read], [Write], [Edit], etc.
+          const toolMatch = trimmed.match(/^\[(Bash|Read|Write|Edit|Glob|Grep|WebFetch|Task|NotebookEdit|Agent)\]$/);
+          if (toolMatch) {
+            this._inToolBlock = true;
+            this._toolBlockLineCount = 0;
+            this.streamLines.push({
+              seq: msg.seq,
+              kind: "tool-marker",
+              text: toolMatch[1],
+              timestamp: msg.timestamp,
+            });
+            return;
+          }
+
+          // Detect tool command lines (emitted by parser as "  $ command")
+          if (this._inToolBlock && trimmed.startsWith("$ ")) {
+            this.streamLines.push({
+              seq: msg.seq,
+              kind: "tool-cmd",
+              text: trimmed.substring(2),
+              timestamp: msg.timestamp,
+            });
+            return;
+          }
+
+          // Tool output: indented lines after a tool marker
+          if (this._inToolBlock && text.startsWith("  ")) {
+            this._toolBlockLineCount++;
+            // "(same output as before)" from parser dedup
+            if (trimmed === "(same output as before)") {
+              this.streamLines.push({
+                seq: msg.seq,
+                kind: "collapsed",
+                text: "same output as before",
+                timestamp: msg.timestamp,
+              });
+              return;
+            }
+            // Collapse tool output after 10 lines
+            if (this._toolBlockLineCount > 10) {
+              if (this._toolBlockLineCount === 11) {
+                this.streamLines.push({
+                  seq: msg.seq,
+                  kind: "collapsed",
+                  text: "output truncated",
+                  timestamp: msg.timestamp,
+                });
+              }
+              return;
+            }
+            this.streamLines.push({
+              seq: msg.seq,
+              kind: "tool-output",
+              text: trimmed,
+              timestamp: msg.timestamp,
+            });
+            return;
+          }
+
+          // Non-indented text ends tool block
+          if (this._inToolBlock) {
+            this._inToolBlock = false;
+            this._toolBlockLineCount = 0;
+          }
+
+          // Content dedup: skip nearly identical chunks
+          if (trimmed.length > 80) {
+            const fp = trimmed.substring(0, 120);
+            if (this._contentFingerprints.has(fp)) return;
+            this._contentFingerprints.add(fp);
+            if (this._contentFingerprints.size > 200) {
+              const first = this._contentFingerprints.values().next().value;
+              this._contentFingerprints.delete(first);
+            }
+          }
+
+          // Stderr
+          if (msg.stream === "stderr") {
+            this.streamLines.push({
+              seq: msg.seq,
+              kind: "stderr",
+              text: trimmed,
+              timestamp: msg.timestamp,
+            });
+            return;
+          }
+
+          // Agent narration (default)
           this.streamLines.push({
             seq: msg.seq,
-            kind: msg.stream === "stderr" ? "stderr" : "stdout",
-            text,
+            kind: "narration",
+            text: trimmed,
             timestamp: msg.timestamp,
           });
         } else if (msg.type === "stage_start") {

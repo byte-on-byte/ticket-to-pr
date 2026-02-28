@@ -32,6 +32,9 @@ class StreamJsonParser:
 
     _line_buffer: str = ""
     _text_buffer: str = ""
+    _tool_input_buffer: str = ""
+    _current_tool_name: str = ""
+    _seen_outputs: list = field(default_factory=list)
     result_meta: dict = field(default_factory=dict)
 
     def feed(self, raw: str) -> list[StreamChunk]:
@@ -94,6 +97,9 @@ class StreamJsonParser:
                     result = [StreamChunk(text=self._text_buffer, stream="stdout")]
                     self._text_buffer = ""
                     return result
+            elif delta.get("type") == "input_json_delta":
+                # Tool input — accumulate to show what command/file is being used
+                self._tool_input_buffer += delta.get("partial_json", "")
             return None
 
         # --- Content block boundaries ---
@@ -102,23 +108,42 @@ class StreamJsonParser:
             chunks = self._flush_text()
             content_block = event.get("content_block", {})
             if content_block.get("type") == "tool_use":
-                tool_name = content_block.get("name", "unknown")
-                label = self._tool_label(tool_name)
+                self._current_tool_name = content_block.get("name", "unknown")
+                self._tool_input_buffer = ""
+                label = self._tool_label(self._current_tool_name)
                 chunks.append(StreamChunk(text=f"\n{label}\n", stream="stdout"))
             return chunks or None
 
         if event_type == "content_block_stop":
-            return self._flush_text() or None
+            chunks = self._flush_text()
+            # Emit a concise summary of what tool input was provided
+            if self._current_tool_name and self._tool_input_buffer:
+                summary = self._extract_tool_command(
+                    self._current_tool_name, self._tool_input_buffer
+                )
+                if summary:
+                    chunks.append(StreamChunk(text=f"  $ {summary}\n", stream="stdout"))
+            self._current_tool_name = ""
+            self._tool_input_buffer = ""
+            return chunks or None
 
         # --- Tool results ---
         if event_type == "tool_result":
             content = event.get("content", "")
             if isinstance(content, str) and content:
-                # Truncate long tool output
-                preview = content[:300]
-                if len(content) > 300:
-                    preview += f"... ({len(content)} chars)"
-                return [StreamChunk(text=f"  {preview}\n", stream="stdout")]
+                # Dedup: skip if we've seen very similar output recently
+                fingerprint = content[:200]
+                if fingerprint in self._seen_outputs:
+                    return [StreamChunk(
+                        text="  (same output as before)\n", stream="stdout"
+                    )]
+                self._seen_outputs.append(fingerprint)
+                if len(self._seen_outputs) > 30:
+                    self._seen_outputs = self._seen_outputs[-20:]
+
+                summary = self._summarize_tool_output(content)
+                if summary:
+                    return [StreamChunk(text=f"  {summary}\n", stream="stdout")]
             return None
 
         # --- Result event (final) ---
@@ -172,3 +197,75 @@ class StreamJsonParser:
             "Task": "[Task]",
         }
         return labels.get(tool_name, f"[{tool_name}]")
+
+    @staticmethod
+    def _extract_tool_command(tool_name: str, raw_input: str) -> str:
+        """Extract a concise command/file description from tool input JSON."""
+        try:
+            data = json.loads(raw_input)
+        except json.JSONDecodeError:
+            return ""
+
+        if tool_name == "Bash":
+            cmd = data.get("command", "")
+            if len(cmd) > 150:
+                return cmd[:150] + "..."
+            return cmd
+
+        if tool_name == "Read":
+            return data.get("file_path", "")
+
+        if tool_name in ("Write", "Edit"):
+            return data.get("file_path", "")
+
+        if tool_name == "Glob":
+            return data.get("pattern", "")
+
+        if tool_name == "Grep":
+            pattern = data.get("pattern", "")
+            path = data.get("path", "")
+            return f'"{pattern}"' + (f" in {path}" if path else "")
+
+        return ""
+
+    @staticmethod
+    def _summarize_tool_output(content: str) -> str:
+        """Create a concise summary of tool output."""
+        lines = content.split("\n")
+        stripped = [line for line in lines if line.strip()]
+
+        if not stripped:
+            return ""
+
+        # Diff output → show affected files and line stats
+        diff_headers = [l for l in lines if l.startswith("diff --git")]
+        if diff_headers:
+            file_names = []
+            for dh in diff_headers:
+                parts = dh.split(" b/")
+                if len(parts) >= 2:
+                    file_names.append(parts[-1].strip())
+            added = sum(
+                1 for l in lines
+                if l.startswith("+") and not l.startswith("+++")
+            )
+            removed = sum(
+                1 for l in lines
+                if l.startswith("-") and not l.startswith("---")
+            )
+            files_str = ", ".join(file_names[:5])
+            if len(file_names) > 5:
+                files_str += f" (+{len(file_names) - 5} more)"
+            return f"{files_str} (+{added}/-{removed})"
+
+        # Short content (<=3 non-empty lines) → show as-is
+        if len(stripped) <= 3:
+            preview = "\n  ".join(stripped)
+            if len(preview) > 250:
+                return preview[:250] + "..."
+            return preview
+
+        # Longer content → first 3 lines + count
+        preview = "\n  ".join(stripped[:3])
+        remaining = len(stripped) - 3
+        return f"{preview}\n  ... ({remaining} more lines)"

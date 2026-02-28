@@ -799,6 +799,97 @@
   color: #f85149;
 }
 
+/* Tool marker — badge showing which tool is being called */
+.stream-line.sl-tool-marker {
+  padding: 0;
+  margin-top: 0.375rem;
+}
+
+.sl-tool-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px 2px 4px;
+  margin: 0.25rem 0.75rem;
+  background: rgba(136, 98, 232, 0.15);
+  border: 1px solid rgba(136, 98, 232, 0.25);
+  border-radius: 4px;
+  font-size: 0.625rem;
+  font-weight: 600;
+  color: #b48eff;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.sl-tool-icon {
+  width: 14px;
+  height: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(136, 98, 232, 0.25);
+  border-radius: 3px;
+  font-size: 0.5rem;
+  font-weight: 700;
+  color: #d2b3ff;
+}
+
+/* Tool command line — shows what command/file is being used */
+.stream-line.sl-tool-cmd {
+  padding: 0 0.75rem 0 1.5rem;
+}
+
+.sl-cmd-line {
+  display: flex;
+  align-items: baseline;
+  gap: 0.375rem;
+  color: #79c0ff;
+  font-size: 0.6875rem;
+}
+
+.sl-cmd-prompt {
+  color: #3fb950;
+  font-weight: 700;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+/* Tool output — dimmer, indented result text */
+.stream-line.sl-tool-output {
+  padding: 0 0.75rem 0 1.5rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.sl-output-text {
+  color: #7d8590;
+  font-size: 0.6875rem;
+}
+
+/* Collapsed/truncated indicator */
+.stream-line.sl-collapsed {
+  padding: 0 0.75rem 0 1.5rem;
+}
+
+.sl-collapsed-text {
+  color: #484f58;
+  font-style: italic;
+  font-size: 0.625rem;
+}
+
+/* Agent narration — the agent's thinking/description text */
+.stream-line.sl-narration {
+  padding: 0.125rem 0.75rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.sl-narration-text {
+  color: #e6edf3;
+  font-size: 0.75rem;
+  line-height: 1.5;
+}
+
 [x-cloak] {
   display: none !important;
 }
