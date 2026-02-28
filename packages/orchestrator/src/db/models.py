@@ -223,6 +223,7 @@ class AgentSession(Base):
     investigation_result = Column(JSONB, nullable=True)
     investigation_duration_seconds = Column(Float, nullable=True)
     agent_phase = Column(String(50), nullable=True)        # "investigation" | "coding"
+    pipeline_summary = Column(JSONB, nullable=True)        # condensed stage timeline for historical visibility
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
 
 

@@ -235,6 +235,7 @@ export const agentSessions = pgTable(
     investigationResult: jsonb("investigation_result"),
     investigationDurationSeconds: numeric("investigation_duration_seconds"),
     agentPhase: varchar("agent_phase", { length: 50 }),
+    pipelineSummary: jsonb("pipeline_summary"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),

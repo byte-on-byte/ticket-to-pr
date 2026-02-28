@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from typing import Any
 
+from src.coding_agents.stream_parser import StreamJsonParser
 from src.coding_agents.types import CodingAgent, CodingAgentResult
 from src.config import settings
 from src.environments.types import DevEnvironment
@@ -78,7 +81,12 @@ class EnvironmentCodingAgent(CodingAgent):
     def backend_id(self) -> str:
         return self._backend_id
 
-    async def run(self, prompt: str, working_dir: str) -> CodingAgentResult:
+    async def run(
+        self,
+        prompt: str,
+        working_dir: str,
+        on_chunk: Callable[..., Any] | None = None,
+    ) -> CodingAgentResult:
         log = logger.bind(agent_backend=self._backend_id)
 
         if self._resume_session_id:
@@ -91,26 +99,63 @@ class EnvironmentCodingAgent(CodingAgent):
             await self._env.write_file("_prompt.md", prompt)
             cmd = self._build_command()
 
-        # Build environment variable prefix
-        env_prefix = self._build_env_prefix()
+        # Write agent credentials to .env.agent (sourced by all env backends)
+        await self._write_agent_credentials()
 
-        full_cmd = f"{env_prefix}{cmd}"
+        # Wrap OpenCode with an external timeout as safety net — it may hang
+        # after completing work (known issue: un-awaited loop, heartbeat, etc.)
+        if self._backend_id == "opencode":
+            cmd = self._wrap_with_timeout(cmd)
+
+        full_cmd = cmd
         log.info("Running coding agent in environment", command_preview=cmd[:120])
 
         timeout = self._credentials.get("timeout", settings.agent_timeout_seconds)
-        result = await self._env.run_command(full_cmd, timeout=timeout)
 
-        output = result.stdout
-        if result.stderr and result.exit_code != 0:
-            output += f"\n\nSTDERR:\n{result.stderr}"
+        if on_chunk:
+            # Streaming path — iterate chunks, forward to callback, accumulate output
+            output_parts: list[str] = []
+            use_parser = self._backend_id in ("claude", "claude_code")
+            parser = StreamJsonParser() if use_parser else None
+
+            async for chunk in self._env.run_command_streaming(full_cmd, timeout=timeout):
+                output_parts.append(chunk.text)
+                if parser:
+                    for parsed in parser.feed(chunk.text):
+                        try:
+                            await on_chunk(parsed)
+                        except Exception:
+                            pass
+                else:
+                    try:
+                        await on_chunk(chunk)
+                    except Exception:
+                        pass  # Never let callback errors halt the agent
+
+            # Flush remaining parser buffer
+            if parser:
+                for parsed in parser.flush():
+                    try:
+                        await on_chunk(parsed)
+                    except Exception:
+                        pass
+
+            output = "".join(output_parts)
+        else:
+            # Non-streaming path (original behavior)
+            result = await self._env.run_command(full_cmd, timeout=timeout)
+
+            output = result.stdout
+            if result.stderr and result.exit_code != 0:
+                output += f"\n\nSTDERR:\n{result.stderr}"
 
         log.info(
             "Agent execution complete",
-            exit_code=result.exit_code,
             output_length=len(output),
         )
 
-        return CodingAgentResult(output=output)
+        metadata = parser.result_meta if (on_chunk and parser) else {}
+        return CodingAgentResult(output=output, metadata=metadata)
 
     async def _write_instruction_files(self) -> None:
         """Write CLAUDE.md and AGENTS.md in the workspace for agent context."""
@@ -157,17 +202,17 @@ class EnvironmentCodingAgent(CodingAgent):
             await self._env.write_file("AGENTS.md", content)
             log.debug("Wrote AGENTS.md instruction file")
         elif self._backend_id == "opencode":
-            # OpenCode doesn't have a native instruction file;
-            # write both so it works if they add support later
-            await self._env.write_file("CLAUDE.md", content)
-            log.debug("Wrote CLAUDE.md instruction file (for OpenCode)")
+            # OpenCode natively supports AGENTS.md
+            await self._env.write_file("AGENTS.md", content)
+            log.debug("Wrote AGENTS.md instruction file (for OpenCode)")
         # mock backend doesn't need instruction files
 
         # Write MCP config for backends that use a config file approach
         if self._mcp_config_path and self._backend_id == "codex":
             await self._write_codex_mcp_config()
-        if self._mcp_config_path and self._backend_id == "opencode":
-            await self._write_opencode_mcp_config()
+        # OpenCode always needs config (permission: allow prevents non-TTY hang)
+        if self._backend_id == "opencode":
+            await self._write_opencode_config()
 
     async def _write_codex_mcp_config(self) -> None:
         """Write .codex/config.toml with MCP server entries for Codex."""
@@ -179,19 +224,23 @@ class EnvironmentCodingAgent(CodingAgent):
         await self._env.run_command("mkdir -p .codex")
         await self._env.write_file(".codex/config.toml", content)
 
-    async def _write_opencode_mcp_config(self) -> None:
-        """Write .opencode/config.json with MCP server entries for OpenCode."""
-        config = {
-            "mcpServers": {
-                "playwright": {
-                    "command": "npx",
-                    "args": ["-y", "@playwright/mcp", "--headless"],
-                }
-            }
+    async def _write_opencode_config(self) -> None:
+        """Write .opencode/config.json with permission config.
+
+        Setting permission to "allow" prevents OpenCode from prompting for
+        tool approvals, which hangs in non-TTY environments (SSH, Docker).
+
+        Note: MCP servers are NOT included because OpenCode may hang trying
+        to start them (e.g. npx playwright requires network + chromium).
+        """
+        config: dict = {
+            "permission": "allow",
         }
+
         content = json.dumps(config, indent=2)
         await self._env.run_command("mkdir -p .opencode")
         await self._env.write_file(".opencode/config.json", content)
+        logger.debug("Wrote .opencode/config.json", component="mcp_lifecycle")
 
     def _build_repo_profile_section(self) -> str:
         """Build markdown section with repo profile info."""
@@ -250,7 +299,7 @@ class EnvironmentCodingAgent(CodingAgent):
                 f'--allowedTools "Bash,Read,Write,Edit,Glob,Grep,WebFetch" '
                 f'--max-turns {max_turns} '
                 f'--max-budget-usd {budget} '
-                f'--output-format json '
+                f'--output-format stream-json '
                 f'--model {model}'
                 f'{mcp_flag}'
             )
@@ -265,7 +314,9 @@ class EnvironmentCodingAgent(CodingAgent):
                     model_flag = f" -m {provider}/{model}"
                 else:
                     model_flag = f" -m {model}"
-            return f'opencode run "$(cat _prompt.md)"{model_flag}'
+            # --title skips title-generation LLM call (hangs in non-TTY)
+            # --print-logs sends progress to stderr for streaming
+            return f'opencode run "$(cat _prompt.md)" --title "ticket-task" --print-logs{model_flag}'
 
         if self._backend_id == "mock":
             # Mock agent for E2E testing — reads the prompt, writes a resolved _result.json
@@ -292,7 +343,7 @@ class EnvironmentCodingAgent(CodingAgent):
                 f'--allowedTools "Bash,Read,Write,Edit,Glob,Grep,WebFetch" '
                 f'--max-turns {max_turns} '
                 f'--max-budget-usd {budget} '
-                f'--output-format json '
+                f'--output-format stream-json '
                 f'--model {model}'
                 f'{mcp_flag}'
             )
@@ -316,7 +367,7 @@ class EnvironmentCodingAgent(CodingAgent):
                     model_flag = f" -m {provider}/{model}"
                 else:
                     model_flag = f" -m {model}"
-            return f'opencode run "$(cat _prompt.md)" --session {sid}{model_flag}'
+            return f'opencode run "$(cat _prompt.md)" --session {sid} --title "ticket-task" --print-logs{model_flag}'
 
         if self._backend_id == "mock":
             return (
@@ -327,28 +378,54 @@ class EnvironmentCodingAgent(CodingAgent):
 
         raise ValueError(f"Unknown agent backend: {self._backend_id}")
 
-    def _build_env_prefix(self) -> str:
-        """Build env var exports to prepend to the command."""
-        parts: list[str] = []
+    def _wrap_with_timeout(self, cmd: str) -> str:
+        """Wrap command with an external timeout to kill hung processes.
 
+        Uses the `timeout` command (coreutils) which sends SIGTERM, then
+        SIGKILL after a grace period. This is a safety net for agents
+        (like OpenCode) that may hang after completing work.
+        """
+        timeout_secs = self._credentials.get("timeout", settings.agent_timeout_seconds)
+        # timeout --signal=TERM --kill-after=10s <seconds> <cmd>
+        return f"timeout --signal=TERM --kill-after=10 {timeout_secs} {cmd}"
+
+    async def _write_agent_credentials(self) -> None:
+        """Write agent credentials into the workspace.
+
+        For Codex: uses `codex login --with-api-key` (v0.106+ no longer
+        reads OPENAI_API_KEY from env).
+        For others: appends export lines to .env.agent which is sourced
+        by all environment backends before running commands.
+        """
         api_key = self._credentials.get("apiKey", "")
         provider = self._credentials.get("provider", "")
 
+        # Codex v0.106+ requires `codex login` — env var is ignored
         if self._backend_id in ("codex",) and api_key:
-            parts.append(f"OPENAI_API_KEY={api_key}")
+            await self._env.run_command(
+                f"echo '{api_key}' | codex login --with-api-key"
+            )
+            return
 
-        elif self._backend_id in ("claude", "claude_code") and api_key:
-            parts.append(f"ANTHROPIC_API_KEY={api_key}")
+        lines: list[str] = []
+
+        if self._backend_id in ("claude", "claude_code") and api_key:
+            lines.append(f"export ANTHROPIC_API_KEY={api_key}")
 
         elif self._backend_id == "opencode":
             if provider == "openai" and api_key:
-                parts.append(f"OPENAI_API_KEY={api_key}")
+                lines.append(f"export OPENAI_API_KEY={api_key}")
             elif provider == "anthropic" and api_key:
-                parts.append(f"ANTHROPIC_API_KEY={api_key}")
+                lines.append(f"export ANTHROPIC_API_KEY={api_key}")
             elif api_key:
-                parts.append(f"OPENCODE_API_KEY={api_key}")
+                lines.append(f"export OPENCODE_API_KEY={api_key}")
 
-        if not parts:
-            return ""
+        if not lines:
+            return
 
-        return " ".join(parts) + " "
+        # Append to .env.agent (don't overwrite — workspace setup may have
+        # already written PATH/fnm entries there)
+        content = "\n".join(lines) + "\n"
+        await self._env.run_command(
+            f"cat >> .env.agent << 'AGENT_CREDS_EOF'\n{content}AGENT_CREDS_EOF"
+        )

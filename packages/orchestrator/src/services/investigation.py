@@ -87,6 +87,7 @@ async def run_investigation(
     description: str,
     timeout: int | None = None,
     mcp_config_path: str | None = None,
+    on_chunk=None,
 ) -> dict | None:
     """Run an investigation agent and return its findings.
 
@@ -123,7 +124,7 @@ async def run_investigation(
         )
 
         # Use the investigation prompt directly
-        await agent.run(prompt, environment.working_dir)
+        await agent.run(prompt, environment.working_dir, on_chunk=on_chunk)
 
         # Read investigation results
         try:

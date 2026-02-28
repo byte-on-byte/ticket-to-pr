@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from datetime import datetime, timezone
 
 from bullmq import Queue
@@ -21,6 +22,8 @@ from src.mcp.lifecycle import MCPLifecycleManager
 from src.sessions.manager import SessionManager
 from src.stages.result_collection import collect_pr_details, detect_outcome
 from src.shared.logger import logger
+from src.streaming.progress import ProgressPublisher
+from src.streaming.publisher import StreamPublisher
 
 
 session_mgr = SessionManager()
@@ -32,11 +35,17 @@ async def process_agent_execute(job, token):
     session_id = data["sessionId"]
     log = logger.bind(job_id=job.id, session_id=session_id)
     log.info("Agent execute job started")
+    _job_started_at = datetime.now(timezone.utc)
 
     environment = None
     mcp_manager = None
+    stream_pub = None
+    progress_pub = None
 
     try:
+        progress_pub = ProgressPublisher(data.get("ticketId", ""))
+        await progress_pub.connect()
+
         # Reconnect to the provisioned environment
         # Merge metadata (contains sandbox_id, host info, etc.) into config
         config_with_meta = {**data.get("environmentConfig", {}), **data.get("environmentMetadata", {})}
@@ -53,6 +62,10 @@ async def process_agent_execute(job, token):
             await session_mgr.update_status(db_session, session_id, "running")
             await db_session.commit()
 
+        # Set up streaming publishers
+        stream_pub = StreamPublisher(session_id)
+        await stream_pub.connect()
+
         # Set up MCP (browser tools) if Node.js is available
         mcp_manager = MCPLifecycleManager(environment)
         mcp_config_path = await mcp_manager.setup()
@@ -68,6 +81,17 @@ async def process_agent_execute(job, token):
                     description=data.get("ticketDescription", ""),
                 ):
                     log.info("Running investigation agent before coding")
+                    if progress_pub:
+                        await progress_pub.publish_agent_start(
+                            session_id=session_id,
+                            backend=data.get("agentBackend"),
+                            phase="investigation",
+                        )
+                    async def _publish_investigation_chunk(chunk) -> None:
+                        if stream_pub:
+                            await stream_pub.publish_chunk(chunk)
+                        if progress_pub:
+                            await progress_pub.publish_chunk(chunk, session_id=session_id)
                     async with async_session_factory() as db_session:
                         await session_mgr.update_status(
                             db_session, session_id, "running",
@@ -82,6 +106,7 @@ async def process_agent_execute(job, token):
                         title=data.get("ticketTitle", ""),
                         description=data.get("ticketDescription", ""),
                         mcp_config_path=mcp_config_path,
+                        on_chunk=_publish_investigation_chunk,
                     )
 
                     # Store investigation results on session
@@ -93,6 +118,8 @@ async def process_agent_execute(job, token):
                                 investigation_result=investigation_findings,
                             )
                             await db_session.commit()
+                        if progress_pub:
+                            await progress_pub.publish_agent_phase("coding")
 
                     # Inject investigation findings into the prompt
                     if investigation_findings:
@@ -119,6 +146,14 @@ async def process_agent_execute(job, token):
         heartbeat_task = asyncio.create_task(
             _heartbeat_loop(session_id, environment)
         )
+        _exec_start = time.monotonic()
+        if progress_pub:
+            await progress_pub.publish_stage_start("execution")
+            await progress_pub.publish_agent_start(
+                session_id=session_id,
+                backend=data.get("agentBackend"),
+                phase="coding",
+            )
 
         # Run the coding agent
         agent = EnvironmentCodingAgent(
@@ -132,11 +167,21 @@ async def process_agent_execute(job, token):
 
         parsed_meta = {}
         try:
-            result = await agent.run(data["prompt"], environment.working_dir)
+            async def _publish_both(chunk) -> None:
+                if stream_pub:
+                    await stream_pub.publish_chunk(chunk)
+                if progress_pub:
+                    await progress_pub.publish_chunk(chunk, session_id=session_id)
+
+            result = await agent.run(
+                data["prompt"],
+                environment.working_dir,
+                on_chunk=_publish_both,
+            )
             if result:
                 log.debug("Agent raw output (first 2000 chars)", output=result.output[:2000])
                 # Parse structured output from Claude Code (--output-format json)
-                parsed_meta = _parse_agent_output(result.output, data["agentBackend"], log)
+                parsed_meta = _parse_agent_output(result.output, data["agentBackend"], log, stream_meta=result.metadata)
         except Exception as e:
             log.error("Agent execution failed", error=str(e))
             result = None
@@ -155,11 +200,23 @@ async def process_agent_execute(job, token):
         # Detect outcome from _result.json
         outcome = await detect_outcome(environment)
         outcome_type = outcome.get("outcome", "failed")
+        _exec_elapsed = time.monotonic() - _exec_start
+        if progress_pub:
+            await progress_pub.publish_agent_complete(outcome_type, session_id=session_id)
+            await progress_pub.publish_stage_complete("execution", _exec_elapsed, {
+                "outcome": outcome_type,
+                "backend": data.get("agentBackend"),
+            })
 
         log.info("Agent outcome detected", outcome=outcome_type)
 
+        # Result stage: PR creation, notifications, etc.
+        _result_start = time.monotonic()
+        if progress_pub:
+            await progress_pub.publish_stage_start("result")
+
         # Build result payload for agent.result queue
-        result_payload = _build_result_payload(data, outcome)
+        result_payload = _build_result_payload(data, outcome, started_at=_job_started_at)
 
         if outcome_type == "pr_created":
             # Use prUrls from _result.json if the agent provided them
@@ -227,6 +284,18 @@ async def process_agent_execute(job, token):
         # Publish to agent.result queue
         await _publish_result(result_payload)
 
+        _result_elapsed = time.monotonic() - _result_start
+        if progress_pub:
+            await progress_pub.publish_stage_complete("result", _result_elapsed, {
+                "outcome": outcome_type,
+            })
+            # Store final pipeline summary with all stages (pre-coding + execution + result)
+            await _store_pipeline_summary(
+                session_id,
+                progress_pub.build_summary(),
+                pre_coding_stages=data.get("preCodingStages"),
+            )
+
         log.info("Agent execute job completed", outcome=outcome_type)
         return result_payload
 
@@ -242,6 +311,7 @@ async def process_agent_execute(job, token):
             pass
 
         # Publish failure result
+        _completed = datetime.now(timezone.utc)
         failure_payload = {
             "ticketId": data.get("ticketId", ""),
             "tenantId": data.get("tenantId", ""),
@@ -250,12 +320,33 @@ async def process_agent_execute(job, token):
             "failureReason": str(e),
             "replyMetadata": data.get("replyMetadata"),
             "sessionId": session_id,
-            "completedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+            "durationSeconds": round((_completed - _job_started_at).total_seconds()),
+            "startedAt": _job_started_at.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+            "completedAt": _completed.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
         }
         await _publish_result(failure_payload)
         raise
 
     finally:
+        if progress_pub:
+            try:
+                await progress_pub.publish_done()
+            except Exception:
+                pass
+            try:
+                await progress_pub.close()
+            except Exception:
+                pass
+        # Cleanup streaming
+        if stream_pub:
+            try:
+                await stream_pub.publish_done()
+            except Exception:
+                pass
+            try:
+                await stream_pub.close()
+            except Exception:
+                pass
         # Cleanup MCP
         if mcp_manager:
             try:
@@ -277,12 +368,18 @@ async def process_agent_resume(job, token):
     user_answer = data["userAnswer"]
     log = logger.bind(job_id=job.id, session_id=session_id)
     log.info("Agent resume job started")
+    _resume_started_at = datetime.now(timezone.utc)
 
     environment = None
     mcp_manager = None
     claude_session_id = None
+    stream_pub = None
+    progress_pub = None
 
     try:
+        progress_pub = ProgressPublisher(data.get("ticketId", ""))
+        await progress_pub.connect()
+
         # Load session to get environment details and claude_session_id
         async with async_session_factory() as db_session:
             agent_session = await session_mgr.get(db_session, session_id)
@@ -361,6 +458,18 @@ async def process_agent_resume(job, token):
             _heartbeat_loop(session_id, environment)
         )
 
+        # Set up streaming publisher
+        stream_pub = StreamPublisher(session_id)
+        await stream_pub.connect()
+        _exec_start = time.monotonic()
+        if progress_pub:
+            await progress_pub.publish_stage_start("execution")
+            await progress_pub.publish_agent_start(
+                session_id=session_id,
+                backend=data.get("agentBackend"),
+                phase="coding",
+            )
+
         # Run agent with resume — use native session resume if available
         agent = EnvironmentCodingAgent(
             backend_id=data["agentBackend"],
@@ -373,10 +482,20 @@ async def process_agent_resume(job, token):
 
         parsed_meta = {}
         try:
-            result = await agent.run(resume_prompt, environment.working_dir)
+            async def _publish_both(chunk) -> None:
+                if stream_pub:
+                    await stream_pub.publish_chunk(chunk)
+                if progress_pub:
+                    await progress_pub.publish_chunk(chunk, session_id=session_id)
+
+            result = await agent.run(
+                resume_prompt,
+                environment.working_dir,
+                on_chunk=_publish_both,
+            )
             if result:
                 log.debug("Agent resume output (first 2000 chars)", output=result.output[:2000])
-                parsed_meta = _parse_agent_output(result.output, data["agentBackend"], log)
+                parsed_meta = _parse_agent_output(result.output, data["agentBackend"], log, stream_meta=result.metadata)
         except Exception as e:
             log.error("Agent resume execution failed", error=str(e))
 
@@ -394,10 +513,21 @@ async def process_agent_resume(job, token):
         # Detect outcome (same flow as execute)
         outcome = await detect_outcome(environment)
         outcome_type = outcome.get("outcome", "failed")
+        _exec_elapsed = time.monotonic() - _exec_start
+        if progress_pub:
+            await progress_pub.publish_agent_complete(outcome_type, session_id=session_id)
+            await progress_pub.publish_stage_complete("execution", _exec_elapsed, {
+                "outcome": outcome_type,
+                "backend": data.get("agentBackend"),
+            })
 
         log.info("Agent resume outcome detected", outcome=outcome_type)
 
-        result_payload = _build_result_payload(data, outcome)
+        _result_start = time.monotonic()
+        if progress_pub:
+            await progress_pub.publish_stage_start("result")
+
+        result_payload = _build_result_payload(data, outcome, started_at=_resume_started_at)
 
         if outcome_type == "pr_created":
             agent_pr_urls = outcome.get("prUrls", {})
@@ -448,6 +578,17 @@ async def process_agent_resume(job, token):
 
         await _publish_result(result_payload)
 
+        _result_elapsed = time.monotonic() - _result_start
+        if progress_pub:
+            await progress_pub.publish_stage_complete("result", _result_elapsed, {
+                "outcome": outcome_type,
+            })
+            await _store_pipeline_summary(
+                session_id,
+                progress_pub.build_summary(),
+                pre_coding_stages=data.get("preCodingStages"),
+            )
+
         log.info("Agent resume job completed", outcome=outcome_type)
         return result_payload
 
@@ -460,6 +601,7 @@ async def process_agent_resume(job, token):
         except Exception:
             pass
 
+        _completed = datetime.now(timezone.utc)
         failure_payload = {
             "ticketId": data.get("ticketId", ""),
             "tenantId": data.get("tenantId", ""),
@@ -467,12 +609,33 @@ async def process_agent_resume(job, token):
             "failureReason": str(e),
             "replyMetadata": data.get("replyMetadata"),
             "sessionId": session_id,
-            "completedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+            "durationSeconds": round((_completed - _resume_started_at).total_seconds()),
+            "startedAt": _resume_started_at.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+            "completedAt": _completed.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
         }
         await _publish_result(failure_payload)
         raise
 
     finally:
+        if progress_pub:
+            try:
+                await progress_pub.publish_done()
+            except Exception:
+                pass
+            try:
+                await progress_pub.close()
+            except Exception:
+                pass
+        # Cleanup streaming
+        if stream_pub:
+            try:
+                await stream_pub.publish_done()
+            except Exception:
+                pass
+            try:
+                await stream_pub.close()
+            except Exception:
+                pass
         # Cleanup MCP
         if mcp_manager:
             try:
@@ -486,34 +649,67 @@ async def process_agent_resume(job, token):
                 log.warning("Failed to cleanup environment", error=str(e))
 
 
-def _parse_agent_output(raw_output: str, backend_id: str, log) -> dict:
+def _parse_agent_output(raw_output: str, backend_id: str, log, *, stream_meta: dict | None = None) -> dict:
     """Parse structured output from coding agent backends.
 
-    Claude Code with --output-format json returns a JSON object with:
-    - result: the agent's text output
-    - session_id: for session resumption
-    - token_usage: {input, output}
-    - num_turns: how many turns the agent took
+    With --output-format stream-json, the output is NDJSON (one JSON object
+    per line). The StreamJsonParser captures metadata from the result event
+    during streaming — if available, we use that directly. Otherwise, we
+    scan the NDJSON for the result line.
+
+    Falls back to parsing the whole output as a single JSON blob for
+    backwards compatibility with --output-format json.
 
     Returns parsed metadata dict (empty if not parseable).
     """
     if backend_id not in ("claude", "claude_code"):
         return {}
 
+    # Prefer pre-parsed metadata from StreamJsonParser
+    if stream_meta and stream_meta.get("session_id"):
+        log.info(
+            "Using stream-parsed Claude Code metadata",
+            claude_session_id=stream_meta.get("session_id"),
+            num_turns=stream_meta.get("num_turns"),
+            cost_usd=stream_meta.get("cost_usd") or stream_meta.get("total_cost_usd"),
+        )
+        return stream_meta
+
+    # Try NDJSON: scan lines for the result event
+    for line in raw_output.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+            if isinstance(event, dict) and event.get("type") == "result":
+                session_id = event.get("session_id", "")
+                num_turns = event.get("num_turns", 0)
+                cost = event.get("cost_usd", 0) or event.get("total_cost_usd", 0)
+                log.info(
+                    "Parsed Claude Code stream-json result event",
+                    claude_session_id=session_id,
+                    num_turns=num_turns,
+                    cost_usd=cost,
+                )
+                return event
+        except (json.JSONDecodeError, TypeError):
+            continue
+
+    # Fallback: try parsing entire output as single JSON (legacy --output-format json)
     try:
         output_data = json.loads(raw_output)
         session_id = output_data.get("session_id", "")
         num_turns = output_data.get("num_turns", 0)
         cost = output_data.get("cost_usd", 0)
         log.info(
-            "Parsed Claude Code JSON output",
+            "Parsed Claude Code JSON output (legacy)",
             claude_session_id=session_id,
             num_turns=num_turns,
             cost_usd=cost,
         )
         return output_data
     except (json.JSONDecodeError, TypeError):
-        # Not JSON — agent may have been interrupted or using older version
         log.debug("Agent output is not JSON, treating as raw text")
         return {}
 
@@ -544,9 +740,88 @@ async def _store_session_metadata(
         logger.warning("Failed to store session metadata", session_id=session_id, error=str(e))
 
 
-def _build_result_payload(data: dict, outcome: dict) -> dict:
+def _merge_pipeline_summary(
+    existing: dict | None,
+    new_summary: dict,
+    pre_coding_stages: list | None = None,
+) -> dict:
+    """Merge pre-coding summary with execute/resume agent summary.
+
+    Combines stages from all sources by name, deduplicating so each stage
+    appears once. Priority: new_summary stages > existing DB > payload fallback.
+    """
+    merged = dict(existing) if existing else dict(new_summary)
+
+    # Collect all stages by name, later sources overwrite earlier ones
+    stages_by_name: dict[str, dict] = {}
+    stage_order: list[str] = []
+
+    # 1) payload fallback (lowest priority)
+    if isinstance(pre_coding_stages, list):
+        for s in pre_coding_stages:
+            if isinstance(s, dict) and s.get("name"):
+                name = s["name"]
+                stages_by_name[name] = s
+                if name not in stage_order:
+                    stage_order.append(name)
+
+    # 2) existing DB stages
+    existing_stages = existing.get("stages", []) if isinstance(existing, dict) else []
+    if isinstance(existing_stages, list):
+        for s in existing_stages:
+            if isinstance(s, dict) and s.get("name"):
+                name = s["name"]
+                stages_by_name[name] = s
+                if name not in stage_order:
+                    stage_order.append(name)
+
+    # 3) new summary stages (highest priority — freshest data)
+    new_stages = new_summary.get("stages", [])
+    if isinstance(new_stages, list):
+        for s in new_stages:
+            if isinstance(s, dict) and s.get("name"):
+                name = s["name"]
+                stages_by_name[name] = s
+                if name not in stage_order:
+                    stage_order.append(name)
+
+    merged["stages"] = [stages_by_name[n] for n in stage_order]
+
+    # Always take freshest agent section from execute/resume.
+    merged["agent"] = new_summary.get("agent")
+    merged["total_duration_ms"] = new_summary.get("total_duration_ms")
+    merged["generated_at"] = new_summary.get("generated_at")
+    return merged
+
+
+async def _store_pipeline_summary(
+    session_id: str,
+    summary: dict,
+    pre_coding_stages: list | None = None,
+) -> None:
+    """Persist merged pipeline summary onto the session record."""
+    try:
+        async with async_session_factory() as db_session:
+            existing = await session_mgr.get(db_session, session_id)
+            merged = _merge_pipeline_summary(
+                existing.pipeline_summary if existing else None,
+                summary,
+                pre_coding_stages=pre_coding_stages,
+            )
+            await session_mgr.set_pipeline_summary(db_session, session_id, merged)
+            await db_session.commit()
+    except Exception as e:
+        logger.warning("Failed to store pipeline summary", session_id=session_id, error=str(e))
+
+
+def _build_result_payload(data: dict, outcome: dict, *, started_at: datetime | None = None) -> dict:
     """Build the result payload from job data and detected outcome."""
     outcome_type = outcome.get("outcome", "failed")
+    completed_at = datetime.now(timezone.utc)
+
+    duration_seconds = 0
+    if started_at:
+        duration_seconds = round((completed_at - started_at).total_seconds())
 
     status_map = {
         "pr_created": "pr_created",
@@ -560,16 +835,17 @@ def _build_result_payload(data: dict, outcome: dict) -> dict:
         "ticketId": data.get("ticketId", ""),
         "tenantId": data.get("tenantId", ""),
         "status": status_map.get(outcome_type, "failed"),
-        "classification": data.get("classification", "unknown"),
-        "classificationConfidence": data.get("classificationConfidence", 0),
+        "classification": outcome.get("classification", data.get("classification", "unknown")),
+        "classificationConfidence": outcome.get("classificationConfidence", data.get("classificationConfidence", 0)),
         "replyMetadata": data.get("replyMetadata"),
         "targetRepos": data.get("targetRepos"),
         "branchName": data.get("branchName"),
         "isFollowUp": data.get("isFollowUp", False),
         "previousPrUrl": data.get("previousPrUrl"),
         "previousPrNumber": data.get("previousPrNumber"),
-        "durationSeconds": 0,  # Will be computed from session timestamps
-        "completedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+        "durationSeconds": duration_seconds,
+        "startedAt": started_at.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z" if started_at else None,
+        "completedAt": completed_at.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
         "failureReason": outcome.get("error") if outcome_type == "failed" else None,
     }
 
@@ -675,6 +951,64 @@ _CLI_CHECK_COMMANDS = {
 }
 
 
+async def _ensure_node_version_manager(environment, log) -> None:
+    """Detect fnm/nvm on the remote machine and add to .env.agent for a modern Node."""
+    env_agent = f"{environment.working_dir}/.env.agent"
+
+    # Skip if already configured
+    check = await environment.run_command(
+        f'grep -q "fnm\\|nvm" {env_agent} 2>/dev/null && echo yes || echo no',
+        timeout=10,
+    )
+    if check.stdout.strip() == "yes":
+        return
+
+    # Check system Node version — only intervene if too old (< 16)
+    ver = await environment.run_command(
+        "node -e \"process.exit(parseInt(process.version.slice(1)) < 16 ? 1 : 0)\" 2>/dev/null",
+        timeout=10,
+    )
+    if ver.exit_code == 0:
+        return  # Node is already >= 16
+
+    # Try fnm
+    fnm_check = await environment.run_command(
+        'test -d "$HOME/.local/share/fnm" && echo found || echo missing',
+        timeout=10,
+    )
+    if fnm_check.stdout.strip() == "found":
+        log.info("Detected fnm, adding to .env.agent")
+        await environment.run_command(
+            f"""cat >> {env_agent} << 'ENVEOF'
+# fnm node version manager
+export FNM_PATH="$HOME/.local/share/fnm"
+export PATH="$FNM_PATH:$PATH"
+eval "$(fnm env)"
+ENVEOF""",
+            timeout=10,
+        )
+        return
+
+    # Try nvm
+    nvm_check = await environment.run_command(
+        'test -d "$HOME/.nvm" && echo found || echo missing',
+        timeout=10,
+    )
+    if nvm_check.stdout.strip() == "found":
+        log.info("Detected nvm, adding to .env.agent")
+        await environment.run_command(
+            f"""cat >> {env_agent} << 'ENVEOF'
+# nvm node version manager
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && source "$NVM_DIR/nvm.sh"
+ENVEOF""",
+            timeout=10,
+        )
+        return
+
+    log.warning("No node version manager found and system Node is too old")
+
+
 async def _ensure_agent_cli(environment, backend_id: str, log) -> None:
     """Check if the agent CLI is available in the environment, install if missing."""
     if backend_id == "mock":
@@ -683,6 +1017,9 @@ async def _ensure_agent_cli(environment, backend_id: str, log) -> None:
     check_cmd = _CLI_CHECK_COMMANDS.get(backend_id)
     if not check_cmd:
         return
+
+    # Ensure modern Node is available before checking/installing CLIs
+    await _ensure_node_version_manager(environment, log)
 
     result = await environment.run_command(check_cmd, timeout=10)
     if result.exit_code == 0:

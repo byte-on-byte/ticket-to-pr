@@ -196,26 +196,40 @@ class LocalEnvironment(DevEnvironment):
             stderr=asyncio.subprocess.PIPE,
         )
 
-        async def _read_stream(
-            stream: asyncio.StreamReader, name: str
-        ) -> AsyncIterator[StreamChunk]:
-            while True:
-                line = await stream.readline()
-                if not line:
-                    break
-                yield StreamChunk(
-                    text=line.decode("utf-8", errors="replace"),
-                    stream=name,
-                    timestamp=time.time(),
-                )
+        _SENTINEL = object()
+        queue: asyncio.Queue = asyncio.Queue()
 
-        # Interleave stdout and stderr
-        if proc.stdout:
-            async for chunk in _read_stream(proc.stdout, "stdout"):
-                yield chunk
-        if proc.stderr:
-            async for chunk in _read_stream(proc.stderr, "stderr"):
-                yield chunk
+        async def _reader(stream: asyncio.StreamReader | None, name: str) -> None:
+            if not stream:
+                await queue.put(_SENTINEL)
+                return
+            try:
+                while True:
+                    data = await stream.read(4096)
+                    if not data:
+                        break
+                    await queue.put(
+                        StreamChunk(
+                            text=data.decode("utf-8", errors="replace"),
+                            stream=name,
+                            timestamp=time.time(),
+                        )
+                    )
+            finally:
+                await queue.put(_SENTINEL)
+
+        # Launch concurrent readers for stdout and stderr
+        asyncio.create_task(_reader(proc.stdout, "stdout"))
+        asyncio.create_task(_reader(proc.stderr, "stderr"))
+
+        # Yield interleaved chunks until both streams are done
+        done_count = 0
+        while done_count < 2:
+            item = await queue.get()
+            if item is _SENTINEL:
+                done_count += 1
+            else:
+                yield item
 
         await proc.wait()
 

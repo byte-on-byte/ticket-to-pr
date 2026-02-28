@@ -37,7 +37,7 @@ def test_build_command_claude():
     assert "--allowedTools" in cmd
     assert "--max-turns" in cmd
     assert "--max-budget-usd" in cmd
-    assert "--output-format json" in cmd
+    assert "--output-format stream-json" in cmd
     assert "--model sonnet" in cmd  # default model
 
 
@@ -59,6 +59,8 @@ def test_build_command_opencode():
     agent = EnvironmentCodingAgent("opencode", env, {})
     cmd = agent._build_command()
     assert "opencode run" in cmd
+    assert '--title "ticket-task"' in cmd
+    assert "--print-logs" in cmd
 
 
 def test_build_command_opencode_with_provider():
@@ -122,7 +124,7 @@ def test_build_resume_command_claude():
     cmd = agent._build_resume_command()
     assert "--resume sess-abc-123" in cmd
     assert "claude -p" in cmd
-    assert "--output-format json" in cmd
+    assert "--output-format stream-json" in cmd
 
 
 def test_build_resume_command_claude_with_mcp():
@@ -178,27 +180,35 @@ def test_build_resume_command_unknown_raises():
         agent._build_resume_command()
 
 
-# ── Env prefix building ──────────────────────────────────────────────
+# ── Agent credential writing ─────────────────────────────────────────
 
-def test_env_prefix_codex_with_api_key():
-    env = MagicMock()
+@pytest.mark.asyncio
+async def test_write_agent_credentials_codex():
+    env = AsyncMock()
+    env.run_command.return_value = MagicMock(exit_code=0)
     agent = EnvironmentCodingAgent("codex", env, {"apiKey": "sk-test"})
-    prefix = agent._build_env_prefix()
-    assert "OPENAI_API_KEY=sk-test" in prefix
+    await agent._write_agent_credentials()
+    cmd = env.run_command.call_args[0][0]
+    assert "codex login --with-api-key" in cmd
+    assert "sk-test" in cmd
 
 
-def test_env_prefix_claude_with_api_key():
-    env = MagicMock()
+@pytest.mark.asyncio
+async def test_write_agent_credentials_claude():
+    env = AsyncMock()
+    env.run_command.return_value = MagicMock(exit_code=0)
     agent = EnvironmentCodingAgent("claude_code", env, {"apiKey": "sk-ant-test"})
-    prefix = agent._build_env_prefix()
-    assert "ANTHROPIC_API_KEY=sk-ant-test" in prefix
+    await agent._write_agent_credentials()
+    cmd = env.run_command.call_args[0][0]
+    assert "export ANTHROPIC_API_KEY=sk-ant-test" in cmd
 
 
-def test_env_prefix_empty_when_no_key():
-    env = MagicMock()
+@pytest.mark.asyncio
+async def test_write_agent_credentials_noop_when_no_key():
+    env = AsyncMock()
     agent = EnvironmentCodingAgent("codex", env, {})
-    prefix = agent._build_env_prefix()
-    assert prefix == ""
+    await agent._write_agent_credentials()
+    env.run_command.assert_not_called()
 
 
 # ── Instruction file writing ─────────────────────────────────────────
@@ -297,15 +307,41 @@ async def test_write_instruction_files_codex_with_mcp_writes_config_toml():
 
 
 @pytest.mark.asyncio
-async def test_write_instruction_files_opencode_with_mcp_writes_config_json():
+async def test_write_instruction_files_opencode_writes_agents_md_and_config():
     env = AsyncMock()
     env.run_command.return_value = MagicMock(exit_code=0)
     agent = EnvironmentCodingAgent("opencode", env, {}, mcp_config_path="_mcp.json")
     await agent._write_instruction_files()
 
     write_paths = [c[0][0] for c in env.write_file.call_args_list]
-    assert "CLAUDE.md" in write_paths
+    assert "AGENTS.md" in write_paths
     assert ".opencode/config.json" in write_paths
+
+    # Config should include permission: allow (no mcpServers — OpenCode may hang on them)
+    config_calls = [c for c in env.write_file.call_args_list if c[0][0] == ".opencode/config.json"]
+    import json
+    config = json.loads(config_calls[0][0][1])
+    assert config["permission"] == "allow"
+    assert "mcpServers" not in config
+
+
+@pytest.mark.asyncio
+async def test_write_instruction_files_opencode_without_mcp_still_writes_config():
+    """OpenCode always needs config.json for permission: allow, even without MCP."""
+    env = AsyncMock()
+    env.run_command.return_value = MagicMock(exit_code=0)
+    agent = EnvironmentCodingAgent("opencode", env, {})
+    await agent._write_instruction_files()
+
+    write_paths = [c[0][0] for c in env.write_file.call_args_list]
+    assert "AGENTS.md" in write_paths
+    assert ".opencode/config.json" in write_paths
+
+    config_calls = [c for c in env.write_file.call_args_list if c[0][0] == ".opencode/config.json"]
+    import json
+    config = json.loads(config_calls[0][0][1])
+    assert config["permission"] == "allow"
+    assert "mcpServers" not in config
 
 
 # ── Run method ────────────────────────────────────────────────────────
@@ -324,13 +360,14 @@ async def test_environment_agent_run_writes_instruction_and_prompt():
     result = await agent.run("Fix the bug", "/workspace")
 
     # Should write AGENTS.md (for codex) then _prompt.md
-    assert env.write_file.call_count == 2
     write_calls = env.write_file.call_args_list
-    assert write_calls[0][0][0] == "AGENTS.md"
-    assert write_calls[1][0][0] == "_prompt.md"
-    assert write_calls[1][0][1] == "Fix the bug"
+    write_paths = [c[0][0] for c in write_calls]
+    assert "AGENTS.md" in write_paths
+    assert "_prompt.md" in write_paths
+    prompt_call = [c for c in write_calls if c[0][0] == "_prompt.md"][0]
+    assert prompt_call[0][1] == "Fix the bug"
 
-    env.run_command.assert_called_once()
+    # run_command is called for the agent execution (no credentials = no creds write)
     assert result.output == "Agent output"
 
 
@@ -372,9 +409,10 @@ async def test_environment_agent_run_resume_skips_instruction_files():
     assert env.write_file.call_count == 1
     assert env.write_file.call_args[0][0] == "_prompt.md"
 
-    # Command should include --resume
-    cmd = env.run_command.call_args[0][0]
-    assert "--resume sess-abc-123" in cmd
+    # The execution command should include --resume
+    run_calls = env.run_command.call_args_list
+    exec_cmd = run_calls[-1][0][0]  # Last run_command call is the agent exec
+    assert "--resume sess-abc-123" in exec_cmd
     assert result.output == "Resumed output"
 
 

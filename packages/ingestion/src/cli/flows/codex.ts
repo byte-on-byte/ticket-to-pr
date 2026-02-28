@@ -19,8 +19,8 @@ export async function runCodexFlow(
   const authMethod = await select<"api_key" | "device_code">({
     message: "How would you like to authenticate?",
     choices: [
+      { name: "Login with ChatGPT", value: "device_code", description: "Authenticate via browser" },
       { name: "API key", value: "api_key", description: "Enter an OpenAI API key" },
-      { name: "Device code login (ChatGPT)", value: "device_code", description: "Log in via browser" },
     ],
   });
 

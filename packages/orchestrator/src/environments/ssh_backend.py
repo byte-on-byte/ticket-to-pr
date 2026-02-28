@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from typing import AsyncIterator
@@ -201,24 +202,46 @@ class SSHEnvironment(DevEnvironment):
         if not self._conn:
             raise RuntimeError("SSH not connected")
 
+        # Source .env.agent if it exists (matches non-streaming _run path)
+        env_file = f"{self._work_dir}/.env.agent"
+        full_cmd = f"test -f {env_file} && source {env_file}; cd {self._work_dir} && {cmd}"
+
         process = await self._conn.create_process(
-            f"cd {self._work_dir} && {cmd}",
+            full_cmd,
             stderr=asyncssh.PIPE,
         )
 
-        async for line in process.stdout:
-            yield StreamChunk(
-                text=line,
-                stream="stdout",
-                timestamp=time.time(),
-            )
+        _SENTINEL = object()
+        queue: asyncio.Queue = asyncio.Queue()
 
-        async for line in process.stderr:
-            yield StreamChunk(
-                text=line,
-                stream="stderr",
-                timestamp=time.time(),
-            )
+        async def _reader(stream, name: str) -> None:
+            try:
+                while True:
+                    data = await stream.read(4096)
+                    if not data:
+                        break
+                    await queue.put(
+                        StreamChunk(
+                            text=data,
+                            stream=name,
+                            timestamp=time.time(),
+                        )
+                    )
+            except asyncssh.BreakReceived:
+                pass
+            finally:
+                await queue.put(_SENTINEL)
+
+        asyncio.create_task(_reader(process.stdout, "stdout"))
+        asyncio.create_task(_reader(process.stderr, "stderr"))
+
+        done_count = 0
+        while done_count < 2:
+            item = await queue.get()
+            if item is _SENTINEL:
+                done_count += 1
+            else:
+                yield item
 
         await process.wait()
 
@@ -278,8 +301,10 @@ class SSHEnvironment(DevEnvironment):
             raise RuntimeError("SSH not connected")
 
         try:
+            env_file = f"{self._work_dir}/.env.agent"
+            full_cmd = f"test -f {env_file} && source {env_file}; cd {self._work_dir} && {cmd}"
             result = await self._conn.run(
-                f"cd {self._work_dir} && {cmd}",
+                full_cmd,
                 timeout=timeout,
             )
             return CommandResult(

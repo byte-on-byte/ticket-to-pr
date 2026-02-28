@@ -177,6 +177,20 @@ class SessionManager:
         )
         logger.debug("Stored session metadata", session_id=session_id, keys=list(values.keys()))
 
+    async def set_pipeline_summary(
+        self,
+        session: AsyncSession,
+        session_id: str,
+        summary: dict,
+    ) -> None:
+        """Persist condensed pipeline/agent summary for historical observability."""
+        await session.execute(
+            update(AgentSession)
+            .where(AgentSession.id == session_id)
+            .values(pipeline_summary=summary)
+        )
+        logger.debug("Stored pipeline summary", session_id=session_id)
+
     async def get(self, session: AsyncSession, session_id: str) -> AgentSession | None:
         """Retrieve a session by ID."""
         result = await session.execute(

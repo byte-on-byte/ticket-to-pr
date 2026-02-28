@@ -418,38 +418,34 @@
                     <h3>Connect Codex</h3>
 
                     <template x-if="error">
-                      <div class="alert alert-error" x-text="error"></div>
+                      <div class="alert alert-error">
+                        <span x-text="error"></span>
+                        <button class="btn btn-secondary" style="margin-left: auto; padding: 0.2rem 0.5rem; font-size: 0.7rem;" @click="error = null">Dismiss</button>
+                      </div>
                     </template>
                     <template x-if="success">
                       <div class="alert alert-success" x-text="success"></div>
                     </template>
 
-                    <template x-if="!deviceCodeActive && !success">
+                    <!-- Phase 1: Method selection -->
+                    <template x-if="!authMethod && !success">
                       <div>
-                        <div class="form-group">
-                          <label>OpenAI API Key</label>
-                          <input type="password" x-model="apiKey" placeholder="sk-...">
-                          <div class="help-text">Leave empty to use device code login</div>
-                        </div>
-                        <div class="form-group">
-                          <label>Model (optional)</label>
-                          <input type="text" x-model="model" placeholder="o4-mini">
-                        </div>
-
-                        <div style="display: flex; gap: 0.75rem;">
-                          <button class="btn btn-primary" @click="submitApiKey()" :disabled="loading || !apiKey">
-                            <span x-show="!loading">Connect with API Key</span>
-                            <span x-show="loading">Connecting...</span>
-                          </button>
-                          <button class="btn btn-secondary" @click="startDeviceCode()" :disabled="loading">
-                            Login with ChatGPT
-                          </button>
+                        <p class="card-description" style="margin-bottom: 1rem;">Choose how to authenticate with OpenAI:</p>
+                        <div class="auth-method-grid" style="grid-template-columns: repeat(2, 1fr);">
+                          <div class="auth-method-card" @click="startDeviceCode()">
+                            <div class="method-title">Login with ChatGPT</div>
+                            <div class="method-subtitle">Authenticate via browser</div>
+                          </div>
+                          <div class="auth-method-card" @click="authMethod = 'api_key'">
+                            <div class="method-title">API Key</div>
+                            <div class="method-subtitle">Use an OpenAI API key</div>
+                          </div>
                         </div>
                       </div>
                     </template>
 
-                    <!-- Device code display -->
-                    <template x-if="deviceCodeActive && !success">
+                    <!-- Phase 2: Device code active -->
+                    <template x-if="authMethod === 'device_code' && !success">
                       <div>
                         <p class="card-description" style="margin-bottom: 1rem;">Enter this code at the URL below:</p>
                         <div class="device-code-display" x-text="userCode"></div>
@@ -460,6 +456,28 @@
                           <div class="spinner"></div>
                           Waiting for authorization...
                         </div>
+                        <div style="text-align: center; margin-top: 0.5rem;">
+                          <button class="btn btn-secondary" @click="resetMethod()">Cancel</button>
+                        </div>
+                      </div>
+                    </template>
+
+                    <!-- Phase 2c: API key form -->
+                    <template x-if="authMethod === 'api_key' && !success">
+                      <div>
+                        <button class="btn btn-secondary" @click="resetMethod()" style="margin-bottom: 1rem; padding: 0.25rem 0.5rem; font-size: 0.75rem;">&larr; Back</button>
+                        <div class="form-group">
+                          <label>OpenAI API Key</label>
+                          <input type="password" x-model="apiKey" placeholder="sk-...">
+                        </div>
+                        <div class="form-group">
+                          <label>Model (optional)</label>
+                          <input type="text" x-model="model" placeholder="o4-mini">
+                        </div>
+                        <button class="btn btn-primary" @click="submitApiKey()" :disabled="loading || !apiKey">
+                          <span x-show="!loading">Connect with API Key</span>
+                          <span x-show="loading">Connecting...</span>
+                        </button>
                       </div>
                     </template>
                   </div>

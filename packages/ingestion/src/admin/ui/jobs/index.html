@@ -145,10 +145,10 @@
                   <span x-text="sourceName(detail.ticket.source)"></span>
                   <span class="sep">/</span>
                   <span x-text="formatDate(detail.ticket.createdAt)"></span>
-                  <template x-if="selectedJob?.durationSeconds">
+                  <template x-if="jobDuration(selectedJob)">
                     <span>
                       <span class="sep">/</span>
-                      <span x-text="formatDuration(selectedJob.durationSeconds)"></span>
+                      <span x-text="jobDuration(selectedJob)"></span>
                     </span>
                   </template>
                 </div>
@@ -208,7 +208,12 @@
                         <div class="tl-line" :class="'tl-line-' + (idx < allStages.length - 1 ? stageState(selectedJob, allStages[idx + 1]) : 'pending')" x-show="idx < allStages.length - 1"></div>
                       </div>
                       <div class="tl-content">
-                        <div class="tl-stage-name" x-text="stageLabel(stage)"></div>
+                        <div class="tl-stage-name">
+                          <span x-text="stageLabel(stage)"></span>
+                          <template x-if="stageDuration(stage)">
+                            <span class="tl-stage-duration" x-text="stageDuration(stage)"></span>
+                          </template>
+                        </div>
                         <div class="tl-stage-desc" x-text="stageDescription(stage)"></div>
 
                         <!-- Stage value -->
@@ -287,10 +292,10 @@
                       </div>
                     </div>
                   </template>
-                  <template x-if="selectedJob?.durationSeconds">
+                  <template x-if="jobDuration(selectedJob)">
                     <div class="meta-item">
                       <div class="meta-label">Duration</div>
-                      <div class="meta-value" x-text="formatDuration(selectedJob.durationSeconds)"></div>
+                      <div class="meta-value" x-text="jobDuration(selectedJob)"></div>
                     </div>
                   </template>
                   <template x-if="detail.ticket.createdAt">
@@ -330,16 +335,51 @@
                 <div class="log-section">
                   <div class="log-section-title">Agent Execution</div>
                   <div class="log-tabs">
-                    <button class="log-tab" :class="{ active: logTab === 'result' }" @click="logTab = 'result'">Result</button>
-                    <button class="log-tab" :class="{ active: logTab === 'prompt' }" @click="logTab = 'prompt'">Prompt</button>
-                    <button class="log-tab" :class="{ active: logTab === 'error' }" @click="logTab = 'error'">
+                    <button class="log-tab" :class="{ active: logTab === 'stream' }" @click="logTab = 'stream'; startStream()">
+                      Live Output
+                      <template x-if="streaming">
+                        <span class="mini-spinner" style="margin-left: 4px;"></span>
+                      </template>
+                    </button>
+                    <button class="log-tab" :class="{ active: logTab === 'result' }" @click="logTab = 'result'; stopStream()">Result</button>
+                    <button class="log-tab" :class="{ active: logTab === 'prompt' }" @click="logTab = 'prompt'; stopStream()">Prompt</button>
+                    <button class="log-tab" :class="{ active: logTab === 'error' }" @click="logTab = 'error'; stopStream()">
                       Errors
                       <template x-if="selectedJob?.errorMessage || detail.sessions?.[0]?.error">
                         <span style="color: var(--error); margin-left: 2px;">*</span>
                       </template>
                     </button>
                   </div>
-                  <div class="log-viewer" x-text="getLogContent()"></div>
+                  <template x-if="logTab === 'stream'">
+                    <div class="stream-viewer" x-ref="streamViewer" :class="{ 'stream-active': streaming }">
+                      <template x-if="streamLines.length === 0 && !streaming">
+                        <div class="stream-empty">No output captured for this session.</div>
+                      </template>
+                      <template x-if="streamLines.length === 0 && streaming">
+                        <div class="stream-empty"><span class="mini-spinner"></span> Waiting for agent output...</div>
+                      </template>
+                      <template x-for="line in streamLines" :key="line.seq">
+                        <div class="stream-line" :class="{
+                          'sl-system': line.kind === 'system',
+                          'sl-stdout': line.kind === 'stdout',
+                          'sl-stderr': line.kind === 'stderr',
+                        }">
+                          <template x-if="line.kind === 'system'">
+                            <div class="sl-event">
+                              <span class="sl-ts" x-text="formatStreamTs(line.timestamp)"></span>
+                              <span class="sl-event-text" x-text="line.text"></span>
+                            </div>
+                          </template>
+                          <template x-if="line.kind === 'stdout' || line.kind === 'stderr'">
+                            <span class="sl-text" x-text="line.text"></span>
+                          </template>
+                        </div>
+                      </template>
+                    </div>
+                  </template>
+                  <template x-if="logTab !== 'stream'">
+                    <div class="log-viewer" x-text="getLogContent()"></div>
+                  </template>
                 </div>
 
               </div>
