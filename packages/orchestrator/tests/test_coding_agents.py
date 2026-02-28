@@ -204,6 +204,32 @@ async def test_write_agent_credentials_claude():
 
 
 @pytest.mark.asyncio
+async def test_write_agent_credentials_claude_oauth():
+    """OAuth auth: should write CLAUDE_CODE_OAUTH_TOKEN, unset ANTHROPIC_API_KEY, create onboarding file."""
+    env = AsyncMock()
+    env.run_command.return_value = MagicMock(exit_code=0)
+    agent = EnvironmentCodingAgent("claude_code", env, {
+        "authMethod": "oauth",
+        "accessToken": "sk-ant-oat01-test-token",
+        "refreshToken": "sk-ant-ort01-test-refresh",
+    })
+    await agent._write_agent_credentials()
+
+    # Should have two run_command calls: one for .env.agent, one for onboarding
+    assert env.run_command.call_count == 2
+
+    # First call: write to .env.agent
+    env_cmd = env.run_command.call_args_list[0][0][0]
+    assert "export CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-test-token" in env_cmd
+    assert "unset ANTHROPIC_API_KEY" in env_cmd
+
+    # Second call: create onboarding file
+    onboarding_cmd = env.run_command.call_args_list[1][0][0]
+    assert "~/.claude.json" in onboarding_cmd
+    assert "hasCompletedOnboarding" in onboarding_cmd
+
+
+@pytest.mark.asyncio
 async def test_write_agent_credentials_noop_when_no_key():
     env = AsyncMock()
     agent = EnvironmentCodingAgent("codex", env, {})

@@ -4,6 +4,10 @@ Each line is a JSON object representing a stream event. This parser
 extracts human-readable text from the events for display in the UI,
 while capturing metadata (session_id, cost, turns) from the final
 result event.
+
+Supports both output formats:
+- Legacy (non-verbose): content_block_delta, content_block_start, etc.
+- Verbose (--verbose): system, assistant, user, result events
 """
 
 from __future__ import annotations
@@ -86,6 +90,19 @@ class StreamJsonParser:
 
         event_type = event.get("type", "")
 
+        # ── Verbose format events (--verbose --output-format stream-json) ──
+
+        if event_type == "system":
+            return self._parse_system(event)
+
+        if event_type == "assistant":
+            return self._parse_assistant(event)
+
+        if event_type == "user":
+            return self._parse_user(event)
+
+        # ── Legacy format events (non-verbose stream-json) ──
+
         # --- Content text deltas ---
         if event_type == "content_block_delta":
             delta = event.get("delta", {})
@@ -146,7 +163,7 @@ class StreamJsonParser:
                     return [StreamChunk(text=f"  {summary}\n", stream="stdout")]
             return None
 
-        # --- Result event (final) ---
+        # ── Result event (both formats) ──
         if event_type == "result":
             result = event.get("result", "")
             self.result_meta = {
@@ -156,6 +173,7 @@ class StreamJsonParser:
                 "total_cost_usd": event.get("total_cost_usd", 0),
                 "model": event.get("model", ""),
                 "is_error": event.get("is_error", False),
+                "duration_ms": event.get("duration_ms", 0),
             }
             # Emit the final result text if present
             if isinstance(result, str) and result.strip():
@@ -174,6 +192,88 @@ class StreamJsonParser:
 
         # Unknown event types — skip silently
         return None
+
+    # ── Verbose format parsers ──
+
+    def _parse_system(self, event: dict) -> list[StreamChunk] | None:
+        """Parse verbose system events (init, etc.)."""
+        subtype = event.get("subtype", "")
+        if subtype == "init":
+            model = event.get("model", "unknown")
+            version = event.get("claude_code_version", "")
+            tools = event.get("tools", [])
+            session_id = event.get("session_id", "")
+            self.result_meta["session_id"] = session_id
+            info = f"Claude Code v{version} ({model})" if version else f"Claude Code ({model})"
+            if tools:
+                info += f" — {len(tools)} tools"
+            return [StreamChunk(text=f"{info}\n", stream="stdout")]
+        return None
+
+    def _parse_assistant(self, event: dict) -> list[StreamChunk] | None:
+        """Parse verbose assistant message events.
+
+        Contains the full message with content blocks (text + tool_use).
+        """
+        message = event.get("message", {})
+        content = message.get("content", [])
+        if not isinstance(content, list):
+            return None
+
+        chunks: list[StreamChunk] = []
+        for block in content:
+            block_type = block.get("type", "")
+            if block_type == "text":
+                text = block.get("text", "")
+                if text:
+                    chunks.append(StreamChunk(text=text + "\n", stream="stdout"))
+            elif block_type == "tool_use":
+                tool_name = block.get("name", "unknown")
+                label = self._tool_label(tool_name)
+                tool_input = block.get("input", {})
+                # Show command for Bash, file path for Read/Write/Edit
+                detail = ""
+                if tool_name == "Bash":
+                    cmd = tool_input.get("command", "")
+                    if cmd:
+                        detail = f" {cmd[:120]}"
+                elif tool_name in ("Read", "Write", "Edit", "Glob", "Grep"):
+                    path = tool_input.get("file_path", tool_input.get("path", tool_input.get("pattern", "")))
+                    if path:
+                        detail = f" {path}"
+                chunks.append(StreamChunk(text=f"\n{label}{detail}\n", stream="stdout"))
+
+        return chunks or None
+
+    def _parse_user(self, event: dict) -> list[StreamChunk] | None:
+        """Parse verbose user message events (tool results)."""
+        message = event.get("message", {})
+        content = message.get("content", [])
+        if not isinstance(content, list):
+            return None
+
+        chunks: list[StreamChunk] = []
+        for block in content:
+            block_type = block.get("type", "")
+            if block_type == "tool_result":
+                result_content = block.get("content", "")
+                if isinstance(result_content, str) and result_content:
+                    preview = result_content[:300]
+                    if len(result_content) > 300:
+                        preview += f"... ({len(result_content)} chars)"
+                    chunks.append(StreamChunk(text=f"  {preview}\n", stream="stdout"))
+                elif isinstance(result_content, list):
+                    # Content can be a list of {type: text, text: ...} blocks
+                    for sub in result_content:
+                        if isinstance(sub, dict) and sub.get("type") == "text":
+                            text = sub.get("text", "")
+                            if text:
+                                preview = text[:300]
+                                if len(text) > 300:
+                                    preview += f"... ({len(text)} chars)"
+                                chunks.append(StreamChunk(text=f"  {preview}\n", stream="stdout"))
+
+        return chunks or None
 
     def _flush_text(self) -> list[StreamChunk]:
         """Flush accumulated text buffer."""

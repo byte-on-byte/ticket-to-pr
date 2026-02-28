@@ -232,6 +232,17 @@ class AgentLaunchStage(PipelineStage):
                     db_creds = await CredentialReader.get_credentials(backend_id, ctx.tenant_id, db_session)
                     if db_creds:
                         credentials = db_creds
+
+                    # Auto-refresh OAuth tokens if expired
+                    if credentials.get("authMethod") == "oauth":
+                        try:
+                            from src.services.token_refresher import refresh_oauth_tokens
+                            credentials = await refresh_oauth_tokens(
+                                backend_id, ctx.tenant_id, db_session,
+                            )
+                            await db_session.commit()
+                        except Exception as e:
+                            log.warning("OAuth token refresh failed, using existing tokens", error=str(e))
             except Exception as e:
                 log.warning("Per-tenant credential resolution failed, using global fallback", error=str(e))
 

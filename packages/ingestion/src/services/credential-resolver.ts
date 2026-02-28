@@ -169,10 +169,20 @@ export class CredentialResolver {
         return this.pickDefined({
           apiKey: this.config.CODEX_API_KEY ?? this.config.OPENAI_API_KEY,
         });
-      case "claude_code":
+      case "claude_code": {
+        // OAuth takes priority over API key
+        if (this.config.CLAUDE_CODE_OAUTH_TOKEN) {
+          return this.pickDefined({
+            authMethod: "oauth",
+            accessToken: this.config.CLAUDE_CODE_OAUTH_TOKEN,
+            refreshToken: this.config.CLAUDE_CODE_OAUTH_REFRESH_TOKEN,
+            expiresAt: this.config.CLAUDE_CODE_OAUTH_EXPIRES_AT,
+          });
+        }
         return this.pickDefined({
           apiKey: this.config.ANTHROPIC_API_KEY_AGENT ?? this.config.ANTHROPIC_API_KEY,
         });
+      }
       case "opencode":
         return this.pickDefined({
           apiKey: this.config.OPENCODE_API_KEY,

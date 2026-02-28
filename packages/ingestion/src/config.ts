@@ -52,6 +52,11 @@ const configSchema = z.object({
   ANTHROPIC_API_KEY_AGENT: z.string().optional(), // For Claude Code agent (separate from general ANTHROPIC_API_KEY)
   OPENCODE_API_KEY: z.string().optional(),
 
+  // Claude Code OAuth (Pro/Max subscription auth)
+  CLAUDE_CODE_OAUTH_TOKEN: z.string().optional(),
+  CLAUDE_CODE_OAUTH_REFRESH_TOKEN: z.string().optional(),
+  CLAUDE_CODE_OAUTH_EXPIRES_AT: z.string().optional(),
+
   // Admin / Integration Onboarding
   ENCRYPTION_KEY: z.string().optional(), // 64-char hex string for AES-256-GCM
   ADMIN_API_KEY: z.string().optional(),

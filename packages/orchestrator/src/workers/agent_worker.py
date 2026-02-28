@@ -951,9 +951,12 @@ _CLI_CHECK_COMMANDS = {
 }
 
 
-async def _ensure_node_version_manager(environment, log) -> None:
+async def _ensure_node_version_manager(environment, log, backend_id: str = "") -> None:
     """Detect fnm/nvm on the remote machine and add to .env.agent for a modern Node."""
     env_agent = f"{environment.working_dir}/.env.agent"
+
+    # Claude Code requires Node >= 18; other backends need >= 16
+    min_node = 18 if backend_id in ("claude", "claude_code") else 16
 
     # Skip if already configured
     check = await environment.run_command(
@@ -961,15 +964,22 @@ async def _ensure_node_version_manager(environment, log) -> None:
         timeout=10,
     )
     if check.stdout.strip() == "yes":
-        return
+        # Even if configured, verify the Node version meets our minimum
+        ver = await environment.run_command(
+            f'source {env_agent} 2>/dev/null; node -e "process.exit(parseInt(process.version.slice(1)) < {min_node} ? 1 : 0)" 2>/dev/null',
+            timeout=10,
+        )
+        if ver.exit_code == 0:
+            return
+        log.warning("fnm/nvm configured but Node version too old, reconfiguring", min_node=min_node)
 
-    # Check system Node version — only intervene if too old (< 16)
+    # Check system Node version
     ver = await environment.run_command(
-        "node -e \"process.exit(parseInt(process.version.slice(1)) < 16 ? 1 : 0)\" 2>/dev/null",
+        f"node -e \"process.exit(parseInt(process.version.slice(1)) < {min_node} ? 1 : 0)\" 2>/dev/null",
         timeout=10,
     )
     if ver.exit_code == 0:
-        return  # Node is already >= 16
+        return  # Node already meets minimum
 
     # Try fnm
     fnm_check = await environment.run_command(
@@ -977,16 +987,33 @@ async def _ensure_node_version_manager(environment, log) -> None:
         timeout=10,
     )
     if fnm_check.stdout.strip() == "found":
-        log.info("Detected fnm, adding to .env.agent")
+        log.info("Detected fnm, adding to .env.agent", min_node=min_node)
+        # Use fnm use <min_node> to select the right version
         await environment.run_command(
             f"""cat >> {env_agent} << 'ENVEOF'
 # fnm node version manager
 export FNM_PATH="$HOME/.local/share/fnm"
 export PATH="$FNM_PATH:$PATH"
 eval "$(fnm env)"
+fnm use {min_node} --silent-if-unchanged 2>/dev/null || true
 ENVEOF""",
             timeout=10,
         )
+        # Verify the selected Node actually works (GLIBC compatibility)
+        glibc_check = await environment.run_command(
+            f'source {env_agent} 2>/dev/null; node -e "console.log(process.version)" 2>&1',
+            timeout=10,
+        )
+        if "GLIBC" in glibc_check.stdout or "GLIBC" in glibc_check.stderr:
+            log.error(
+                "Node requires newer GLIBC than available on this system",
+                min_node=min_node,
+                output=(glibc_check.stderr or glibc_check.stdout)[:300],
+            )
+            raise RuntimeError(
+                f"Node {min_node}+ requires a newer GLIBC version than available on this system. "
+                f"Upgrade the OS or use a different environment backend."
+            )
         return
 
     # Try nvm
@@ -995,18 +1022,19 @@ ENVEOF""",
         timeout=10,
     )
     if nvm_check.stdout.strip() == "found":
-        log.info("Detected nvm, adding to .env.agent")
+        log.info("Detected nvm, adding to .env.agent", min_node=min_node)
         await environment.run_command(
             f"""cat >> {env_agent} << 'ENVEOF'
 # nvm node version manager
 export NVM_DIR="$HOME/.nvm"
 [ -s "$NVM_DIR/nvm.sh" ] && source "$NVM_DIR/nvm.sh"
+nvm use {min_node} 2>/dev/null || true
 ENVEOF""",
             timeout=10,
         )
         return
 
-    log.warning("No node version manager found and system Node is too old")
+    log.warning("No node version manager found and system Node is too old", min_node=min_node)
 
 
 async def _ensure_agent_cli(environment, backend_id: str, log) -> None:
@@ -1019,7 +1047,7 @@ async def _ensure_agent_cli(environment, backend_id: str, log) -> None:
         return
 
     # Ensure modern Node is available before checking/installing CLIs
-    await _ensure_node_version_manager(environment, log)
+    await _ensure_node_version_manager(environment, log, backend_id=backend_id)
 
     result = await environment.run_command(check_cmd, timeout=10)
     if result.exit_code == 0:
