@@ -1,3 +1,5 @@
+Becky
+
 # ticket-to-pr
 
 An autonomous pipeline that turns support tickets into draft pull requests. Plug in a ticket source (Zendesk, Google Chat), point it at your GitHub repos, and let AI triage, write code, validate, and open a PR — all without human intervention.
