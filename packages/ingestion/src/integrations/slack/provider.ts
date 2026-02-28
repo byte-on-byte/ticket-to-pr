@@ -4,9 +4,11 @@ import type {
   IntegrationProvider,
   IntegrationManifest,
   HealthCheckResult,
+  AutomationResult,
 } from "../types.js";
 import type { Config } from "../../config.js";
 import type { CredentialResolver } from "../../services/credential-resolver.js";
+import type { TenantResolver } from "../../services/tenant-resolver.js";
 import { SlackClient } from "../../sources/slack/client.js";
 import { logger } from "../../shared/logger.js";
 
@@ -39,6 +41,7 @@ export class SlackProvider implements IntegrationProvider {
   };
 
   private credentialResolver: CredentialResolver | null = null;
+  private tenantResolver: TenantResolver | null = null;
 
   constructor(
     private config: Config,
@@ -47,6 +50,10 @@ export class SlackProvider implements IntegrationProvider {
 
   setCredentialResolver(resolver: CredentialResolver): void {
     this.credentialResolver = resolver;
+  }
+
+  setTenantResolver(resolver: TenantResolver): void {
+    this.tenantResolver = resolver;
   }
 
   async initialize(_credentials: Record<string, string>): Promise<void> {
@@ -133,6 +140,56 @@ export class SlackProvider implements IntegrationProvider {
       return {
         valid: false,
         error: `Failed to verify bot token: ${err instanceof Error ? err.message : "unknown error"}`,
+      };
+    }
+  }
+
+  async performSetupAutomation(
+    tenantId: string,
+    credentials: Record<string, string>,
+    baseUrl: string,
+  ): Promise<AutomationResult> {
+    const botToken = credentials.botToken;
+    if (!botToken) {
+      return { success: false, message: "Missing bot token — cannot create source connection" };
+    }
+
+    try {
+      const client = new SlackClient(botToken);
+      const result = await client.authTest();
+      if (!result.ok || !result.teamId) {
+        return {
+          success: false,
+          message: `Slack auth.test failed: ${result.error ?? "missing team_id"}`,
+        };
+      }
+
+      // Create source connection so incoming webhooks resolve to this tenant
+      if (this.tenantResolver) {
+        await this.tenantResolver.resolve("slack", result.teamId, {
+          explicitTenantId: tenantId,
+          metadata: { slack_team: result.teamId },
+        });
+        logger.info(
+          { tenantId, teamId: result.teamId, team: result.team },
+          "Slack source connection created via admin API",
+        );
+      } else {
+        logger.warn("TenantResolver not set on SlackProvider — skipping source connection creation");
+      }
+
+      return {
+        success: true,
+        message: `Linked Slack workspace "${result.team ?? result.teamId}" to tenant "${tenantId}"`,
+        manualSteps: [
+          "Configure Event Subscriptions in your Slack App settings: https://api.slack.com/apps",
+          `Set the Request URL to: ${baseUrl}/webhooks/slack`,
+        ],
+      };
+    } catch (err) {
+      return {
+        success: false,
+        message: `Failed to create source connection: ${err instanceof Error ? err.message : "unknown error"}`,
       };
     }
   }

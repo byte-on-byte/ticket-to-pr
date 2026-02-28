@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
+import { eq } from "drizzle-orm";
 import type {
   IntegrationProvider,
   IntegrationManifest,
@@ -9,6 +10,8 @@ import type {
 } from "../types.js";
 import type { Config } from "../../config.js";
 import type { CredentialResolver } from "../../services/credential-resolver.js";
+import type { TenantResolver } from "../../services/tenant-resolver.js";
+import { tenants } from "../../db/schema.js";
 import { logger, type Logger } from "../../shared/logger.js";
 
 export class GChatProvider implements IntegrationProvider {
@@ -47,6 +50,7 @@ export class GChatProvider implements IntegrationProvider {
   };
 
   private credentialResolver: CredentialResolver | null = null;
+  private tenantResolver: TenantResolver | null = null;
 
   constructor(
     private config: Config,
@@ -55,6 +59,10 @@ export class GChatProvider implements IntegrationProvider {
 
   setCredentialResolver(resolver: CredentialResolver): void {
     this.credentialResolver = resolver;
+  }
+
+  setTenantResolver(resolver: TenantResolver): void {
+    this.tenantResolver = resolver;
   }
 
   async initialize(_credentials: Record<string, string>): Promise<void> {
@@ -70,7 +78,7 @@ export class GChatProvider implements IntegrationProvider {
         serviceAccountKey?: string;
       };
 
-      const tenantId = body?.tenantId ?? "default";
+      const tenantId = body?.tenantId ?? await this.getDefaultTenantId();
       const keyJson = body?.serviceAccountKey;
 
       if (!keyJson) {
@@ -131,7 +139,7 @@ export class GChatProvider implements IntegrationProvider {
       const log = logger.child({ integration: "gchat", flow: "oauth-exchange" });
 
       const code = body?.code;
-      const tenantId = body?.tenantId ?? "default";
+      const tenantId = body?.tenantId ?? await this.getDefaultTenantId();
       const gcpProjectId = body?.gcpProjectId;
 
       if (!code) {
@@ -236,7 +244,7 @@ export class GChatProvider implements IntegrationProvider {
     // POST /api/admin/integrations/gchat/gcp-setup — automate GCP setup using OAuth token
     app.post("/api/admin/integrations/gchat/gcp-setup", async (request, reply) => {
       const body = request.body as { tenantId?: string; gcpProjectId?: string };
-      const tenantId = body?.tenantId ?? "default";
+      const tenantId = body?.tenantId ?? await this.getDefaultTenantId();
       const gcpProjectId = body?.gcpProjectId;
       const log = logger.child({ integration: "gchat", flow: "gcp-setup" });
 
@@ -328,22 +336,33 @@ export class GChatProvider implements IntegrationProvider {
 
     const saData = (await saResponse.json()) as { email: string; uniqueId: string };
 
-    // Step 3: Generate key
+    // Step 3: Generate key (retry with backoff — SA creation can take a few seconds to propagate)
     log.info({ saEmail: saData.email }, "Generating service account key");
-    const keyResponse = await fetch(
-      `https://iam.googleapis.com/v1/projects/${projectId}/serviceAccounts/${saData.email}/keys`,
-      {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ keyAlgorithm: "KEY_ALG_RSA_2048" }),
-      },
-    );
+    let keyResponse: Response | null = null;
+    let lastError = "";
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (attempt > 0) {
+        const delay = attempt * 2000;
+        log.info({ attempt, delay }, "Retrying key generation after delay");
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+      keyResponse = await fetch(
+        `https://iam.googleapis.com/v1/projects/${projectId}/serviceAccounts/${saData.email}/keys`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ keyAlgorithm: "KEY_ALG_RSA_2048" }),
+        },
+      );
+      if (keyResponse.ok) break;
+      lastError = await keyResponse.text();
+      if (keyResponse.status !== 404) break; // Only retry on 404 (propagation delay)
+    }
 
-    if (!keyResponse.ok) {
-      const body = await keyResponse.text();
+    if (!keyResponse || !keyResponse.ok) {
       return {
         success: false,
-        message: `Failed to generate service account key: ${keyResponse.status} — ${body}`,
+        message: `Failed to generate service account key: ${keyResponse?.status} — ${lastError}`,
       };
     }
 
@@ -459,5 +478,20 @@ export class GChatProvider implements IntegrationProvider {
     if (this.credentialResolver) {
       await this.credentialResolver.delete("gchat", tenantId);
     }
+  }
+
+  /** Look up the first active tenant (the GitHub org) instead of falling back to "default". */
+  private async getDefaultTenantId(): Promise<string> {
+    try {
+      const [first] = await this.db
+        .select({ tenantId: tenants.tenantId })
+        .from(tenants)
+        .where(eq(tenants.status, "active"))
+        .limit(1);
+      if (first) return first.tenantId;
+    } catch {
+      // Table might not exist yet
+    }
+    return "default";
   }
 }

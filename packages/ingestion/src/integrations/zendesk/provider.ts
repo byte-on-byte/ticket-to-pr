@@ -9,6 +9,7 @@ import type {
 } from "../types.js";
 import type { Config } from "../../config.js";
 import type { CredentialResolver } from "../../services/credential-resolver.js";
+import type { TenantResolver } from "../../services/tenant-resolver.js";
 import { setupSessions } from "../../db/schema.js";
 import { logger } from "../../shared/logger.js";
 
@@ -63,6 +64,7 @@ export class ZendeskProvider implements IntegrationProvider {
   };
 
   private credentialResolver: CredentialResolver | null = null;
+  private tenantResolver: TenantResolver | null = null;
 
   constructor(
     private config: Config,
@@ -71,6 +73,10 @@ export class ZendeskProvider implements IntegrationProvider {
 
   setCredentialResolver(resolver: CredentialResolver): void {
     this.credentialResolver = resolver;
+  }
+
+  setTenantResolver(resolver: TenantResolver): void {
+    this.tenantResolver = resolver;
   }
 
   async initialize(_credentials: Record<string, string>): Promise<void> {
@@ -194,6 +200,14 @@ export class ZendeskProvider implements IntegrationProvider {
           await this.credentialResolver.store("zendesk", session.tenantId, credentials);
         }
 
+        // Create source connection so incoming webhooks resolve to this tenant
+        if (this.tenantResolver) {
+          await this.tenantResolver.resolve("zendesk", subdomain, {
+            explicitTenantId: session.tenantId,
+            metadata: { zendesk_subdomain: subdomain },
+          });
+        }
+
         log.info({ tenantId: session.tenantId, subdomain }, "Zendesk OAuth completed");
         return reply.redirect(`/admin/?setup=zendesk&status=success`);
       } catch (err) {
@@ -268,11 +282,12 @@ export class ZendeskProvider implements IntegrationProvider {
       return { success: false, message: "Missing authentication credentials" };
     }
 
-    const webhookUrl = `${baseUrl}/webhooks/zendesk`;
-    const webhookSecret = randomBytes(32).toString("hex");
+    // Generate a URL-based auth token (works on all Zendesk plans, unlike HMAC signing)
+    const webhookToken = randomBytes(32).toString("hex");
+    const webhookUrl = `${baseUrl}/webhooks/zendesk?token=${webhookToken}`;
 
     try {
-      // Create webhook
+      // Create webhook (request signing too — may be ignored on non-Enterprise plans)
       const webhookResponse = await fetch(
         `https://${subdomain}.zendesk.com/api/v2/webhooks`,
         {
@@ -288,7 +303,7 @@ export class ZendeskProvider implements IntegrationProvider {
               http_method: "POST",
               request_format: "json",
               status: "active",
-              signing_key: { algorithm: "SHA256", secret: webhookSecret },
+              signing_key: { algorithm: "SHA256" },
             },
           }),
         },
@@ -304,6 +319,26 @@ export class ZendeskProvider implements IntegrationProvider {
         webhook: { id: string };
       };
       const webhookId = webhookData.webhook.id;
+
+      // Try to fetch the HMAC signing key (only works on plans that support signing)
+      let webhookSecret: string | undefined;
+      const signingKeyResponse = await fetch(
+        `https://${subdomain}.zendesk.com/api/v2/webhooks/${webhookId}/signing_key`,
+        { headers: { Authorization: authHeader } },
+      );
+
+      if (signingKeyResponse.ok) {
+        const signingKeyData = (await signingKeyResponse.json()) as {
+          signing_key: { secret: string };
+        };
+        webhookSecret = signingKeyData.signing_key.secret;
+        log.info({ webhookId }, "Retrieved HMAC signing key from Zendesk");
+      } else {
+        log.info(
+          { status: signingKeyResponse.status },
+          "Zendesk HMAC signing not available (plan-dependent). Using URL-based token auth.",
+        );
+      }
 
       // Create trigger that sends ticket data to webhook.
       // Payload must match the zendeskWebhookSchema in sources/zendesk/mapper.ts.
@@ -363,20 +398,49 @@ export class ZendeskProvider implements IntegrationProvider {
       if (!triggerResponse.ok) {
         const body = await triggerResponse.text();
         log.warn({ status: triggerResponse.status, body }, "Failed to create Zendesk trigger");
+
+        // Still create source connection even if trigger failed
+        if (this.tenantResolver) {
+          await this.tenantResolver.resolve("zendesk", subdomain, {
+            explicitTenantId: tenantId,
+            metadata: { zendesk_subdomain: subdomain },
+          });
+        }
+
         return {
           success: true,
           message: "Webhook created but trigger creation failed. Create trigger manually.",
-          credentials: { webhookSecret, webhookId },
+          credentials: {
+            webhookToken,
+            ...(webhookSecret ? { webhookSecret } : {}),
+            webhookId,
+          },
           manualSteps: ["Create a trigger in Zendesk to send new tickets to the webhook"],
         };
       }
 
       log.info({ webhookId, tenantId }, "Zendesk webhook and trigger created");
 
+      // Create source connection so incoming webhooks resolve to this tenant
+      if (this.tenantResolver) {
+        await this.tenantResolver.resolve("zendesk", subdomain, {
+          explicitTenantId: tenantId,
+          metadata: { zendesk_subdomain: subdomain },
+        });
+        log.info(
+          { tenantId, subdomain },
+          "Zendesk source connection created via admin setup",
+        );
+      }
+
       return {
         success: true,
         message: "Webhook and trigger created successfully",
-        credentials: { webhookSecret, webhookId },
+        credentials: {
+          webhookToken,
+          ...(webhookSecret ? { webhookSecret } : {}),
+          webhookId,
+        },
       };
     } catch (err) {
       log.error({ error: err }, "Zendesk setup automation failed");

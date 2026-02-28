@@ -13,18 +13,49 @@ import { GChatClient, type GChatThreadMessage } from "./client.js";
 import { describeImage } from "./image-describer.js";
 import { detectFollowUp } from "../../services/follow-up-detector.js";
 import type { TenantResolver } from "../../services/tenant-resolver.js";
+import type { CredentialResolver } from "../../services/credential-resolver.js";
 
 export class GChatSource implements TicketSource {
   readonly sourceType = "gchat" as const;
   private client: GChatClient;
+  private credentialResolver: CredentialResolver | null;
 
   constructor(
     private config: Config,
     private db: NodePgDatabase<any>,
     private queue: Queue,
     private tenantResolver: TenantResolver,
+    credentialResolver?: CredentialResolver,
   ) {
     this.client = new GChatClient(config);
+    this.credentialResolver = credentialResolver ?? null;
+  }
+
+  /**
+   * Resolve the webhook token — from env var first, then from DB credentials.
+   */
+  private async resolveWebhookToken(): Promise<string | null> {
+    if (this.config.GCHAT_WEBHOOK_TOKEN) {
+      return this.config.GCHAT_WEBHOOK_TOKEN;
+    }
+    if (!this.credentialResolver) return null;
+
+    // Try to resolve from DB — look up the first active tenant
+    let tenantId = this.config.GCHAT_TENANT_ID;
+    if (!tenantId) {
+      const { tenants: tenantsTable } = await import("../../db/schema.js");
+      const { eq } = await import("drizzle-orm");
+      const [first] = await this.db
+        .select({ tenantId: tenantsTable.tenantId })
+        .from(tenantsTable)
+        .where(eq(tenantsTable.status, "active"))
+        .limit(1);
+      if (!first) return null;
+      tenantId = first.tenantId;
+    }
+
+    const creds = await this.credentialResolver.resolve("gchat", tenantId);
+    return creds.webhookToken || null;
   }
 
   registerRoutes(app: FastifyInstance): void {
@@ -34,7 +65,13 @@ export class GChatSource implements TicketSource {
         (request.query as Record<string, string>)?.token ??
         this.extractBearerToken(request.headers.authorization);
 
-      if (authToken !== this.config.GCHAT_WEBHOOK_TOKEN) {
+      const expectedToken = await this.resolveWebhookToken();
+      if (!expectedToken) {
+        logger.error("No GChat webhook token configured (env or DB)");
+        throw new WebhookVerificationError("Webhook token not configured");
+      }
+
+      if (authToken !== expectedToken) {
         throw new WebhookVerificationError("Invalid GChat webhook token");
       }
 
@@ -50,21 +87,36 @@ export class GChatSource implements TicketSource {
 
       const event = parsed.data;
 
-      // Handle ADDED_TO_SPACE — just acknowledge
+      // Resolve the effective tenant ID — prefer env var, fall back to first active tenant
+      const effectiveTenantId = this.config.GCHAT_TENANT_ID ?? await this.getDefaultTenantId();
+
+      // Extract space identifier for tenant resolution
+      const sourceIdentifier =
+        event.chat?.messagePayload?.space?.name ??
+        event.space?.name ??
+        event.message?.space?.name ??
+        "default";
+
+      // Handle ADDED_TO_SPACE — create source connection and acknowledge
       if (isAddedToSpace(event)) {
+        if (effectiveTenantId) {
+          await this.tenantResolver.resolve("gchat", sourceIdentifier, {
+            explicitTenantId: effectiveTenantId,
+            metadata: { gchat_space: sourceIdentifier },
+          });
+          logger.info(
+            { tenantId: effectiveTenantId, space: sourceIdentifier },
+            "GChat source connection created on ADDED_TO_SPACE",
+          );
+        }
         return reply
           .status(200)
           .send({ text: "Thanks for adding me! I'll process support tickets posted here." });
       }
 
       // Resolve tenant via TenantResolver
-      const sourceIdentifier =
-        event.chat?.messagePayload?.space?.name ??
-        event.space?.name ??
-        event.message?.space?.name ??
-        "default";
       const resolved = await this.tenantResolver.resolve("gchat", sourceIdentifier, {
-        explicitTenantId: this.config.GCHAT_TENANT_ID,
+        explicitTenantId: effectiveTenantId,
         metadata: { gchat_space: sourceIdentifier },
       });
 
@@ -303,6 +355,22 @@ export class GChatSource implements TicketSource {
     }
 
     return enriched;
+  }
+
+  /** Look up the first active tenant when GCHAT_TENANT_ID env var isn't set. */
+  private async getDefaultTenantId(): Promise<string | undefined> {
+    try {
+      const { tenants: tenantsTable } = await import("../../db/schema.js");
+      const { eq } = await import("drizzle-orm");
+      const [first] = await this.db
+        .select({ tenantId: tenantsTable.tenantId })
+        .from(tenantsTable)
+        .where(eq(tenantsTable.status, "active"))
+        .limit(1);
+      return first?.tenantId;
+    } catch {
+      return undefined;
+    }
   }
 
   private extractBearerToken(header?: string): string | undefined {

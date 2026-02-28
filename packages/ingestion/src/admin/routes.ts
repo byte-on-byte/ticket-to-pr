@@ -41,6 +41,13 @@ export function registerAdminRoutes(
   // Legacy fallback for callers that don't pass tenantId
   const defaultTenantId = "default";
 
+  // GET /api/admin/config — public config for the admin UI
+  app.get("/api/admin/config", async () => {
+    return {
+      serviceBaseUrl: config.SERVICE_BASE_URL ?? `http://localhost:${config.PORT}`,
+    };
+  });
+
   // GET /api/admin/integrations — list all integrations with status
   app.get("/api/admin/integrations", async (request) => {
     const tenantId =
@@ -571,19 +578,27 @@ export function registerAdminRoutes(
   // --- Agent Sessions ---
 
   // GET /api/admin/sessions — list recent agent sessions
+  // When tenantId is provided, filter by tenant; otherwise show all tenants.
   app.get("/api/admin/sessions", async (request) => {
     const query = request.query as Record<string, string>;
-    const tenantId = query?.tenantId ?? await getDefaultTenantId();
+    const tenantId = query?.tenantId;
     const limit = Math.min(parseInt(query?.limit ?? "50", 10), 100);
     const offset = parseInt(query?.offset ?? "0", 10);
 
-    const sessions = await db
+    const baseQuery = db
       .select()
-      .from(agentSessions)
-      .where(eq(agentSessions.tenantId, tenantId))
-      .orderBy(desc(agentSessions.createdAt))
-      .limit(limit)
-      .offset(offset);
+      .from(agentSessions);
+
+    const sessions = tenantId
+      ? await baseQuery
+          .where(eq(agentSessions.tenantId, tenantId))
+          .orderBy(desc(agentSessions.createdAt))
+          .limit(limit)
+          .offset(offset)
+      : await baseQuery
+          .orderBy(desc(agentSessions.createdAt))
+          .limit(limit)
+          .offset(offset);
 
     return sessions;
   });

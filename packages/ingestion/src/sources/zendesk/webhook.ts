@@ -13,42 +13,114 @@ import { zendeskWebhookSchema, mapZendeskToNormalized } from "./mapper.js";
 import { ZendeskClient } from "./client.js";
 import { detectFollowUp } from "../../services/follow-up-detector.js";
 import type { TenantResolver } from "../../services/tenant-resolver.js";
+import type { CredentialResolver } from "../../services/credential-resolver.js";
 
 export class ZendeskSource implements TicketSource {
   readonly sourceType = "zendesk" as const;
   private client: ZendeskClient;
+  private credentialResolver: CredentialResolver | null;
 
   constructor(
     private config: Config,
     private db: NodePgDatabase<any>,
     private queue: Queue,
     private tenantResolver: TenantResolver,
+    credentialResolver?: CredentialResolver,
   ) {
     this.client = new ZendeskClient(config);
+    this.credentialResolver = credentialResolver ?? null;
+  }
+
+  /**
+   * Resolve all Zendesk webhook credentials (token + signing secret).
+   */
+  private async resolveWebhookCredentials(): Promise<{
+    webhookToken: string | null;
+    webhookSecret: string | null;
+  }> {
+    if (!this.credentialResolver) {
+      return {
+        webhookToken: null,
+        webhookSecret: this.config.ZENDESK_WEBHOOK_SECRET || null,
+      };
+    }
+
+    let tenantId = this.config.ZENDESK_TENANT_ID;
+    if (!tenantId) {
+      const { tenants: tenantsTable } = await import("../../db/schema.js");
+      const [first] = await this.db
+        .select({ tenantId: tenantsTable.tenantId })
+        .from(tenantsTable)
+        .where(eq(tenantsTable.status, "active"))
+        .limit(1);
+      if (!first) {
+        return {
+          webhookToken: null,
+          webhookSecret: this.config.ZENDESK_WEBHOOK_SECRET || null,
+        };
+      }
+      tenantId = first.tenantId;
+    }
+
+    const creds = await this.credentialResolver.resolve("zendesk", tenantId);
+    return {
+      webhookToken: creds.webhookToken || null,
+      webhookSecret: creds.webhookSecret || this.config.ZENDESK_WEBHOOK_SECRET || null,
+    };
   }
 
   registerRoutes(app: FastifyInstance): void {
     app.post("/webhooks/zendesk", async (request, reply) => {
-      // Verify HMAC signature
-      const signature = request.headers["x-zendesk-webhook-signature"] as
-        | string
-        | undefined;
-      const timestamp = request.headers[
-        "x-zendesk-webhook-signature-timestamp"
-      ] as string | undefined;
+      const { webhookToken, webhookSecret } = await this.resolveWebhookCredentials();
 
-      if (!signature || !timestamp) {
-        throw new WebhookVerificationError("Missing signature headers");
+      // Auth strategy 1: URL-based token (works on all Zendesk plans)
+      const queryToken = (request.query as Record<string, string>)?.token;
+      let authenticated = false;
+
+      if (queryToken && webhookToken) {
+        if (queryToken === webhookToken) {
+          authenticated = true;
+        } else {
+          logger.warn("Zendesk webhook token mismatch");
+          throw new WebhookVerificationError("Invalid webhook token");
+        }
       }
 
-      const rawBody =
-        (request as any).rawBody ??
-        (typeof request.body === "string"
-          ? request.body
-          : JSON.stringify(request.body));
+      // Auth strategy 2: HMAC signature (requires Zendesk signing key — plan-dependent)
+      if (!authenticated) {
+        const signature = request.headers["x-zendesk-webhook-signature"] as
+          | string
+          | undefined;
+        const timestamp = request.headers[
+          "x-zendesk-webhook-signature-timestamp"
+        ] as string | undefined;
 
-      if (!this.verifySignature(signature, timestamp, rawBody)) {
-        throw new WebhookVerificationError("Invalid webhook signature");
+        if (signature && timestamp && webhookSecret) {
+          const rawBody =
+            (request as any).rawBody ??
+            (typeof request.body === "string"
+              ? request.body
+              : JSON.stringify(request.body));
+
+          if (this.verifySignature(signature, timestamp, rawBody, webhookSecret)) {
+            authenticated = true;
+          } else {
+            logger.warn("Zendesk HMAC signature verification failed");
+            throw new WebhookVerificationError("Invalid webhook signature");
+          }
+        }
+      }
+
+      if (!authenticated) {
+        if (!webhookToken && !webhookSecret) {
+          logger.error("No Zendesk webhook auth configured (no token and no signing secret)");
+          throw new WebhookVerificationError("Webhook authentication not configured");
+        }
+        logger.warn(
+          { hasToken: !!webhookToken, hasSecret: !!webhookSecret, hasQueryToken: !!queryToken },
+          "Zendesk webhook request missing authentication",
+        );
+        throw new WebhookVerificationError("Missing webhook authentication");
       }
 
       // Parse and validate payload
@@ -62,10 +134,12 @@ export class ZendeskSource implements TicketSource {
       }
 
       // Resolve tenant via TenantResolver
+      // Prefer env var, fall back to first active tenant to avoid creating spurious tenants
+      const effectiveTenantId = this.config.ZENDESK_TENANT_ID ?? await this.getDefaultTenantId();
       const sourceIdentifier =
         parsed.data.account?.subdomain ?? this.config.ZENDESK_SUBDOMAIN ?? "default";
       const resolved = await this.tenantResolver.resolve("zendesk", sourceIdentifier, {
-        explicitTenantId: this.config.ZENDESK_TENANT_ID,
+        explicitTenantId: effectiveTenantId,
         metadata: { zendesk_subdomain: sourceIdentifier },
       });
       const normalized = mapZendeskToNormalized(parsed.data, resolved.tenantId);
@@ -222,12 +296,28 @@ export class ZendeskSource implements TicketSource {
     }
   }
 
+  /** Look up the first active tenant when ZENDESK_TENANT_ID env var isn't set. */
+  private async getDefaultTenantId(): Promise<string | undefined> {
+    try {
+      const { tenants: tenantsTable } = await import("../../db/schema.js");
+      const { eq } = await import("drizzle-orm");
+      const [first] = await this.db
+        .select({ tenantId: tenantsTable.tenantId })
+        .from(tenantsTable)
+        .where(eq(tenantsTable.status, "active"))
+        .limit(1);
+      return first?.tenantId;
+    } catch {
+      return undefined;
+    }
+  }
+
   private verifySignature(
     signature: string,
     timestamp: string,
     body: string,
+    secret: string,
   ): boolean {
-    const secret = this.config.ZENDESK_WEBHOOK_SECRET!;
     const signBody = timestamp + body;
     const hmac = createHmac("sha256", secret).update(signBody).digest("base64");
 

@@ -9,6 +9,7 @@ document.addEventListener("alpine:init", () => {
     setupMessage: null,
     activeCodingAgent: null,
     activeTab: "sources",
+    serviceBaseUrl: window.location.origin,
 
     setTab(tab) {
       this.activeTab = tab;
@@ -43,6 +44,15 @@ document.addEventListener("alpine:init", () => {
         };
         window.history.replaceState({}, "", "/admin/");
       }
+
+      // Fetch the service base URL from server config (uses SERVICE_BASE_URL env)
+      try {
+        const cfgRes = await fetch("/api/admin/config");
+        if (cfgRes.ok) {
+          const cfg = await cfgRes.json();
+          if (cfg.serviceBaseUrl) this.serviceBaseUrl = cfg.serviceBaseUrl;
+        }
+      } catch { /* fall back to window.location.origin */ }
 
       await this.loadIntegrations();
       await this.loadActiveCodingAgent();
@@ -308,6 +318,10 @@ document.addEventListener("alpine:init", () => {
       return window.location.origin;
     },
 
+    get webhookBaseUrl() {
+      return this.$data?.serviceBaseUrl || window.location.origin;
+    },
+
     get consentScreenUrl() {
       const p = this.gcpProjectId;
       return p
@@ -439,7 +453,7 @@ document.addEventListener("alpine:init", () => {
     copied: null,
 
     openManifestFlow() {
-      const baseUrl = window.location.origin;
+      const baseUrl = this.$data?.serviceBaseUrl || window.location.origin;
       const manifest = {
         display_information: {
           name: this.appName,
@@ -502,7 +516,7 @@ document.addEventListener("alpine:init", () => {
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || data.details || `HTTP ${response.status}`);
         this.success = "Slack connected successfully!";
-        this.webhookUrl = window.location.origin + "/webhooks/slack";
+        this.webhookUrl = (this.$data?.serviceBaseUrl || window.location.origin) + "/webhooks/slack";
       } catch (err) {
         this.error = err.message;
       } finally {

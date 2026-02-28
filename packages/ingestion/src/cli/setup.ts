@@ -458,10 +458,17 @@ async function startIngestionDocker(port: number): Promise<void> {
   const projectRoot = findProjectRoot();
   info(`Starting ingestion server in Docker on port ${port}...`);
 
+  /** Env with Docker credential helper in PATH (macOS Docker Desktop). */
+  const dockerEnv = {
+    ...process.env,
+    PATH: `/Applications/Docker.app/Contents/Resources/bin:${process.env.PATH}`,
+  };
+
   try {
     await execFile("docker", ["compose", "up", "-d", "--build", "ingestion"], {
       cwd: projectRoot,
       timeout: 120_000,
+      env: dockerEnv,
     });
 
     // Wait for the container to start and the port to be available

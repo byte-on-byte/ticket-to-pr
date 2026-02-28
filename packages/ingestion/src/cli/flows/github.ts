@@ -51,25 +51,29 @@ async function runManifestFlow(
   const appName = orgName ? `ticket-to-pr-${orgName}` : undefined;
   const manifest = buildGitHubAppManifest(baseUrl, appName);
 
-  // Start a temporary local HTTP server to capture the callback
-  const { port, credentials: credsPromise, shutdown } = await startCallbackServer(baseUrl);
-  const callbackUrl = `http://localhost:${port}/callback`;
+  // The manifest's redirect_url points to the public baseUrl:
+  //   ${baseUrl}/api/admin/integrations/github/callback
+  // GitHub redirects the browser there after app creation.
+  // The Fastify handler exchanges the code, stores credentials in the DB,
+  // then the CLI polls the DB for those stored credentials.
 
-  // Override the manifest redirect to point to our local server
-  manifest.redirect_url = callbackUrl;
-  manifest.callback_urls = [callbackUrl];
+  // Create a setup session on the running server so the callback handler
+  // can map the state param back to the correct tenantId.
+  const state = await createSetupSession(tenantId);
+
+  // Use org-scoped URL if org name is provided, otherwise personal account.
+  // Include ?state= so GitHub passes it back in the redirect.
+  const createUrl = orgName
+    ? `https://github.com/organizations/${orgName}/settings/apps/new?state=${state}`
+    : `https://github.com/settings/apps/new?state=${state}`;
 
   const manifestJson = JSON.stringify(manifest);
-
-  // Use org-scoped URL if org name is provided, otherwise personal account
-  const createUrl = orgName
-    ? `https://github.com/organizations/${orgName}/settings/apps/new`
-    : `https://github.com/settings/apps/new`;
 
   info(`Opening browser for GitHub App creation...`);
   info(`If the browser doesn't open, visit: ${createUrl}`);
   console.log();
   info(`Manifest will be submitted automatically via the form.`);
+  info(`Callback URL: ${manifest.redirect_url}`);
   console.log();
 
   // Build an HTML page that auto-submits the manifest form
@@ -83,15 +87,21 @@ async function runManifestFlow(
     info(`Could not open browser. Visit: http://localhost:${formPort}`);
   }
 
-  info("Waiting for GitHub callback...");
-  console.log();
+  // Poll the database for credentials stored by the Fastify callback handler.
+  const spin = spinner("Waiting for GitHub callback (via server)...");
 
   try {
-    const credentials = await credsPromise;
-    await shutdown();
+    const credentials = await pollForCredentials(credentialResolver, tenantId, 5 * 60);
+
+    if (!credentials) {
+      spin.fail("Timed out waiting for GitHub callback");
+      info("Make sure you clicked \"Create GitHub App\" on GitHub.");
+      info(`The callback should hit: ${manifest.redirect_url}`);
+      return { configured: false };
+    }
 
     // Validate the credentials
-    const spin = spinner("Validating GitHub App credentials...");
+    spin.text = "Validating GitHub App credentials...";
     const validation = await provider.validateCredentials(credentials);
     if (!validation.valid) {
       spin.fail(`Validation failed: ${validation.error}`);
@@ -99,19 +109,13 @@ async function runManifestFlow(
     }
     spin.succeed("Credentials validated");
 
-    // Store credentials
-    const storeSpin = spinner("Storing credentials...");
-    await credentialResolver.store("github", tenantId, credentials);
-    storeSpin.succeed("Credentials stored encrypted in database");
-
     const appId = credentials.appId;
     const appSlug = credentials.appSlug;
     success(`GitHub App created — App ID: ${appId}, slug: ${appSlug}`);
 
     return { configured: true, appId, appSlug };
   } catch (err) {
-    await shutdown();
-    error(`GitHub manifest flow failed: ${err instanceof Error ? err.message : "Unknown error"}`);
+    spin.fail(`GitHub manifest flow failed: ${err instanceof Error ? err.message : "Unknown error"}`);
     return { configured: false };
   }
 }
@@ -183,109 +187,41 @@ async function runManualFlow(
   return { configured: true, appId };
 }
 
-// --- Helper: Temporary HTTP server for manifest callback ---
+// --- Helper: Create a setup session via the running ingestion server ---
 
-interface CallbackServer {
-  port: number;
-  credentials: Promise<Record<string, string>>;
-  shutdown: () => Promise<void>;
+async function createSetupSession(tenantId: string): Promise<string> {
+  const port = process.env.PORT || "3000";
+  const res = await fetch(
+    `http://localhost:${port}/api/admin/integrations/github/manifest?tenantId=${encodeURIComponent(tenantId)}`,
+    { method: "POST" },
+  );
+  if (!res.ok) {
+    throw new Error(`Failed to create setup session: ${res.status} ${await res.text()}`);
+  }
+  const data = (await res.json()) as { state: string };
+  return data.state;
 }
 
-function startCallbackServer(baseUrl: string): Promise<CallbackServer> {
-  return new Promise((resolve, reject) => {
-    let resolveCredentials: (creds: Record<string, string>) => void;
-    let rejectCredentials: (err: Error) => void;
+// --- Helper: Poll DB for credentials stored by the Fastify callback handler ---
 
-    const credentialsPromise = new Promise<Record<string, string>>((res, rej) => {
-      resolveCredentials = res;
-      rejectCredentials = rej;
-    });
-
-    // Timeout after 5 minutes
-    const timeout = setTimeout(() => {
-      rejectCredentials(new Error("Timed out waiting for GitHub callback"));
-      server.close();
-    }, 5 * 60 * 1000);
-
-    const server = createServer(async (req, res) => {
-      const url = new URL(req.url ?? "/", `http://localhost`);
-
-      if (url.pathname === "/callback") {
-        const code = url.searchParams.get("code");
-        if (!code) {
-          res.writeHead(400, { "Content-Type": "text/html" });
-          res.end("<h1>Missing code parameter</h1>");
-          return;
-        }
-
-        try {
-          // Exchange code for app credentials
-          const response = await fetch(
-            `https://api.github.com/app-manifests/${code}/conversions`,
-            {
-              method: "POST",
-              headers: {
-                Accept: "application/vnd.github+json",
-                "User-Agent": "ticket-to-pr-cli",
-              },
-            },
-          );
-
-          if (!response.ok) {
-            const body = await response.text();
-            throw new Error(`GitHub API returned ${response.status}: ${body}`);
-          }
-
-          const appData = (await response.json()) as {
-            id: number;
-            slug: string;
-            pem: string;
-            webhook_secret: string;
-            client_id: string;
-            client_secret: string;
-            owner: { login: string };
-          };
-
-          const credentials: Record<string, string> = {
-            appId: String(appData.id),
-            appSlug: appData.slug,
-            privateKey: appData.pem,
-            webhookSecret: appData.webhook_secret,
-            clientId: appData.client_id,
-            clientSecret: appData.client_secret,
-            ownerLogin: appData.owner.login,
-          };
-
-          clearTimeout(timeout);
-          resolveCredentials(credentials);
-
-          res.writeHead(200, { "Content-Type": "text/html" });
-          res.end(
-            `<h1>GitHub App Created!</h1>` +
-            `<p>App ID: ${appData.id}, slug: ${appData.slug}</p>` +
-            `<p>You can close this window and return to the terminal.</p>`,
-          );
-        } catch (err) {
-          clearTimeout(timeout);
-          rejectCredentials(err instanceof Error ? err : new Error(String(err)));
-          res.writeHead(500, { "Content-Type": "text/html" });
-          res.end(`<h1>Error</h1><p>${err instanceof Error ? err.message : "Unknown error"}</p>`);
-        }
+async function pollForCredentials(
+  credentialResolver: CredentialResolver,
+  tenantId: string,
+  maxSeconds: number,
+): Promise<Record<string, string> | null> {
+  const start = Date.now();
+  while ((Date.now() - start) / 1000 < maxSeconds) {
+    try {
+      const creds = await credentialResolver.resolve("github", tenantId);
+      if (creds && creds.appId) {
+        return creds;
       }
-    });
-
-    server.listen(0, () => {
-      const addr = server.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      resolve({
-        port,
-        credentials: credentialsPromise,
-        shutdown: () => new Promise<void>((res) => server.close(() => res())),
-      });
-    });
-
-    server.on("error", reject);
-  });
+    } catch {
+      // Not stored yet
+    }
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  return null;
 }
 
 // --- Helper: Serve a one-time HTML form page ---
@@ -312,7 +248,7 @@ function serveFormPage(html: string): Promise<number> {
       // Auto-close after serving
       setTimeout(() => server.close(), 1000);
     });
-    server.listen(0, () => {
+    server.listen(0, "127.0.0.1", () => {
       const addr = server.address();
       const port = typeof addr === "object" && addr ? addr.port : 0;
       resolve(port);

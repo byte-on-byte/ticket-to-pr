@@ -179,8 +179,8 @@
                           <div class="form-group" style="margin-bottom: 0.5rem;">
                             <label>Webhook URL (copy this):</label>
                             <div class="copy-field">
-                              <input type="text" :value="jsOrigin + '/webhooks/gchat?token=' + webhookInfo.token" readonly>
-                              <button class="btn btn-secondary" @click="copyToClipboard(jsOrigin + '/webhooks/gchat?token=' + webhookInfo.token, 'webhook')">
+                              <input type="text" :value="webhookBaseUrl + '/webhooks/gchat?token=' + webhookInfo.token" readonly>
+                              <button class="btn btn-secondary" @click="copyToClipboard(webhookBaseUrl + '/webhooks/gchat?token=' + webhookInfo.token, 'webhook')">
                                 <span x-text="copied === 'webhook' ? 'Copied!' : 'Copy'"></span>
                               </button>
                             </div>

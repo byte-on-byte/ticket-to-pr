@@ -1,5 +1,8 @@
 import { execFile as execFileCb } from "node:child_process";
 import { promisify } from "node:util";
+import { readFile, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { input, select, confirm } from "@inquirer/prompts";
 import { heading, success, info, warn, spinner } from "../ui.js";
 import type { OnboardingState } from "../onboarding-state.js";
@@ -24,13 +27,14 @@ export async function runBaseUrlStep(state: OnboardingState): Promise<void> {
 
     const useNgrok = await confirm({
       message: "Start ngrok for a public tunnel?",
-      default: false,
+      default: true,
     });
 
     if (useNgrok) {
       const publicUrl = await startNgrok(parseInt(parsed.port || port, 10));
       if (publicUrl) {
         state.metadata.baseUrl = publicUrl;
+        await persistBaseUrl(publicUrl);
         success(`Public URL: ${publicUrl}`);
         return;
       }
@@ -39,6 +43,7 @@ export async function runBaseUrlStep(state: OnboardingState): Promise<void> {
   }
 
   state.metadata.baseUrl = url;
+  await persistBaseUrl(url);
   success(`Base URL set to ${url}`);
 }
 
@@ -85,6 +90,53 @@ async function startNgrok(port: number): Promise<string | null> {
     spin.fail("Failed to start ngrok");
     return null;
   }
+}
+
+async function persistBaseUrl(baseUrl: string): Promise<void> {
+  const envPath = join(findIngestionRoot(), ".env");
+  let existing = "";
+  try {
+    existing = await readFile(envPath, "utf-8");
+  } catch {
+    // No existing .env
+  }
+
+  const envMap = new Map<string, string>();
+  for (const line of existing.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx > 0) {
+      envMap.set(trimmed.slice(0, eqIdx), trimmed.slice(eqIdx + 1));
+    }
+  }
+
+  envMap.set("SERVICE_BASE_URL", baseUrl);
+
+  const lines: string[] = [];
+  for (const [k, v] of envMap) {
+    lines.push(`${k}=${v}`);
+  }
+  await writeFile(envPath, lines.join("\n") + "\n");
+  process.env.SERVICE_BASE_URL = baseUrl;
+}
+
+function findIngestionRoot(): string {
+  let dir = process.cwd();
+  for (let i = 0; i < 5; i++) {
+    if (existsSync(join(dir, "package.json"))) {
+      try {
+        const raw = readFileSync(join(dir, "package.json"), "utf-8");
+        const pkg = JSON.parse(raw);
+        if (pkg.name === "@ticket-to-pr/ingestion") return dir;
+      } catch {
+        // ignore
+      }
+    }
+    if (existsSync(join(dir, "src", "cli", "index.ts"))) return dir;
+    dir = join(dir, "..");
+  }
+  return process.cwd();
 }
 
 function safeParseUrl(url: string): URL | null {

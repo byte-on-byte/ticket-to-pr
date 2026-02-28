@@ -2,6 +2,7 @@ import "dotenv/config";
 import Fastify from "fastify";
 import { loadConfig } from "./config.js";
 import { logger } from "./shared/logger.js";
+import { AppError } from "./shared/errors.js";
 import { getDb, closeDb } from "./db/connection.js";
 import { getTicketQueue, closeTicketQueue } from "./queue/producer.js";
 import { SourceRegistry } from "./sources/registry.js";
@@ -30,6 +31,27 @@ import { registerAdminPlugin } from "./admin/index.js";
 async function main() {
   const config = loadConfig();
   const app = Fastify({ logger: false });
+
+  // Global error handler — ensures AppError subclasses return the correct HTTP status
+  app.setErrorHandler((error, request, reply) => {
+    if (error instanceof AppError) {
+      logger.warn(
+        { url: request.url, code: error.code, statusCode: error.statusCode },
+        error.message,
+      );
+      return reply.status(error.statusCode).send({
+        statusCode: error.statusCode,
+        error: error.code,
+        message: error.message,
+      });
+    }
+    logger.error({ url: request.url, error }, "Unhandled error");
+    return reply.status(500).send({
+      statusCode: 500,
+      error: "INTERNAL_ERROR",
+      message: "Internal server error",
+    });
+  });
 
   // Store raw body for webhook signature verification
   app.addContentTypeParser(
@@ -73,14 +95,17 @@ async function main() {
 
   const zendeskProvider = new ZendeskProvider(config, db);
   zendeskProvider.setCredentialResolver(credentialResolver);
+  zendeskProvider.setTenantResolver(tenantResolver);
   integrationRegistry.register(zendeskProvider);
 
   const gchatProvider = new GChatProvider(config, db);
   gchatProvider.setCredentialResolver(credentialResolver);
+  gchatProvider.setTenantResolver(tenantResolver);
   integrationRegistry.register(gchatProvider);
 
   const slackProvider = new SlackProvider(config, db);
   slackProvider.setCredentialResolver(credentialResolver);
+  slackProvider.setTenantResolver(tenantResolver);
   integrationRegistry.register(slackProvider);
 
   const codexProvider = new CodexProvider(config, db);
@@ -106,12 +131,10 @@ async function main() {
   // Register source plugins
   const sourceRegistry = new SourceRegistry();
 
-  if (config.ZENDESK_WEBHOOK_SECRET) {
-    sourceRegistry.register(new ZendeskSource(config, db, queue, tenantResolver));
-  }
-  if (config.GCHAT_WEBHOOK_TOKEN) {
-    sourceRegistry.register(new GChatSource(config, db, queue, tenantResolver));
-  }
+  // Always register Zendesk source — credentials may come from env vars or DB.
+  sourceRegistry.register(new ZendeskSource(config, db, queue, tenantResolver, credentialResolver));
+  // Always register GChat source — webhook token may come from env vars or DB.
+  sourceRegistry.register(new GChatSource(config, db, queue, tenantResolver, credentialResolver));
 
   // Always register Slack source — credentials may come from env vars or DB.
   // The handler responds to Slack's url_verification challenge even without credentials.

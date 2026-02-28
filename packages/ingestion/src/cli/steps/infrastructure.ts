@@ -10,6 +10,12 @@ import type { OnboardingState } from "../onboarding-state.js";
 
 const execFile = promisify(execFileCb);
 
+/** Env with Docker credential helper in PATH (macOS Docker Desktop). */
+const dockerEnv = {
+  ...process.env,
+  PATH: `/Applications/Docker.app/Contents/Resources/bin:${process.env.PATH}`,
+};
+
 export async function runInfrastructureStep(state: OnboardingState): Promise<void> {
   heading("Step 1 · Infrastructure");
 
@@ -98,6 +104,7 @@ async function startPostgresDocker(): Promise<string> {
     await execFile("docker", ["compose", "up", "-d", "postgres"], {
       cwd: projectRoot,
       timeout: 60_000,
+      env: dockerEnv,
     });
 
     // Wait for healthcheck
@@ -120,6 +127,7 @@ async function startRedisDocker(): Promise<string> {
     await execFile("docker", ["compose", "up", "-d", "redis"], {
       cwd: projectRoot,
       timeout: 60_000,
+      env: dockerEnv,
     });
 
     await waitForHealthy("redis", projectRoot);

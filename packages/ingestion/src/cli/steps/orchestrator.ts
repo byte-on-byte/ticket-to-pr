@@ -39,17 +39,25 @@ export async function runOrchestratorStep(state: OnboardingState): Promise<void>
 
   const projectRoot = findProjectRoot();
   const spin = spinner("Starting orchestrator in Docker...");
+
+  /** Env with Docker credential helper in PATH (macOS Docker Desktop). */
+  const dockerEnv = {
+    ...process.env,
+    PATH: `/Applications/Docker.app/Contents/Resources/bin:${process.env.PATH}`,
+  };
+
   try {
     await execFile("docker", ["compose", "up", "-d", "--build", "orchestrator"], {
       cwd: projectRoot,
       timeout: 120_000,
+      env: dockerEnv,
     });
 
     // Verify the container is running
     const { stdout } = await execFile(
       "docker",
       ["compose", "ps", "orchestrator", "--format", "{{.State}}"],
-      { cwd: projectRoot, timeout: 5000 },
+      { cwd: projectRoot, timeout: 5000, env: dockerEnv },
     );
 
     if (stdout.trim().toLowerCase() === "running") {
