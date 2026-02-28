@@ -299,6 +299,7 @@ class EnvironmentCodingAgent(CodingAgent):
                 f'--allowedTools "Bash,Read,Write,Edit,Glob,Grep,WebFetch" '
                 f'--max-turns {max_turns} '
                 f'--max-budget-usd {budget} '
+                f'--verbose '
                 f'--output-format stream-json '
                 f'--model {model}'
                 f'{mcp_flag}'
@@ -343,6 +344,7 @@ class EnvironmentCodingAgent(CodingAgent):
                 f'--allowedTools "Bash,Read,Write,Edit,Glob,Grep,WebFetch" '
                 f'--max-turns {max_turns} '
                 f'--max-budget-usd {budget} '
+                f'--verbose '
                 f'--output-format stream-json '
                 f'--model {model}'
                 f'{mcp_flag}'
@@ -394,10 +396,13 @@ class EnvironmentCodingAgent(CodingAgent):
 
         For Codex: uses `codex login --with-api-key` (v0.106+ no longer
         reads OPENAI_API_KEY from env).
+        For Claude Code OAuth: writes CLAUDE_CODE_OAUTH_TOKEN and unsets
+        ANTHROPIC_API_KEY, plus creates onboarding file.
         For others: appends export lines to .env.agent which is sourced
         by all environment backends before running commands.
         """
         api_key = self._credentials.get("apiKey", "")
+        auth_method = self._credentials.get("authMethod", "")
         provider = self._credentials.get("provider", "")
 
         # Codex v0.106+ requires `codex login` — env var is ignored
@@ -409,8 +414,14 @@ class EnvironmentCodingAgent(CodingAgent):
 
         lines: list[str] = []
 
-        if self._backend_id in ("claude", "claude_code") and api_key:
-            lines.append(f"export ANTHROPIC_API_KEY={api_key}")
+        if self._backend_id in ("claude", "claude_code"):
+            if auth_method == "oauth":
+                access_token = self._credentials.get("accessToken", "")
+                if access_token:
+                    lines.append(f"export CLAUDE_CODE_OAUTH_TOKEN={access_token}")
+                    lines.append("unset ANTHROPIC_API_KEY")
+            elif api_key:
+                lines.append(f"export ANTHROPIC_API_KEY={api_key}")
 
         elif self._backend_id == "opencode":
             if provider == "openai" and api_key:
@@ -429,3 +440,9 @@ class EnvironmentCodingAgent(CodingAgent):
         await self._env.run_command(
             f"cat >> .env.agent << 'AGENT_CREDS_EOF'\n{content}AGENT_CREDS_EOF"
         )
+
+        # For OAuth: create onboarding file so Claude Code skips interactive setup
+        if self._backend_id in ("claude", "claude_code") and auth_method == "oauth":
+            await self._env.run_command(
+                'mkdir -p ~/.claude && echo \'{"hasCompletedOnboarding": true}\' > ~/.claude.json'
+            )

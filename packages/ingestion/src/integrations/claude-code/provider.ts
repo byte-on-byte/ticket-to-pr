@@ -14,18 +14,50 @@ export class ClaudeCodeProvider implements IntegrationProvider {
     id: "claude_code",
     name: "Claude Code",
     description:
-      "Anthropic Claude Code agent. Requires an Anthropic API key.",
+      "Anthropic Claude Code agent. Supports API key or OAuth (Pro/Max subscription) auth.",
     icon: "claude_code",
     category: "coding_agent",
-    setupMethods: ["api_key"],
+    setupMethods: ["api_key", "oauth"],
     configFields: [
       {
         key: "apiKey",
         label: "Anthropic API Key",
         type: "password",
-        required: true,
+        required: false,
         placeholder: "sk-ant-...",
-        helpText: "Generate at console.anthropic.com",
+        helpText: "Generate at console.anthropic.com (for API key auth)",
+      },
+      {
+        key: "accessToken",
+        label: "OAuth Access Token",
+        type: "password",
+        required: false,
+        placeholder: "sk-ant-oat01-...",
+        helpText: "From Claude Pro/Max subscription (for OAuth auth)",
+      },
+      {
+        key: "refreshToken",
+        label: "OAuth Refresh Token",
+        type: "password",
+        required: false,
+        placeholder: "sk-ant-ort01-...",
+        helpText: "Used to auto-refresh expired access tokens",
+      },
+      {
+        key: "expiresAt",
+        label: "Token Expiry (Unix timestamp)",
+        type: "text",
+        required: false,
+        placeholder: "1709251200",
+        helpText: "When the access token expires",
+      },
+      {
+        key: "authMethod",
+        label: "Auth Method",
+        type: "text",
+        required: false,
+        placeholder: "api_key",
+        helpText: "api_key or oauth",
       },
       {
         key: "model",
@@ -63,6 +95,40 @@ export class ClaudeCodeProvider implements IntegrationProvider {
       ? await this.credentialResolver.resolve("claude_code", tenantId)
       : {};
 
+    // OAuth auth path — check token presence and expiry without burning quota
+    if (creds.authMethod === "oauth") {
+      if (!creds.accessToken) {
+        return {
+          healthy: false,
+          message: "Claude Code OAuth not configured — missing access token",
+          checkedAt: new Date().toISOString(),
+        };
+      }
+      if (!creds.refreshToken) {
+        return {
+          healthy: false,
+          message: "Claude Code OAuth missing refresh token — cannot auto-renew",
+          checkedAt: new Date().toISOString(),
+        };
+      }
+      // Check expiry
+      const expiresAt = creds.expiresAt ? parseInt(creds.expiresAt, 10) : 0;
+      const now = Math.floor(Date.now() / 1000);
+      if (expiresAt > 0 && expiresAt < now) {
+        return {
+          healthy: true,
+          message: "Claude Code OAuth configured — token expired but refresh token available",
+          checkedAt: new Date().toISOString(),
+        };
+      }
+      return {
+        healthy: true,
+        message: "Claude Code OAuth configured — token valid",
+        checkedAt: new Date().toISOString(),
+      };
+    }
+
+    // API key auth path
     if (!creds.apiKey) {
       return {
         healthy: false,
@@ -120,6 +186,27 @@ export class ClaudeCodeProvider implements IntegrationProvider {
   async validateCredentials(
     credentials: Record<string, string>,
   ): Promise<{ valid: boolean; error?: string }> {
+    // OAuth validation — check token prefixes without making API calls
+    if (credentials.authMethod === "oauth") {
+      const accessToken = credentials.accessToken;
+      const refreshToken = credentials.refreshToken;
+
+      if (!accessToken) {
+        return { valid: false, error: "Missing OAuth access token" };
+      }
+      if (!refreshToken) {
+        return { valid: false, error: "Missing OAuth refresh token" };
+      }
+      if (!accessToken.startsWith("sk-ant-oat01-")) {
+        return { valid: false, error: "Invalid access token format (expected sk-ant-oat01-... prefix)" };
+      }
+      if (!refreshToken.startsWith("sk-ant-ort01-")) {
+        return { valid: false, error: "Invalid refresh token format (expected sk-ant-ort01-... prefix)" };
+      }
+      return { valid: true };
+    }
+
+    // API key validation
     const apiKey = credentials.apiKey;
     if (!apiKey) {
       return { valid: false, error: "Missing API key" };

@@ -194,6 +194,74 @@ export function registerAdminRoutes(
     return result;
   });
 
+  // POST /api/admin/integrations/:id/refresh-token — manually refresh OAuth tokens
+  app.post("/api/admin/integrations/:id/refresh-token", async (request, reply) => {
+    const { id } = request.params as { id: IntegrationId };
+    const body = request.body as { tenantId?: string } | undefined;
+    const tenantId = body?.tenantId ?? defaultTenantId;
+
+    // Load current credentials
+    const creds = await credentialResolver.resolve(id, tenantId);
+    if (!creds || Object.keys(creds).length === 0) {
+      return reply.status(404).send({ error: "No credentials found" });
+    }
+    if (creds.authMethod !== "oauth") {
+      return reply.status(400).send({ error: "Integration is not using OAuth auth" });
+    }
+    if (!creds.refreshToken) {
+      return reply.status(400).send({ error: "No refresh token available" });
+    }
+
+    try {
+      const tokenUrl = "https://console.anthropic.com/v1/oauth/token";
+      const clientId = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+      const response = await fetch(tokenUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: creds.refreshToken,
+          client_id: clientId,
+        }),
+      });
+
+      if (!response.ok) {
+        const text = await response.text();
+        return reply.status(502).send({
+          error: "Token refresh failed",
+          details: `Anthropic returned ${response.status}: ${text.slice(0, 200)}`,
+        });
+      }
+
+      const tokenData = (await response.json()) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+      };
+
+      const updated: Record<string, string> = {
+        ...creds,
+        accessToken: tokenData.access_token ?? creds.accessToken,
+        refreshToken: tokenData.refresh_token ?? creds.refreshToken,
+        expiresAt: String(Math.floor(Date.now() / 1000) + (tokenData.expires_in ?? 28800)),
+      };
+
+      await credentialResolver.store(id, tenantId, updated);
+
+      return {
+        success: true,
+        expiresAt: updated.expiresAt,
+        message: "OAuth tokens refreshed successfully",
+      };
+    } catch (err) {
+      logger.error({ integration: id, error: err }, "Token refresh failed");
+      return reply.status(500).send({
+        error: "Token refresh failed",
+        details: err instanceof Error ? err.message : "Unknown error",
+      });
+    }
+  });
+
   // POST /api/admin/integrations/:id/disconnect — tear down integration
   app.post("/api/admin/integrations/:id/disconnect", async (request, reply) => {
     const { id } = request.params as { id: IntegrationId };
