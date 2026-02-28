@@ -18,6 +18,7 @@ import {
 import { SlackClient } from "./client.js";
 import { detectFollowUp } from "../../services/follow-up-detector.js";
 import type { TenantResolver } from "../../services/tenant-resolver.js";
+import type { CredentialResolver } from "../../services/credential-resolver.js";
 
 /**
  * Verify Slack request signature (HMAC-SHA256).
@@ -51,16 +52,76 @@ export function verifySlackSignature(
 export class SlackSource implements TicketSource {
   readonly sourceType = "slack" as const;
   private client: SlackClient | null;
+  private credentialResolver: CredentialResolver | null;
 
   constructor(
     private config: Config,
     private db: NodePgDatabase<any>,
     private queue: Queue,
     private tenantResolver: TenantResolver,
+    credentialResolver?: CredentialResolver,
   ) {
     this.client = config.SLACK_BOT_TOKEN
       ? new SlackClient(config.SLACK_BOT_TOKEN)
       : null;
+    this.credentialResolver = credentialResolver ?? null;
+  }
+
+  /**
+   * Resolve the signing secret — from env var first, then from DB credentials.
+   * Uses source_connections to map Slack team_id → tenant before looking up creds.
+   */
+  private async resolveSigningSecret(teamId?: string): Promise<string | null> {
+    if (this.config.SLACK_SIGNING_SECRET) {
+      return this.config.SLACK_SIGNING_SECRET;
+    }
+    if (!this.credentialResolver) return null;
+
+    // Resolve the tenant for this Slack workspace via source_connections
+    let tenantId = this.config.SLACK_TENANT_ID;
+    if (!tenantId && teamId) {
+      const { sourceConnections } = await import("../../db/schema.js");
+      const [conn] = await this.db
+        .select({ tenantId: sourceConnections.tenantId })
+        .from(sourceConnections)
+        .where(
+          and(
+            eq(sourceConnections.sourceType, "slack"),
+            eq(sourceConnections.sourceIdentifier, teamId),
+          ),
+        )
+        .limit(1);
+      if (conn) tenantId = conn.tenantId;
+    }
+
+    if (!tenantId) {
+      // Fall back to first active tenant
+      const { tenants: tenantsTable } = await import("../../db/schema.js");
+      const [first] = await this.db
+        .select({ tenantId: tenantsTable.tenantId })
+        .from(tenantsTable)
+        .where(eq(tenantsTable.status, "active"))
+        .limit(1);
+      if (!first) return null;
+      tenantId = first.tenantId;
+    }
+
+    const creds = await this.credentialResolver.resolve("slack", tenantId);
+    return creds.signingSecret || null;
+  }
+
+  /**
+   * Ensure we have a SlackClient — lazily create from DB credentials if needed.
+   */
+  private async ensureClient(tenantId?: string): Promise<SlackClient | null> {
+    if (this.client) return this.client;
+    if (!this.credentialResolver || !tenantId) return null;
+    const creds = await this.credentialResolver.resolve("slack", tenantId);
+    if (creds.botToken) {
+      this.client = new SlackClient(creds.botToken);
+      return this.client;
+    }
+    return null;
   }
 
   registerRoutes(app: FastifyInstance): void {
@@ -76,8 +137,8 @@ export class SlackSource implements TicketSource {
         return reply.status(200).send({ challenge: parsed.data.challenge });
       }
 
-      // Verify HMAC-SHA256 signature
-      const signingSecret = this.config.SLACK_SIGNING_SECRET;
+      // Verify HMAC-SHA256 signature — resolve secret from env or DB
+      const signingSecret = await this.resolveSigningSecret();
       if (!signingSecret) {
         throw new WebhookVerificationError("Slack signing secret not configured");
       }
@@ -111,11 +172,14 @@ export class SlackSource implements TicketSource {
         metadata: { slack_team: envelope.team_id },
       });
 
+      // Ensure we have a Slack client for this tenant (lazy init from DB creds)
+      const client = await this.ensureClient(resolved.tenantId);
+
       // Resolve user name
       let userName: string | undefined;
-      if (this.client && envelope.event.user) {
+      if (client && envelope.event.user) {
         try {
-          userName = await this.client.resolveUserName(envelope.event.user);
+          userName = await client.resolveUserName(envelope.event.user);
         } catch {
           // Fall back to user ID
         }
@@ -131,9 +195,9 @@ export class SlackSource implements TicketSource {
       const channel = normalized.replyMetadata?.slack_channel as string | undefined;
       const threadTs = normalized.replyMetadata?.slack_thread_ts as string | undefined;
 
-      if (this.client && channel && threadTs) {
+      if (client && channel && threadTs) {
         try {
-          const threadMessages = await this.client.fetchThreadReplies(channel, threadTs);
+          const threadMessages = await client.fetchThreadReplies(channel, threadTs);
 
           if (threadMessages.length > 0) {
             logger.info(

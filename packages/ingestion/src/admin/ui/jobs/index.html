@@ -363,12 +363,38 @@
                           'sl-system': line.kind === 'system',
                           'sl-stdout': line.kind === 'stdout',
                           'sl-stderr': line.kind === 'stderr',
+                          'sl-narration': line.kind === 'narration',
+                          'sl-tool-marker': line.kind === 'tool-marker',
+                          'sl-tool-cmd': line.kind === 'tool-cmd',
+                          'sl-tool-output': line.kind === 'tool-output',
+                          'sl-collapsed': line.kind === 'collapsed',
                         }">
                           <template x-if="line.kind === 'system'">
                             <div class="sl-event">
                               <span class="sl-ts" x-text="formatStreamTs(line.timestamp)"></span>
                               <span class="sl-event-text" x-text="line.text"></span>
                             </div>
+                          </template>
+                          <template x-if="line.kind === 'tool-marker'">
+                            <div class="sl-tool-badge">
+                              <span class="sl-tool-icon" x-text="line.text.charAt(0)"></span>
+                              <span x-text="line.text"></span>
+                            </div>
+                          </template>
+                          <template x-if="line.kind === 'tool-cmd'">
+                            <div class="sl-cmd-line">
+                              <span class="sl-cmd-prompt">$</span>
+                              <span x-text="line.text"></span>
+                            </div>
+                          </template>
+                          <template x-if="line.kind === 'tool-output'">
+                            <span class="sl-text sl-output-text" x-text="line.text"></span>
+                          </template>
+                          <template x-if="line.kind === 'collapsed'">
+                            <div class="sl-collapsed-text" x-text="line.text"></div>
+                          </template>
+                          <template x-if="line.kind === 'narration'">
+                            <span class="sl-text sl-narration-text" x-text="line.text"></span>
                           </template>
                           <template x-if="line.kind === 'stdout' || line.kind === 'stderr'">
                             <span class="sl-text" x-text="line.text"></span>

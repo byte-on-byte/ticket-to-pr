@@ -277,6 +277,20 @@ class EnvironmentCodingAgent(CodingAgent):
 
         return "\n".join(parts)
 
+    async def _setup_auth(self) -> None:
+        """Run any pre-auth setup required by the agent CLI."""
+        api_key = self._credentials.get("apiKey", "")
+        if not api_key:
+            return
+
+        if self._backend_id in ("codex",):
+            # Codex CLI requires explicit login; it does not read OPENAI_API_KEY directly
+            result = await self._env.run_command(
+                f'echo "{api_key}" | codex login --with-api-key 2>&1'
+            )
+            if result.exit_code != 0:
+                logger.warning("Codex login failed", stderr=result.stderr[:200])
+
     def _build_command(self) -> str:
         """Build the agent CLI command based on backend."""
         if self._backend_id in ("codex",):

@@ -43,22 +43,114 @@ async function main() {
     detail?: string;
   }
 
-  // Load config (DATABASE_URL is required for all commands)
-  let config;
+  // For the setup command, DATABASE_URL may not exist yet —
+  // the setup flow handles bootstrapping infrastructure.
+  let config: ReturnType<typeof loadConfig>;
   try {
     config = loadConfig();
   } catch (err) {
-    error("Failed to load configuration.");
-    if (err instanceof Error && err.message.includes("DATABASE_URL")) {
-      info("Set DATABASE_URL in your .env file or environment.");
-      info("Example: DATABASE_URL=postgresql://localhost:5432/ticket_to_pr");
+    if (command === "setup" && !nonInteractive) {
+      // Allow setup to proceed without DATABASE_URL — step 1 will set it up
+      // DATABASE_URL is now optional in the schema, so this should succeed
+      config = loadConfig();
     } else {
-      info(err instanceof Error ? err.message : String(err));
+      error("Failed to load configuration.");
+      if (err instanceof Error && err.message.includes("DATABASE_URL")) {
+        info("Set DATABASE_URL in your .env file or environment.");
+        info("Example: DATABASE_URL=postgresql://localhost:5432/ticket_to_pr");
+      } else {
+        info(err instanceof Error ? err.message : String(err));
+      }
+      process.exit(1);
     }
+  }
+
+  // For non-setup commands, we need DATABASE_URL
+  if (command !== "setup" && !config.DATABASE_URL) {
+    error("DATABASE_URL is required. Set it in your .env file or run: ttpr setup");
     process.exit(1);
   }
 
-  // Check encryption key for setup command
+  // For setup in interactive mode, skip upfront checks — the flow handles everything
+  if (command === "setup" && !nonInteractive) {
+    // Initialize registry (doesn't need DB)
+    const registry = new IntegrationRegistry();
+
+    // We might not have a DB yet — that's OK for interactive setup
+    let db = null;
+    let credentialResolver: InstanceType<typeof CredentialResolver> | null = null;
+
+    if (config.DATABASE_URL) {
+      db = getDb(config.DATABASE_URL);
+      credentialResolver = new CredentialResolver(db, config);
+    }
+
+    // Register providers (they'll be used once DB is available)
+    const registerProviders = (
+      cfg: typeof config,
+      database: any,
+      cr: InstanceType<typeof CredentialResolver>,
+    ) => {
+      const githubProvider = new GitHubProvider(cfg, database);
+      githubProvider.setCredentialResolver(cr);
+      registry.register(githubProvider);
+
+      const zendeskProvider = new ZendeskProvider(cfg, database);
+      zendeskProvider.setCredentialResolver(cr);
+      registry.register(zendeskProvider);
+
+      const gchatProvider = new GChatProvider(cfg, database);
+      gchatProvider.setCredentialResolver(cr);
+      registry.register(gchatProvider);
+
+      const slackProvider = new SlackProvider(cfg, database);
+      slackProvider.setCredentialResolver(cr);
+      registry.register(slackProvider);
+
+      const codexProvider = new CodexProvider(cfg, database);
+      codexProvider.setCredentialResolver(cr);
+      registry.register(codexProvider);
+
+      const claudeCodeProvider = new ClaudeCodeProvider(cfg, database);
+      claudeCodeProvider.setCredentialResolver(cr);
+      registry.register(claudeCodeProvider);
+
+      const openCodeProvider = new OpenCodeProvider(cfg, database);
+      openCodeProvider.setCredentialResolver(cr);
+      registry.register(openCodeProvider);
+    };
+
+    if (db && credentialResolver) {
+      registerProviders(config, db, credentialResolver);
+    }
+
+    try {
+      await runSetup(db, config, registry, credentialResolver!, {
+        nonInteractive: false,
+        getDb: (uri: string) => {
+          const newDb = getDb(uri);
+          // Re-register providers with the new DB
+          const cr = new CredentialResolver(newDb, loadConfig());
+          registerProviders(loadConfig(), newDb, cr);
+          return newDb;
+        },
+        reloadConfig: () => loadConfig(),
+      });
+    } catch (err) {
+      if ((err as { name?: string })?.name === "ExitPromptError") {
+        console.log();
+        info("Setup cancelled.");
+        process.exit(0);
+      }
+      error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    } finally {
+      await closeDb();
+    }
+    return;
+  }
+
+  // Check encryption key for setup command (non-interactive)
   if (command === "setup" && !nonInteractive && !config.ENCRYPTION_KEY) {
     const { askEncryptionKey } = await import("./prompts.js");
     const key = await askEncryptionKey();
@@ -66,13 +158,13 @@ async function main() {
     config = loadConfig();
   }
 
-  if (!config.ENCRYPTION_KEY) {
+  if (!config.ENCRYPTION_KEY && command !== "setup") {
     error("ENCRYPTION_KEY is required. Set it in .env or provide it during setup.");
     process.exit(1);
   }
 
   // Initialize DB and registry
-  const db = getDb(config.DATABASE_URL);
+  const db = getDb(config.DATABASE_URL!);
   const credentialResolver = new CredentialResolver(db, config);
   const registry = new IntegrationRegistry();
 
@@ -196,13 +288,13 @@ async function main() {
 
 function printUsage(): void {
   console.log(`
-  ${"\x1b[1m"}ticket-to-pr${"\x1b[0m"} — CLI setup and management
+  ${"\x1b[1m"}ttpr${"\x1b[0m"} — ticket-to-pr CLI
 
   Usage:
-    npx ticket-to-pr <command> [options]
+    npx ttpr <command> [options]
 
   Commands:
-    setup     Interactive setup wizard for integrations
+    setup     Guided setup wizard (8-step onboarding)
     status    Show connection status for all integrations
     health    Run health checks and report results
 
@@ -210,10 +302,10 @@ function printUsage(): void {
     --non-interactive   Read values from env vars (no prompts)
 
   Examples:
-    npx ticket-to-pr setup
-    npx ticket-to-pr setup --non-interactive
-    npx ticket-to-pr status
-    npx ticket-to-pr health
+    npx ttpr setup
+    npx ttpr setup --non-interactive
+    npx ttpr status
+    npx ttpr health
 `);
 }
 

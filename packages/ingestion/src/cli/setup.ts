@@ -1,278 +1,201 @@
+import { execFile as execFileCb } from "node:child_process";
+import { createConnection } from "node:net";
+import { promisify } from "node:util";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { eq } from "drizzle-orm";
-import { select } from "@inquirer/prompts";
-import chalk from "chalk";
+import { confirm } from "@inquirer/prompts";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Config } from "../config.js";
 import type { IntegrationId } from "../integrations/types.js";
 import type { IntegrationRegistry } from "../integrations/registry.js";
 import type { CredentialResolver } from "../services/credential-resolver.js";
-import type { GitHubProvider } from "../integrations/github/provider.js";
-import type { ZendeskProvider } from "../integrations/zendesk/provider.js";
-import type { GChatProvider } from "../integrations/gchat/provider.js";
-import type { SlackProvider } from "../integrations/slack/provider.js";
-import type { CodexProvider } from "../integrations/codex/provider.js";
-import type { ClaudeCodeProvider } from "../integrations/claude-code/provider.js";
-import type { OpenCodeProvider } from "../integrations/opencode/provider.js";
-import {
-  askTenantId,
-  askBaseUrl,
-} from "./prompts.js";
-import { banner, success, error, info, summary, type IntegrationSummaryItem } from "./ui.js";
-import { runGitHubFlow } from "./flows/github.js";
-import { runZendeskFlow } from "./flows/zendesk.js";
-import { runGChatFlow } from "./flows/gchat.js";
-import { runSlackFlow } from "./flows/slack.js";
-import { runCodexFlow } from "./flows/codex.js";
-import { runClaudeCodeFlow } from "./flows/claude-code.js";
-import { runOpenCodeFlow } from "./flows/opencode.js";
-import { runEnvironmentFlow } from "./flows/environment.js";
+import { banner, success, error, info, summary, renderProgress, type IntegrationSummaryItem } from "./ui.js";
+import { OnboardingStateManager, createEmptyState, type OnboardingState } from "./onboarding-state.js";
+import { runInfrastructureStep } from "./steps/infrastructure.js";
+import { runMigrationStep } from "./steps/migration.js";
+import { runBaseUrlStep } from "./steps/base-url.js";
+import { runGitHubStep } from "./steps/github.js";
+import { runOrchestratorStep } from "./steps/orchestrator.js";
+import { runCodingAgentStep } from "./steps/coding-agent.js";
+import { runWebhooksStep } from "./steps/webhooks.js";
+import { runCompleteStep } from "./steps/complete.js";
+import { TenantResolver } from "../services/tenant-resolver.js";
 import { tenants, environmentConfigs } from "../db/schema.js";
 
 export interface SetupOptions {
   nonInteractive?: boolean;
 }
 
-type MenuChoice =
-  | "github"
-  | "zendesk"
-  | "gchat"
-  | "slack"
-  | "coding_agent"
-  | "environment"
-  | "done";
-
-interface MenuItemStatus {
-  configured: boolean;
-  detail?: string;
-}
-
+/**
+ * Guided 8-step onboarding flow.
+ *
+ * Steps 1-2 run before a DB connection is available (infrastructure + migration).
+ * After step 2, the DB is connected and the flow can optionally hand off to the web UI.
+ * Steps 3-8 require DB + registry.
+ */
 export async function runSetup(
-  db: NodePgDatabase<any>,
+  db: NodePgDatabase<any> | null,
   config: Config,
   registry: IntegrationRegistry,
   credentialResolver: CredentialResolver,
-  options: SetupOptions = {},
+  options: SetupOptions & {
+    getDb?: (uri: string) => NodePgDatabase<any>;
+    reloadConfig?: () => Config;
+  } = {},
 ): Promise<void> {
   if (options.nonInteractive) {
+    if (!db) {
+      error("DATABASE_URL is required for non-interactive setup.");
+      process.exit(1);
+    }
     return runNonInteractiveSetup(db, config, registry, credentialResolver);
   }
 
   banner();
 
-  // Prompt for tenant ID and base URL
-  const tenantId = await askTenantId();
-  const baseUrl = await askBaseUrl(config.PORT);
+  const stateManager = new OnboardingStateManager();
 
-  // Track what's been configured
-  const configured: Record<string, MenuItemStatus> = {};
-
-  // Menu loop — configure one thing at a time, return to menu
-  let firstLoop = true;
-  while (true) {
-    const message = firstLoop
-      ? "What would you like to configure?"
-      : "What would you like to configure next?";
-    firstLoop = false;
-
-    const choice = await select<MenuChoice>({
-      message,
-      choices: [
-        {
-          name: formatMenuItem("GitHub", "Create a GitHub App for PR creation", configured.github),
-          value: "github" as MenuChoice,
-        },
-        {
-          name: formatMenuItem("Zendesk", "Connect Zendesk for ticket ingestion", configured.zendesk),
-          value: "zendesk" as MenuChoice,
-        },
-        {
-          name: formatMenuItem("Google Chat", "Connect Google Chat for ticket ingestion", configured.gchat),
-          value: "gchat" as MenuChoice,
-        },
-        {
-          name: formatMenuItem("Slack", "Connect Slack for ticket ingestion", configured.slack),
-          value: "slack" as MenuChoice,
-        },
-        {
-          name: formatMenuItem("Coding Agent", "Select and configure a coding agent", configured.coding_agent),
-          value: "coding_agent" as MenuChoice,
-        },
-        {
-          name: formatMenuItem("Dev Environment", "Configure where the agent runs", configured.environment),
-          value: "environment" as MenuChoice,
-        },
-        {
-          name: chalk.dim("─── Finish setup"),
-          value: "done" as MenuChoice,
-        },
-      ],
+  // Try to resume existing session
+  let state = await stateManager.load();
+  if (state && state.completedSteps.length > 0) {
+    info(`Found existing setup session (step ${state.currentStep} of 8)`);
+    const resume = await confirm({
+      message: "Resume where you left off?",
+      default: true,
     });
-
-    if (choice === "done") break;
-
-    switch (choice) {
-      case "github": {
-        const provider = registry.get("github") as GitHubProvider | undefined;
-        if (!provider) {
-          error("GitHub provider not found");
-          break;
-        }
-        const result = await runGitHubFlow(provider, credentialResolver, tenantId, baseUrl);
-        if (result.configured) {
-          configured.github = { configured: true, detail: result.appId ? `App ID: ${result.appId}` : undefined };
-        }
-        break;
-      }
-
-      case "zendesk": {
-        const provider = registry.get("zendesk") as ZendeskProvider | undefined;
-        if (!provider) {
-          error("Zendesk provider not found");
-          break;
-        }
-        const result = await runZendeskFlow(provider, credentialResolver, tenantId, baseUrl);
-        if (result.configured) {
-          configured.zendesk = { configured: true, detail: result.subdomain ? `${result.subdomain}.zendesk.com` : undefined };
-        }
-        break;
-      }
-
-      case "gchat": {
-        const provider = registry.get("gchat") as GChatProvider | undefined;
-        if (!provider) {
-          error("Google Chat provider not found");
-          break;
-        }
-        const result = await runGChatFlow(provider, credentialResolver, config, tenantId, baseUrl);
-        if (result.configured) {
-          configured.gchat = { configured: true, detail: result.projectId ? `project: ${result.projectId}` : undefined };
-        }
-        break;
-      }
-
-      case "slack": {
-        const provider = registry.get("slack") as SlackProvider | undefined;
-        if (!provider) {
-          error("Slack provider not found");
-          break;
-        }
-        const result = await runSlackFlow(provider, credentialResolver, tenantId, baseUrl);
-        if (result.configured) {
-          configured.slack = { configured: true, detail: result.team ? `workspace: ${result.team}` : undefined };
-        }
-        break;
-      }
-
-      case "coding_agent": {
-        const agentChoice = await select<"codex" | "claude_code" | "opencode">({
-          message: "Which coding agent?",
-          choices: [
-            { name: "Codex (OpenAI)", value: "codex" },
-            { name: "Claude Code (Anthropic)", value: "claude_code" },
-            { name: "OpenCode", value: "opencode" },
-          ],
-        });
-
-        let agentResult = { configured: false };
-
-        switch (agentChoice) {
-          case "codex": {
-            const provider = registry.get("codex") as CodexProvider | undefined;
-            if (provider) {
-              agentResult = await runCodexFlow(provider, credentialResolver, tenantId);
-            } else {
-              error("Codex provider not found");
-            }
-            break;
-          }
-          case "claude_code": {
-            const provider = registry.get("claude_code") as ClaudeCodeProvider | undefined;
-            if (provider) {
-              agentResult = await runClaudeCodeFlow(provider, credentialResolver, tenantId);
-            } else {
-              error("Claude Code provider not found");
-            }
-            break;
-          }
-          case "opencode": {
-            const provider = registry.get("opencode") as OpenCodeProvider | undefined;
-            if (provider) {
-              agentResult = await runOpenCodeFlow(provider, credentialResolver, tenantId);
-            } else {
-              error("OpenCode provider not found");
-            }
-            break;
-          }
-        }
-
-        if (agentResult.configured) {
-          await db
-            .update(tenants)
-            .set({ activeCodingAgent: agentChoice, updatedAt: new Date() })
-            .where(eq(tenants.tenantId, tenantId));
-
-          const agentName = registry.get(agentChoice as IntegrationId)?.manifest.name ?? agentChoice;
-          configured.coding_agent = { configured: true, detail: agentName };
-        }
-        break;
-      }
-
-      case "environment": {
-        const envResult = await runEnvironmentFlow(db, tenantId);
-        if (envResult.configured) {
-          configured.environment = {
-            configured: true,
-            detail: envResult.backend ? `${envResult.name} (${envResult.backend})` : undefined,
-          };
-        }
-        break;
-      }
+    if (!resume) {
+      await stateManager.clear();
+      state = null;
     }
   }
 
-  // Build summary
-  const results: IntegrationSummaryItem[] = [
-    { id: "github", name: "GitHub", status: configured.github?.configured ? "configured" : "not_configured", detail: configured.github?.detail },
-    { id: "zendesk", name: "Zendesk", status: configured.zendesk?.configured ? "configured" : "not_configured", detail: configured.zendesk?.detail },
-    { id: "gchat", name: "Google Chat", status: configured.gchat?.configured ? "configured" : "not_configured", detail: configured.gchat?.detail },
-    { id: "slack", name: "Slack", status: configured.slack?.configured ? "configured" : "not_configured", detail: configured.slack?.detail },
-  ];
-
-  if (configured.coding_agent) {
-    results.push({
-      id: "codex" as IntegrationId, // placeholder
-      name: "Coding Agent",
-      status: "configured",
-      detail: configured.coding_agent.detail,
-    });
-  }
-  if (configured.environment) {
-    results.push({
-      id: "codex" as IntegrationId, // placeholder
-      name: "Dev Environment",
-      status: "configured",
-      detail: configured.environment.detail,
-    });
+  if (!state) {
+    state = createEmptyState();
   }
 
-  summary(results, baseUrl);
-}
+  renderProgress(state);
 
-function formatMenuItem(
-  name: string,
-  description: string,
-  status?: MenuItemStatus,
-): string {
-  const label = name.padEnd(16);
-  if (status?.configured) {
-    const detail = status.detail ? ` (${status.detail})` : "";
-    return `${label}${chalk.green("✔")} configured${chalk.gray(detail)}`;
+  // ── Step 1: Infrastructure ──
+  if (!state.completedSteps.includes(1)) {
+    state.currentStep = 1;
+    await stateManager.save(state);
+    await runInfrastructureStep(state);
+    state.completedSteps.push(1);
+    state.currentStep = 2;
+    await stateManager.save(state);
+    renderProgress(state);
   }
-  return `${label}${chalk.gray(`— ${description}`)}`;
+
+  // ── Step 2: Migration + Encryption ──
+  if (!state.completedSteps.includes(2)) {
+    state.currentStep = 2;
+    await stateManager.save(state);
+    await runMigrationStep(state);
+    state.completedSteps.push(2);
+    state.currentStep = 3;
+    await stateManager.save(state);
+    renderProgress(state);
+  }
+
+  // At this point we have DATABASE_URL — connect if not already connected
+  const dbUri = state.metadata.postgresUri || config.DATABASE_URL || process.env.DATABASE_URL;
+  if (!db && dbUri && options.getDb) {
+    db = options.getDb(dbUri);
+  }
+  if (!db) {
+    error("Could not connect to database. Set DATABASE_URL and re-run.");
+    process.exit(1);
+  }
+
+  // Migrate state to DB
+  stateManager.setDb(db);
+  await stateManager.migrateToDb(db);
+
+  // Reload config with new env vars
+  if (options.reloadConfig) {
+    config = options.reloadConfig();
+  }
+
+  // Start the ingestion server in Docker so localhost:{PORT} is functional
+  // (needed for GitHub manifest callback, webhook URL verification, etc.)
+  const port = config.PORT;
+  const serverAlreadyRunning = await isPortInUse(port);
+  if (!serverAlreadyRunning) {
+    await startIngestionDocker(port);
+  } else {
+    info(`Ingestion server already running on port ${port}`);
+  }
+
+  // ── Step 3: Base URL ──
+  if (!state.completedSteps.includes(3)) {
+    state.currentStep = 3;
+    await stateManager.save(state);
+    await runBaseUrlStep(state);
+    state.completedSteps.push(3);
+    state.currentStep = 4;
+    await stateManager.save(state);
+    renderProgress(state);
+  }
+
+  // ── Step 4: GitHub ──
+  if (!state.completedSteps.includes(4)) {
+    state.currentStep = 4;
+    await stateManager.save(state);
+    await runGitHubStep(state, db, registry, credentialResolver);
+    state.completedSteps.push(4);
+    state.currentStep = 5;
+    // Update tenant in state manager
+    if (state.metadata.tenantId) {
+      stateManager.setTenantId(state.metadata.tenantId);
+    }
+    await stateManager.save(state);
+    renderProgress(state);
+  }
+
+  // ── Step 5: Orchestrator ──
+  if (!state.completedSteps.includes(5)) {
+    state.currentStep = 5;
+    await stateManager.save(state);
+    await runOrchestratorStep(state);
+    state.completedSteps.push(5);
+    state.currentStep = 6;
+    await stateManager.save(state);
+    renderProgress(state);
+  }
+
+  // ── Step 6: Coding Agent ──
+  if (!state.completedSteps.includes(6)) {
+    state.currentStep = 6;
+    await stateManager.save(state);
+    await runCodingAgentStep(state, db, registry, credentialResolver);
+    state.completedSteps.push(6);
+    state.currentStep = 7;
+    await stateManager.save(state);
+    renderProgress(state);
+  }
+
+  // ── Step 7: Webhooks ──
+  if (!state.completedSteps.includes(7)) {
+    state.currentStep = 7;
+    await stateManager.save(state);
+    const tenantResolver = new TenantResolver(db);
+    await runWebhooksStep(state, db, config, registry, credentialResolver, tenantResolver);
+    state.completedSteps.push(7);
+    state.currentStep = 8;
+    await stateManager.save(state);
+    renderProgress(state);
+  }
+
+  // ── Step 8: Complete ──
+  state.currentStep = 8;
+  state.completedSteps.push(8);
+  await runCompleteStep(state, stateManager);
 }
 
 /**
  * Non-interactive mode: reads all values from env vars, validates, and stores.
+ * Kept as-is for backwards compatibility.
  */
 async function runNonInteractiveSetup(
   _db: NodePgDatabase<any>,
@@ -503,4 +426,58 @@ async function runNonInteractiveSetup(
   }
 
   summary(results);
+}
+
+// --- Helpers: ingestion server management ---
+
+const execFile = promisify(execFileCb);
+
+function isPortInUse(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = createConnection({ port, host: "127.0.0.1" });
+    socket.once("connect", () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once("error", () => {
+      resolve(false);
+    });
+  });
+}
+
+function findProjectRoot(): string {
+  let dir = process.cwd();
+  for (let i = 0; i < 5; i++) {
+    if (existsSync(join(dir, "docker-compose.yml"))) return dir;
+    dir = join(dir, "..");
+  }
+  return join(process.cwd(), "..", "..");
+}
+
+async function startIngestionDocker(port: number): Promise<void> {
+  const projectRoot = findProjectRoot();
+  info(`Starting ingestion server in Docker on port ${port}...`);
+
+  try {
+    await execFile("docker", ["compose", "up", "-d", "--build", "ingestion"], {
+      cwd: projectRoot,
+      timeout: 120_000,
+    });
+
+    // Wait for the container to start and the port to be available
+    for (let i = 0; i < 15; i++) {
+      const running = await isPortInUse(port);
+      if (running) {
+        success(`Ingestion server running in Docker on port ${port}`);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+
+    error("Ingestion container started but port not reachable. Continuing without it.");
+    info("Check logs: docker compose logs ingestion");
+  } catch (err) {
+    error(`Could not start ingestion container: ${err instanceof Error ? err.message : String(err)}`);
+    info("You can start it manually later: docker compose up -d ingestion");
+  }
 }

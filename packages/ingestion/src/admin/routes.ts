@@ -6,7 +6,7 @@ import type { Config } from "../config.js";
 import type { IntegrationRegistry } from "../integrations/registry.js";
 import type { CredentialResolver } from "../services/credential-resolver.js";
 import type { IntegrationId } from "../integrations/types.js";
-import { tenants, environmentConfigs, agentSessions, tickets, agentRuns } from "../db/schema.js";
+import { tenants, environmentConfigs, agentSessions, tickets, agentRuns, repoProfiles } from "../db/schema.js";
 import { logger } from "../shared/logger.js";
 
 export function registerAdminRoutes(
@@ -16,12 +16,35 @@ export function registerAdminRoutes(
   credentialResolver: CredentialResolver,
   db: NodePgDatabase<any>,
 ): void {
+  // Resolve the default tenant dynamically — the CLI creates the tenant with
+  // the GitHub org name, so we look up the first active tenant from the DB.
+  let cachedDefaultTenantId: string | null = null;
+
+  async function getDefaultTenantId(): Promise<string> {
+    if (cachedDefaultTenantId) return cachedDefaultTenantId;
+    try {
+      const [first] = await db
+        .select({ tenantId: tenants.tenantId })
+        .from(tenants)
+        .where(eq(tenants.status, "active"))
+        .limit(1);
+      if (first) {
+        cachedDefaultTenantId = first.tenantId;
+        return first.tenantId;
+      }
+    } catch {
+      // Table might not exist yet
+    }
+    return "default";
+  }
+
+  // Legacy fallback for callers that don't pass tenantId
   const defaultTenantId = "default";
 
   // GET /api/admin/integrations — list all integrations with status
   app.get("/api/admin/integrations", async (request) => {
     const tenantId =
-      (request.query as Record<string, string>)?.tenantId ?? defaultTenantId;
+      (request.query as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
     return registry.getAllStatuses(tenantId, credentialResolver);
   });
 
@@ -29,7 +52,7 @@ export function registerAdminRoutes(
   app.get("/api/admin/integrations/:id", async (request, reply) => {
     const { id } = request.params as { id: IntegrationId };
     const tenantId =
-      (request.query as Record<string, string>)?.tenantId ?? defaultTenantId;
+      (request.query as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
 
     const status = await registry.getStatus(id, tenantId, credentialResolver);
     if (!status) {
@@ -45,7 +68,7 @@ export function registerAdminRoutes(
       tenantId?: string;
       credentials: Record<string, string>;
     };
-    const tenantId = body?.tenantId ?? defaultTenantId;
+    const tenantId = body?.tenantId ?? await getDefaultTenantId();
     const credentials = body?.credentials;
 
     if (!credentials || Object.keys(credentials).length === 0) {
@@ -122,7 +145,7 @@ export function registerAdminRoutes(
   app.post("/api/admin/integrations/:id/oauth/start", async (request, reply) => {
     const { id } = request.params as { id: IntegrationId };
     const body = request.body as { tenantId?: string } | undefined;
-    const tenantId = body?.tenantId ?? defaultTenantId;
+    const tenantId = body?.tenantId ?? await getDefaultTenantId();
 
     const provider = registry.get(id);
     if (!provider) {
@@ -166,7 +189,7 @@ export function registerAdminRoutes(
     }
 
     try {
-      const tenantId = defaultTenantId; // TODO: resolve from state
+      const tenantId = await getDefaultTenantId();
       const credentials = await provider.handleOAuthCallback(
         tenantId,
         code,
@@ -188,7 +211,7 @@ export function registerAdminRoutes(
   app.post("/api/admin/integrations/:id/health", async (request, reply) => {
     const { id } = request.params as { id: IntegrationId };
     const tenantId =
-      (request.body as Record<string, string>)?.tenantId ?? defaultTenantId;
+      (request.body as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
 
     const result = await registry.runHealthCheck(id, tenantId);
     return result;
@@ -266,7 +289,7 @@ export function registerAdminRoutes(
   app.post("/api/admin/integrations/:id/disconnect", async (request, reply) => {
     const { id } = request.params as { id: IntegrationId };
     const tenantId =
-      (request.body as Record<string, string>)?.tenantId ?? defaultTenantId;
+      (request.body as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
 
     const provider = registry.get(id);
     if (!provider) {
@@ -286,7 +309,7 @@ export function registerAdminRoutes(
   // GET /api/admin/coding-agent — get active coding agent for tenant
   app.get("/api/admin/coding-agent", async (request) => {
     const tenantId =
-      (request.query as Record<string, string>)?.tenantId ?? defaultTenantId;
+      (request.query as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
 
     const [tenant] = await db
       .select({ activeCodingAgent: tenants.activeCodingAgent })
@@ -300,7 +323,7 @@ export function registerAdminRoutes(
   // POST /api/admin/coding-agent — set active coding agent for tenant
   app.post("/api/admin/coding-agent", async (request, reply) => {
     const body = request.body as { tenantId?: string; agentId?: string };
-    const tenantId = body?.tenantId ?? defaultTenantId;
+    const tenantId = body?.tenantId ?? await getDefaultTenantId();
     const agentId = body?.agentId;
 
     if (!agentId) {
@@ -334,7 +357,7 @@ export function registerAdminRoutes(
   // GET /api/admin/environments — list environment configs for tenant
   app.get("/api/admin/environments", async (request) => {
     const tenantId =
-      (request.query as Record<string, string>)?.tenantId ?? defaultTenantId;
+      (request.query as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
 
     const configs = await db
       .select()
@@ -354,7 +377,7 @@ export function registerAdminRoutes(
       capabilities?: string[];
       isDefault?: boolean;
     };
-    const tenantId = body?.tenantId ?? defaultTenantId;
+    const tenantId = body?.tenantId ?? await getDefaultTenantId();
 
     if (!body?.backend || !body?.name) {
       return reply.status(400).send({ error: "backend and name are required" });
@@ -550,7 +573,7 @@ export function registerAdminRoutes(
   // GET /api/admin/sessions — list recent agent sessions
   app.get("/api/admin/sessions", async (request) => {
     const query = request.query as Record<string, string>;
-    const tenantId = query?.tenantId ?? defaultTenantId;
+    const tenantId = query?.tenantId ?? await getDefaultTenantId();
     const limit = Math.min(parseInt(query?.limit ?? "50", 10), 100);
     const offset = parseInt(query?.offset ?? "0", 10);
 

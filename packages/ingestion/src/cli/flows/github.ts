@@ -6,6 +6,11 @@ import type { GitHubProvider } from "../../integrations/github/provider.js";
 import { buildGitHubAppManifest } from "../../integrations/github/manifest.js";
 import { heading, success, error, info, spinner } from "../ui.js";
 
+export interface GitHubFlowOptions {
+  /** GitHub org name — used to scope the app creation URL and app name */
+  orgName?: string;
+}
+
 export interface GitHubFlowResult {
   configured: boolean;
   appId?: string;
@@ -17,6 +22,7 @@ export async function runGitHubFlow(
   credentialResolver: CredentialResolver,
   tenantId: string,
   baseUrl: string,
+  options: GitHubFlowOptions = {},
 ): Promise<GitHubFlowResult> {
   heading("GitHub");
 
@@ -29,7 +35,7 @@ export async function runGitHubFlow(
   });
 
   if (method === "manifest") {
-    return runManifestFlow(provider, credentialResolver, tenantId, baseUrl);
+    return runManifestFlow(provider, credentialResolver, tenantId, baseUrl, options.orgName);
   }
 
   return runManualFlow(provider, credentialResolver, tenantId);
@@ -40,8 +46,10 @@ async function runManifestFlow(
   credentialResolver: CredentialResolver,
   tenantId: string,
   baseUrl: string,
+  orgName?: string,
 ): Promise<GitHubFlowResult> {
-  const manifest = buildGitHubAppManifest(baseUrl);
+  const appName = orgName ? `ticket-to-pr-${orgName}` : undefined;
+  const manifest = buildGitHubAppManifest(baseUrl, appName);
 
   // Start a temporary local HTTP server to capture the callback
   const { port, credentials: credsPromise, shutdown } = await startCallbackServer(baseUrl);
@@ -52,7 +60,11 @@ async function runManifestFlow(
   manifest.callback_urls = [callbackUrl];
 
   const manifestJson = JSON.stringify(manifest);
-  const createUrl = `https://github.com/settings/apps/new`;
+
+  // Use org-scoped URL if org name is provided, otherwise personal account
+  const createUrl = orgName
+    ? `https://github.com/organizations/${orgName}/settings/apps/new`
+    : `https://github.com/settings/apps/new`;
 
   info(`Opening browser for GitHub App creation...`);
   info(`If the browser doesn't open, visit: ${createUrl}`);

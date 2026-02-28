@@ -158,10 +158,10 @@ class LocalEnvironment(DevEnvironment):
     # --- Execution ---
 
     async def run_command(self, cmd: str, timeout: int = 300) -> CommandResult:
-        # Source env file if it exists
+        # Source env file if it exists (use '.' for POSIX sh compatibility)
         env_file = os.path.join(self._work_dir, ".env.agent")
         if os.path.exists(env_file):
-            cmd = f"source {env_file} && {cmd}"
+            cmd = f". {env_file} && {cmd}"
 
         proc = await asyncio.create_subprocess_shell(
             cmd,
@@ -187,7 +187,7 @@ class LocalEnvironment(DevEnvironment):
     ) -> AsyncIterator[StreamChunk]:
         env_file = os.path.join(self._work_dir, ".env.agent")
         if os.path.exists(env_file):
-            cmd = f"source {env_file} && {cmd}"
+            cmd = f". {env_file} && {cmd}"
 
         proc = await asyncio.create_subprocess_shell(
             cmd,

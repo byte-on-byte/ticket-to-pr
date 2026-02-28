@@ -27,6 +27,41 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
 
+  ingestion:
+    build:
+      context: ./packages/ingestion
+    ports:
+      - "${PORT:-3000}:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - ./packages/ingestion/.env
+    environment:
+      DATABASE_URL: postgresql://ticketpr:ticketpr@postgres:5432/ticketpr
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      TTPR_REDIS_URI: redis://redis:6379
+    volumes:
+      - ./packages/ingestion/src:/app/src
+
+  orchestrator:
+    build:
+      context: ./packages/orchestrator
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - ./packages/orchestrator/.env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://ticketpr:ticketpr@postgres:5432/ticketpr
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+
 volumes:
   redis_data:
   postgres_data:

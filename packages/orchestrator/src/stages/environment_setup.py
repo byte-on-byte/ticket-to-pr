@@ -11,6 +11,7 @@ from src.environments.factory import get_environment
 from src.environments.types import EnvironmentBackend, EnvironmentConfig
 from src.pipeline.types import PipelineContext, PipelineStage
 from src.repo_registry.registry import RepoRegistry
+from src.services.credential_reader import CredentialReader
 from src.services.github_auth import get_installation_token
 from src.sessions.manager import SessionManager
 from src.shared.logger import logger
@@ -48,7 +49,17 @@ class EnvironmentSetupStage(PipelineStage):
             )
             tenant = result.scalar_one_or_none()
             if tenant and tenant.github_installation_id:
-                auth_token = await get_installation_token(tenant.github_installation_id)
+                # Load GitHub App credentials from integration_configs (DB)
+                github_creds = await CredentialReader.get_credentials(
+                    "github", ctx.tenant_id, session
+                )
+                app_id = github_creds.get("appId") if github_creds else None
+                private_key = github_creds.get("privateKey") if github_creds else None
+                auth_token = await get_installation_token(
+                    tenant.github_installation_id,
+                    app_id=app_id,
+                    private_key=private_key,
+                )
 
         # Build repo clone list
         repos_to_clone: list[tuple[str, str]] = []

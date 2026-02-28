@@ -2,6 +2,9 @@
   "name": "ticket-to-pr",
   "version": "0.1.0",
   "private": true,
+  "bin": {
+    "ttpr": "./packages/ingestion/dist/cli/index.js"
+  },
   "workspaces": [
     "packages/ingestion",
     "packages/shared/schemas"
@@ -9,6 +12,7 @@
   "scripts": {
     "dev:ingestion": "npm run dev -w packages/ingestion",
     "build:ingestion": "npm run build -w packages/ingestion",
-    "test:ingestion": "npm run test -w packages/ingestion"
+    "test:ingestion": "npm run test -w packages/ingestion",
+    "setup": "npm run setup -w packages/ingestion"
   }
 }

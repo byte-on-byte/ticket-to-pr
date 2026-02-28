@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "bin": {
-    "ticket-to-pr": "./dist/cli/index.js"
+    "ttpr": "./dist/cli/index.js"
   },
   "scripts": {
     "dev": "tsx watch src/index.ts",

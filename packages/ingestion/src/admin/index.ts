@@ -72,6 +72,11 @@ export async function registerAdminPlugin(
     return;
   }
 
+  // Redirect /admin to /admin/ so both URLs work
+  app.get("/admin", async (_request, reply) => {
+    return reply.redirect("/admin/");
+  });
+
   await app.register(fastifyStatic, {
     root: uiDir,
     prefix: "/admin/",

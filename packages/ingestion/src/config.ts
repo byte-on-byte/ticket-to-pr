@@ -6,8 +6,12 @@ const configSchema = z.object({
   REDIS_PORT: z.coerce.number().default(6379),
   REDIS_PASSWORD: z.string().default(""),
 
+  // Redis (onboarding shorthand — parsed into REDIS_HOST/REDIS_PORT)
+  TTPR_REDIS_URI: z.string().optional(),
+
   // PostgreSQL
-  DATABASE_URL: z.string(),
+  DATABASE_URL: z.string().optional(),
+  TTPR_POSTGRES_URI: z.string().optional(),
 
   // Zendesk
   ZENDESK_SUBDOMAIN: z.string().optional(),
@@ -91,5 +95,46 @@ const configSchema = z.object({
 export type Config = z.infer<typeof configSchema>;
 
 export function loadConfig(): Config {
-  return configSchema.parse(process.env);
+  const raw = configSchema.parse(process.env);
+
+  // Resolve TTPR_POSTGRES_URI → DATABASE_URL
+  if (!raw.DATABASE_URL && raw.TTPR_POSTGRES_URI) {
+    (raw as Record<string, unknown>).DATABASE_URL = raw.TTPR_POSTGRES_URI;
+  }
+
+  // Resolve TTPR_REDIS_URI → REDIS_HOST / REDIS_PORT / REDIS_PASSWORD
+  if (raw.TTPR_REDIS_URI) {
+    const parsed = parseTtprRedisUri(raw.TTPR_REDIS_URI);
+    if (parsed) {
+      (raw as Record<string, unknown>).REDIS_HOST = parsed.host;
+      (raw as Record<string, unknown>).REDIS_PORT = parsed.port;
+      if (parsed.password) (raw as Record<string, unknown>).REDIS_PASSWORD = parsed.password;
+    }
+  }
+
+  return raw;
+}
+
+/**
+ * Load config in "setup mode" where DATABASE_URL may not yet exist.
+ * Returns a partial config that won't throw on missing DATABASE_URL.
+ */
+export function loadConfigForSetup(): Config {
+  return loadConfig();
+}
+
+/**
+ * Parse a redis:// URI into host, port, password.
+ */
+export function parseTtprRedisUri(uri: string): { host: string; port: number; password?: string } | null {
+  try {
+    const url = new URL(uri);
+    return {
+      host: url.hostname || "localhost",
+      port: parseInt(url.port || "6379", 10),
+      password: url.password || undefined,
+    };
+  } catch {
+    return null;
+  }
 }

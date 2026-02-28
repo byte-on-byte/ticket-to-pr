@@ -2,9 +2,9 @@
  * Builds the GitHub App manifest JSON for the one-click app creation flow.
  * See: https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest
  */
-export function buildGitHubAppManifest(baseUrl: string): Record<string, unknown> {
+export function buildGitHubAppManifest(baseUrl: string, appName?: string): Record<string, unknown> {
   return {
-    name: "ticket-to-pr",
+    name: appName || "ticket-to-pr",
     url: baseUrl,
     hook_attributes: {
       url: `${baseUrl}/webhooks/github/app`,

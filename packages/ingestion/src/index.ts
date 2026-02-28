@@ -53,6 +53,9 @@ async function main() {
   );
 
   // Initialize infrastructure
+  if (!config.DATABASE_URL) {
+    throw new Error("DATABASE_URL is required. Run 'ttpr setup' to configure.");
+  }
   const db = getDb(config.DATABASE_URL);
   const queue = getTicketQueue(config.REDIS_HOST, config.REDIS_PORT);
 
@@ -109,9 +112,10 @@ async function main() {
   if (config.GCHAT_WEBHOOK_TOKEN) {
     sourceRegistry.register(new GChatSource(config, db, queue, tenantResolver));
   }
-  if (config.SLACK_SIGNING_SECRET) {
-    sourceRegistry.register(new SlackSource(config, db, queue, tenantResolver));
-  }
+
+  // Always register Slack source — credentials may come from env vars or DB.
+  // The handler responds to Slack's url_verification challenge even without credentials.
+  sourceRegistry.register(new SlackSource(config, db, queue, tenantResolver, credentialResolver));
 
   // Register routes from all sources
   for (const source of sourceRegistry.getAll()) {
@@ -135,9 +139,9 @@ async function main() {
   if (config.GCHAT_SERVICE_ACCOUNT_KEY_PATH) {
     outputRegistry.register(new GChatNotifierChannel(config));
   }
-  if (config.SLACK_BOT_TOKEN) {
-    outputRegistry.register(new SlackNotifierChannel(config));
-  }
+  // Always register Slack notifier — bot token is resolved from env var
+  // or from DB-stored credentials (via CredentialResolver) at delivery time.
+  outputRegistry.register(new SlackNotifierChannel(config, credentialResolver));
 
   // Start result worker
   const resultWorker = createResultWorker(config, db, outputRegistry);
