@@ -12,11 +12,15 @@
 <body>
   <div x-data="adminDashboard">
 
-    <!-- ── Navbar ─────────────────────────────────────── -->
     <nav class="navbar">
       <div class="navbar-brand">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-        ticket-to-pr
+        <div class="brand-mark">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+        </div>
+        <div>
+          <span class="brand-title">ticket-to-pr</span>
+          <span class="brand-subtitle">Control Room</span>
+        </div>
       </div>
 
       <div class="navbar-tabs">
@@ -28,15 +32,44 @@
 
       <div class="navbar-actions">
         <a href="/admin/jobs/" class="btn btn-primary">Jobs</a>
-        <button class="btn btn-secondary" @click="loadIntegrations()">Refresh</button>
+        <button class="btn btn-secondary" @click="loadIntegrations()">Sync</button>
       </div>
     </nav>
 
     <div class="container">
+      <section class="hero">
+        <div class="hero-copy">
+          <p class="eyebrow">Admin</p>
+          <h1>Run your support-to-code pipeline in one place.</h1>
+          <p class="hero-text">Monitor source integrations, switch coding agents, and validate environments before tickets hit execution.</p>
+          <div class="hero-actions">
+            <a href="/admin/jobs/" class="btn btn-primary">Open Jobs</a>
+            <button class="btn btn-secondary" @click="loadIntegrations()">Refresh Integrations</button>
+          </div>
+        </div>
+        <div class="hero-stats">
+          <div class="stat-chip">
+            <span class="stat-label">Source Integrations</span>
+            <strong x-text="sourceIntegrations.length"></strong>
+          </div>
+          <div class="stat-chip">
+            <span class="stat-label">Coding Agents</span>
+            <strong x-text="codingAgentIntegrations.length"></strong>
+          </div>
+          <div class="stat-chip">
+            <span class="stat-label">Connected</span>
+            <strong x-text="integrations.filter(i => i.status === 'connected').length"></strong>
+          </div>
+          <div class="stat-chip">
+            <span class="stat-label">Active Agent</span>
+            <strong x-text="activeCodingAgent || 'None'"></strong>
+          </div>
+        </div>
+      </section>
 
       <!-- Setup status banner -->
       <template x-if="setupMessage">
-        <div class="alert" :class="setupMessage.type === 'success' ? 'alert-success' : 'alert-error'" style="margin-top: 1.25rem;">
+        <div class="alert top-alert" :class="setupMessage.type === 'success' ? 'alert-success' : 'alert-error'">
           <span x-text="setupMessage.text"></span>
           <button class="btn btn-secondary" style="margin-left: auto; padding: 0.25rem 0.5rem; font-size: 0.75rem;" @click="setupMessage = null">Dismiss</button>
         </div>
@@ -44,7 +77,7 @@
 
       <!-- Error banner -->
       <template x-if="error">
-        <div class="alert alert-error" x-text="error" style="margin-top: 1.25rem;"></div>
+        <div class="alert alert-error top-alert" x-text="error"></div>
       </template>
 
       <!-- Loading state -->
