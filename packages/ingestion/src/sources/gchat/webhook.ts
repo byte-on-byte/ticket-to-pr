@@ -58,6 +58,29 @@ export class GChatSource implements TicketSource {
     return creds.webhookToken || null;
   }
 
+  /**
+   * Resolve a GChatClient with auth — prefer DB credentials, fall back to env-var client.
+   */
+  private async ensureClient(tenantId: string): Promise<GChatClient> {
+    if (!this.credentialResolver) return this.client;
+
+    try {
+      const creds = await this.credentialResolver.resolve("gchat", tenantId);
+      if (creds.serviceAccountKey || creds.serviceAccountKeyPath || creds.oauthClientId) {
+        return GChatClient.fromCredentials({
+          serviceAccountKey: creds.serviceAccountKey ?? creds.serviceAccountKeyPath,
+          oauthClientId: creds.oauthClientId,
+          oauthClientSecret: creds.oauthClientSecret,
+          oauthRefreshToken: creds.oauthRefreshToken,
+        });
+      }
+    } catch (err) {
+      logger.warn({ tenantId, error: err }, "Failed to resolve GChat credentials from DB");
+    }
+
+    return this.client;
+  }
+
   registerRoutes(app: FastifyInstance): void {
     app.post("/webhooks/gchat", async (request, reply) => {
       // Verify bearer token
@@ -139,7 +162,8 @@ export class GChatSource implements TicketSource {
 
       if (spaceName && threadName) {
         try {
-          const threadMessages = await this.client.fetchThreadMessages(spaceName, threadName);
+          const resolvedClient = await this.ensureClient(resolved.tenantId);
+          const threadMessages = await resolvedClient.fetchThreadMessages(spaceName, threadName);
 
           if (threadMessages.length > 0) {
             logger.info(

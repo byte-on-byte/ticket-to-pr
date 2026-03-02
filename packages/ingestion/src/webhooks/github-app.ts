@@ -30,6 +30,7 @@ async function resolveWebhookSecret(
   payload: any,
   config: Config,
   credentialResolver: CredentialResolver,
+  db: NodePgDatabase<typeof schema>,
 ): Promise<string | null> {
   // Try to determine the tenant from the payload (installation account login)
   const orgLogin = payload?.installation?.account?.login as string | undefined;
@@ -52,6 +53,23 @@ async function resolveWebhookSecret(
     } catch {
       // Fall through
     }
+  }
+
+  // Try the first active tenant as a fallback (covers ping events and
+  // cases where the payload login doesn't match the stored tenant ID)
+  try {
+    const [firstTenant] = await db
+      .select({ tenantId: schema.tenants.tenantId })
+      .from(schema.tenants)
+      .where(eq(schema.tenants.status, "active"))
+      .limit(1);
+
+    if (firstTenant) {
+      const creds = await credentialResolver.resolve("github", firstTenant.tenantId);
+      if (creds.webhookSecret) return creds.webhookSecret;
+    }
+  } catch {
+    // Fall through
   }
 
   // Fall back to env var (legacy/global config)
@@ -83,7 +101,7 @@ export function registerGitHubAppWebhook(
     // Parse payload first to determine which tenant's secret to use
     const payload = typeof request.body === "string" ? JSON.parse(request.body) : request.body;
 
-    const secret = await resolveWebhookSecret(payload, config, credentialResolver);
+    const secret = await resolveWebhookSecret(payload, config, credentialResolver, db);
     if (!secret) {
       log.warn("No webhook secret found — cannot verify signature");
       throw new WebhookVerificationError("No webhook secret configured");

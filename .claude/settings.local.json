@@ -18,7 +18,10 @@
       "Bash(docker exec:*)",
       "Bash(kill 12675:*)",
       "Bash(ps:*)",
-      "Bash(kill:*)"
+      "Bash(kill:*)",
+      "Bash(PGPASSWORD=ticketpr psql:*)",
+      "Bash(npm run:*)",
+      "Bash(docker compose:*)"
     ]
   }
 }
