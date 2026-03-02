@@ -1,14 +1,21 @@
 import type { OutputChannel, OutputPayload } from "../types.js";
 import type { Config } from "../../config.js";
+import type { CredentialResolver } from "../../services/credential-resolver.js";
 import { GChatClient } from "../../sources/gchat/client.js";
 import { logger } from "../../shared/logger.js";
 
 export class GChatNotifierChannel implements OutputChannel {
   readonly channelId = "gchat-notifier";
-  private client: GChatClient;
+  private client: GChatClient | null;
+  private credentialResolver: CredentialResolver | null;
 
-  constructor(config: Config) {
-    this.client = new GChatClient(config);
+  constructor(config: Config, credentialResolver?: CredentialResolver) {
+    this.client =
+      config.GCHAT_SERVICE_ACCOUNT_KEY_PATH ||
+      (config.GCHAT_OAUTH_CLIENT_ID && config.GCHAT_OAUTH_CLIENT_SECRET && config.GCHAT_OAUTH_REFRESH_TOKEN)
+        ? new GChatClient(config)
+        : null;
+    this.credentialResolver = credentialResolver ?? null;
   }
 
   canHandle(payload: OutputPayload): boolean {
@@ -19,13 +26,46 @@ export class GChatNotifierChannel implements OutputChannel {
     );
   }
 
+  /**
+   * Resolve a GChatClient — use env-var client if available, otherwise
+   * look up credentials from DB-stored credentials for this tenant.
+   */
+  private async ensureClient(tenantId: string): Promise<GChatClient | null> {
+    if (this.client) return this.client;
+    if (!this.credentialResolver) return null;
+
+    try {
+      const creds = await this.credentialResolver.resolve("gchat", tenantId);
+      if (creds.serviceAccountKey || creds.serviceAccountKeyPath || creds.oauthClientId) {
+        return GChatClient.fromCredentials({
+          serviceAccountKey: creds.serviceAccountKey ?? creds.serviceAccountKeyPath,
+          oauthClientId: creds.oauthClientId,
+          oauthClientSecret: creds.oauthClientSecret,
+          oauthRefreshToken: creds.oauthRefreshToken,
+        });
+      }
+    } catch (err) {
+      logger.warn({ tenantId, error: err }, "Failed to resolve GChat credentials from DB");
+    }
+    return null;
+  }
+
   async deliver(payload: OutputPayload): Promise<void> {
     const spaceName = payload.replyMetadata!.gchat_space as string;
     const threadName = payload.replyMetadata!.gchat_thread as string;
     const message = this.formatMessage(payload);
 
+    const client = await this.ensureClient(payload.tenantId);
+    if (!client) {
+      logger.warn(
+        { tenantId: payload.tenantId, spaceName },
+        "No GChat credentials available — skipping notification",
+      );
+      return;
+    }
+
     try {
-      await this.client.postThreadReply(spaceName, threadName, message);
+      await client.postThreadReply(spaceName, threadName, message);
       logger.info(
         { spaceName, threadName, type: payload.type },
         "GChat notification sent",

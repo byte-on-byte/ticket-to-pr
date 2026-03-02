@@ -7,10 +7,7 @@ const STEP_LABELS = [
   "Infrastructure",
   "Database",
   "Base URL",
-  "GitHub",
-  "Orchestrator",
-  "Coding Agent",
-  "Webhooks",
+  "OpenAI Key",
   "Complete",
 ];
 
@@ -92,17 +89,21 @@ export function summary(integrations: IntegrationSummaryItem[], baseUrl?: string
       ? chalk.green("✔")
       : item.status === "configured"
         ? chalk.yellow("✔")
-        : item.status === "error"
-          ? chalk.red("✘")
-          : chalk.gray("○");
+        : item.status === "disconnected"
+          ? chalk.hex("#f59e0b")("⏸")
+          : item.status === "error"
+            ? chalk.red("✘")
+            : chalk.gray("○");
 
     const statusLabel = item.status === "connected"
       ? chalk.green("Connected")
       : item.status === "configured"
         ? chalk.yellow("Configured")
-        : item.status === "error"
-          ? chalk.red("Error")
-          : chalk.gray("Skipped");
+        : item.status === "disconnected"
+          ? chalk.hex("#f59e0b")("Disconnected")
+          : item.status === "error"
+            ? chalk.red("Error")
+            : chalk.gray("Skipped");
 
     const detail = item.detail ? chalk.gray(` (${item.detail})`) : "";
     console.log(`  ${item.name.padEnd(14)} ${icon} ${statusLabel}${detail}`);

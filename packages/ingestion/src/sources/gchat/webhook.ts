@@ -120,6 +120,12 @@ export class GChatSource implements TicketSource {
         metadata: { gchat_space: sourceIdentifier },
       });
 
+      // Skip processing if the tenant has been deactivated
+      if (resolved.tenantStatus === "inactive" || resolved.tenantStatus === "suspended") {
+        logger.warn({ tenantId: resolved.tenantId }, "Tenant is inactive, skipping webhook");
+        return reply.status(200).send({ text: "" });
+      }
+
       // Normalize (returns null for non-MESSAGE events)
       const normalized = mapGChatToNormalized(event, resolved.tenantId);
 
@@ -142,7 +148,7 @@ export class GChatSource implements TicketSource {
             );
 
             // Describe image attachments in each message
-            const enrichedThread = await this.enrichWithImageDescriptions(threadMessages);
+            const enrichedThread = await this.enrichWithImageDescriptions(threadMessages, resolved.tenantId);
 
             // Replace thread with full context
             normalized.thread = enrichedThread;
@@ -313,6 +319,7 @@ export class GChatSource implements TicketSource {
 
   private async enrichWithImageDescriptions(
     messages: GChatThreadMessage[],
+    tenantId?: string,
   ): Promise<ThreadMessage[]> {
     const enriched: ThreadMessage[] = [];
 
@@ -334,6 +341,8 @@ export class GChatSource implements TicketSource {
               imageBuffer,
               att.contentType!,
               this.config,
+              this.credentialResolver,
+              tenantId,
             );
             body += `\n[Image: ${description}]`;
           } catch (err) {

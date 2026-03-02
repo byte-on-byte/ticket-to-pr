@@ -13,6 +13,8 @@ export interface ResolveOptions {
 export interface ResolvedTenant {
   tenantId: string;
   source: "connection_lookup" | "config_override" | "tenant_match" | "new_tenant";
+  /** Tenant status from DB. Null if status could not be determined. */
+  tenantStatus?: string | null;
 }
 
 export class TenantResolver {
@@ -46,13 +48,19 @@ export class TenantResolver {
       .limit(1);
 
     if (existing.length > 0) {
+      // Fetch tenant status to let callers know if tenant is active
+      const [tenantRow] = await this.db
+        .select({ status: tenants.status })
+        .from(tenants)
+        .where(eq(tenants.tenantId, existing[0].tenantId))
+        .limit(1);
       log.debug({ tenantId: existing[0].tenantId }, "Resolved tenant via connection lookup");
-      return { tenantId: existing[0].tenantId, source: "connection_lookup" };
+      return { tenantId: existing[0].tenantId, source: "connection_lookup", tenantStatus: tenantRow?.status ?? null };
     }
 
     // Step 3: Match existing tenant where sourceIdentifier == tenantId
     const matchingTenant = await this.db
-      .select({ tenantId: tenants.tenantId })
+      .select({ tenantId: tenants.tenantId, status: tenants.status })
       .from(tenants)
       .where(eq(tenants.tenantId, sourceIdentifier))
       .limit(1);
@@ -60,7 +68,7 @@ export class TenantResolver {
     if (matchingTenant.length > 0) {
       await this.upsertConnection(sourceType, sourceIdentifier, sourceIdentifier, opts.metadata);
       log.info({ tenantId: sourceIdentifier }, "Resolved tenant via tenant match");
-      return { tenantId: sourceIdentifier, source: "tenant_match" };
+      return { tenantId: sourceIdentifier, source: "tenant_match", tenantStatus: matchingTenant[0].status };
     }
 
     // Step 4: Create new tenant + connection
@@ -89,7 +97,8 @@ export class TenantResolver {
             githubInstallationId: opts.githubInstallationId,
           }),
           ...(opts.githubOrg !== undefined && { githubOrg: opts.githubOrg }),
-          status: "active",
+          // Don't force status to "active" — respect explicit deactivation.
+          // Only the installation webhook and reconnect flow should reactivate.
           updatedAt: new Date(),
         },
       });

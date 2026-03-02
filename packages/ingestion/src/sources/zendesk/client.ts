@@ -13,6 +13,18 @@ export class ZendeskClient {
     ).toString("base64");
   }
 
+  /**
+   * Create a ZendeskClient from explicit credential values (e.g. from DB).
+   */
+  static fromCredentials(subdomain: string, email: string, apiToken: string): ZendeskClient {
+    const client = Object.create(ZendeskClient.prototype) as ZendeskClient;
+    client.baseUrl = `https://${subdomain}.zendesk.com/api/v2`;
+    client.authHeader = Buffer.from(
+      `${email}/token:${apiToken}`,
+    ).toString("base64");
+    return client;
+  }
+
   async fetchTicketComments(ticketId: string): Promise<ThreadMessage[]> {
     const response = await fetch(
       `${this.baseUrl}/tickets/${ticketId}/comments.json`,

@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 
-export type IntegrationId = "github" | "zendesk" | "gchat" | "slack" | "codex" | "claude_code" | "opencode";
+export type IntegrationId = "github" | "zendesk" | "gchat" | "slack" | "codex" | "claude_code" | "opencode" | "openai";
 
 export type IntegrationCategory = "source" | "coding_agent";
 
@@ -8,6 +8,7 @@ export type ConnectionStatus =
   | "not_configured"
   | "configured"
   | "connected"
+  | "disconnected"
   | "error";
 
 export type SetupMethod = "oauth" | "manifest" | "api_key" | "file_upload" | "guided" | "device_code";
@@ -90,4 +91,7 @@ export interface IntegrationProvider {
 
   /** Tear down integration (revoke tokens, delete webhooks). */
   disconnect?(tenantId: string): Promise<void>;
+
+  /** Reactivate a previously disconnected integration. */
+  reconnect?(tenantId: string): Promise<void>;
 }

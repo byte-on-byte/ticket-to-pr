@@ -106,6 +106,7 @@ async def generate_profile_for_repo(
     clone_url: str,
     branch: str,
     auth_token: str | None = None,
+    openai_api_key: str = "",
 ) -> dict[str, Any]:
     """Clone a repo (shallow), read key files, use LLM to generate a structured profile."""
     log = logger.bind(repo=repo_name)
@@ -157,7 +158,8 @@ async def generate_profile_for_repo(
         tree=tree,
     )
 
-    client = openai.OpenAI(api_key=settings.openai_api_key)
+    effective_key = openai_api_key or settings.openai_api_key
+    client = openai.OpenAI(api_key=effective_key)
     response = client.chat.completions.create(
         model=settings.openai_model,
         max_tokens=1024,

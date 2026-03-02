@@ -142,6 +142,13 @@ export class ZendeskSource implements TicketSource {
         explicitTenantId: effectiveTenantId,
         metadata: { zendesk_subdomain: sourceIdentifier },
       });
+
+      // Skip processing if the tenant has been deactivated
+      if (resolved.tenantStatus === "inactive" || resolved.tenantStatus === "suspended") {
+        logger.warn({ tenantId: resolved.tenantId }, "Tenant is inactive, skipping webhook");
+        return reply.status(200).send({ received: true, skipped: "tenant_inactive" });
+      }
+
       const normalized = mapZendeskToNormalized(parsed.data, resolved.tenantId);
 
       // Fetch thread comments (use threadId, not the composite externalId)

@@ -10,6 +10,7 @@ document.addEventListener("alpine:init", () => {
     activeCodingAgent: null,
     activeTab: "sources",
     serviceBaseUrl: window.location.origin,
+    setupProgress: null,
 
     setTab(tab) {
       this.activeTab = tab;
@@ -35,14 +36,21 @@ document.addEventListener("alpine:init", () => {
       const setup = params.get("setup");
       const status = params.get("status");
       if (setup && status) {
-        this.setupMessage = {
-          type: status === "success" ? "success" : "error",
-          text:
-            status === "success"
-              ? `${setup} connected successfully!`
-              : `${setup} setup failed. Please try again.`,
-        };
-        window.history.replaceState({}, "", "/admin/");
+        // GitHub app_created is handled by the githubSetup component (step 3)
+        if (setup === "github" && status === "app_created") {
+          // Don't clear params here — githubSetup reads them in its init()
+          this.expandedId = "github"; // Auto-open the GitHub setup modal
+        } else {
+          this.setupMessage = {
+            type: status === "success" ? "success" : "error",
+            text:
+              status === "success"
+                ? `${setup} connected successfully!`
+                : `${setup} setup failed. Please try again.`,
+          };
+          window.history.replaceState({}, "", "/admin/");
+        }
+        this.$nextTick(() => this.loadSetupProgress());
       }
 
       // Fetch the service base URL from server config (uses SERVICE_BASE_URL env)
@@ -56,6 +64,7 @@ document.addEventListener("alpine:init", () => {
 
       await this.loadIntegrations();
       await this.loadActiveCodingAgent();
+      await this.loadSetupProgress();
 
       // Periodically re-check integration statuses (every 30s)
       this._healthPollTimer = setInterval(() => this.pollStatuses(), 30000);
@@ -89,6 +98,15 @@ document.addEventListener("alpine:init", () => {
         const response = await fetch("/api/admin/integrations");
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         this.integrations = await response.json();
+        // Also refresh setup progress since integration status may have changed
+        this.loadSetupProgress();
+        // Auto-run health checks for "configured" integrations so they
+        // transition to "connected" without manual intervention.
+        for (const integration of this.integrations) {
+          if (integration.status === "configured") {
+            this.runHealthCheck(integration.id);
+          }
+        }
       } catch (err) {
         this.error = `Failed to load integrations: ${err.message}`;
       } finally {
@@ -102,6 +120,21 @@ document.addEventListener("alpine:init", () => {
         if (response.ok) {
           const data = await response.json();
           this.activeCodingAgent = data.activeCodingAgent;
+        }
+      } catch {
+        // Silently ignore
+      }
+    },
+
+    get setupIncomplete() {
+      return this.setupProgress && this.setupProgress.completed < this.setupProgress.total;
+    },
+
+    async loadSetupProgress() {
+      try {
+        const response = await fetch("/api/admin/setup-progress");
+        if (response.ok) {
+          this.setupProgress = await response.json();
         }
       } catch {
         // Silently ignore
@@ -136,6 +169,7 @@ document.addEventListener("alpine:init", () => {
         not_configured: "Not Configured",
         configured: "Configured",
         connected: "Connected",
+        disconnected: "Disconnected",
         error: "Error",
       };
       return labels[status] || status;
@@ -183,13 +217,18 @@ document.addEventListener("alpine:init", () => {
             ? "connected"
             : "error";
         }
+        await this.loadSetupProgress();
       } catch (err) {
         this.error = `Health check failed: ${err.message}`;
       }
     },
 
     async disconnect(id) {
-      if (!confirm(`Disconnect ${id}? This will remove stored credentials.`)) {
+      const isGitHub = id === "github";
+      const message = isGitHub
+        ? "Disconnect GitHub? The tenant will be deactivated but credentials are preserved so you can reconnect later."
+        : `Disconnect ${id}? This will remove stored credentials.`;
+      if (!confirm(message)) {
         return;
       }
       try {
@@ -205,7 +244,7 @@ document.addEventListener("alpine:init", () => {
         // Immediately update local state so the UI reflects the disconnect
         const idx = this.integrations.findIndex((i) => i.id === id);
         if (idx !== -1) {
-          this.integrations[idx].status = "not_configured";
+          this.integrations[idx].status = isGitHub ? "disconnected" : "not_configured";
           this.integrations[idx].lastHealthCheck = null;
         }
         if (this.activeCodingAgent === id) {
@@ -213,15 +252,94 @@ document.addEventListener("alpine:init", () => {
         }
         // Re-fetch from server to confirm
         await this.loadIntegrations();
+        await this.loadSetupProgress();
       } catch (err) {
         this.error = `Disconnect failed: ${err.message}`;
+      }
+    },
+
+    async reconnect(id) {
+      try {
+        const response = await fetch(`/api/admin/integrations/${id}/reconnect`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        if (!response.ok) {
+          const data = await response.json();
+          throw new Error(data.error || `HTTP ${response.status}`);
+        }
+        await this.loadIntegrations();
+        await this.loadSetupProgress();
+      } catch (err) {
+        this.error = `Reconnect failed: ${err.message}`;
       }
     },
   }));
 
   Alpine.data("githubSetup", () => ({
+    step: 1, // 1=account type, 2=waiting (redirect), 3=install, 4=done
+    ownerType: "org", // "user" or "org"
+    ownerName: "",
+    appSlug: null,
+    tenantId: null,
     loading: false,
     error: null,
+    installPollTimer: null,
+    installed: false,
+
+    async init() {
+      // Check if we were redirected back from GitHub with app_created status
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("setup") === "github" && params.get("status") === "app_created") {
+        this.appSlug = params.get("appSlug");
+        this.tenantId = params.get("tenant");
+        this.step = 3; // Jump to installation step
+        window.history.replaceState({}, "", "/admin/");
+        this.startInstallPoll();
+        return;
+      }
+
+      // If integration is already configured (modal reopened), load current state
+      await this.loadExistingState();
+    },
+
+    async loadExistingState() {
+      try {
+        const res = await fetch("/api/admin/integrations/github");
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.status === "not_configured") return; // Stay on step 1
+
+        // Query installation-status — omit tenantId to let the server resolve the default
+        const statusRes = await fetch("/api/admin/integrations/github/installation-status");
+        if (!statusRes.ok) {
+          // Can't determine state — show done screen
+          this.step = 4;
+          this.installed = data.status === "connected";
+          return;
+        }
+
+        const statusData = await statusRes.json();
+        this.tenantId = statusData.tenantId || null;
+        this.appSlug = statusData.appSlug || null;
+
+        if (statusData.installed) {
+          this.installed = true;
+          this.step = 4;
+        } else if (this.appSlug) {
+          // App created but not yet installed — show install step
+          this.step = 3;
+          this.startInstallPoll();
+        } else {
+          // Configured but no appSlug — show done
+          this.step = 4;
+          this.installed = false;
+        }
+      } catch {
+        // Ignore — stay on step 1
+      }
+    },
 
     async startManifestFlow() {
       this.loading = true;
@@ -232,9 +350,16 @@ document.addEventListener("alpine:init", () => {
           {
             method: "POST",
             headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              ownerType: this.ownerType,
+              ownerName: this.ownerType === "org" ? this.ownerName : undefined,
+            }),
           },
         );
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        if (!response.ok) {
+          const data = await response.json();
+          throw new Error(data.error || `HTTP ${response.status}`);
+        }
         const data = await response.json();
 
         // Create a form and submit to GitHub
@@ -254,6 +379,53 @@ document.addEventListener("alpine:init", () => {
         this.error = err.message;
         this.loading = false;
       }
+    },
+
+    get installUrl() {
+      if (!this.appSlug) return null;
+      return `https://github.com/apps/${this.appSlug}/installations/new`;
+    },
+
+    openInstallPage() {
+      if (this.installUrl) {
+        window.open(this.installUrl, "_blank");
+      }
+    },
+
+    startInstallPoll() {
+      if (!this.tenantId) return;
+      this.installPollTimer = setInterval(() => this.checkInstallation(), 3000);
+    },
+
+    async checkInstallation() {
+      if (!this.tenantId) return;
+      try {
+        const res = await fetch(
+          `/api/admin/integrations/github/installation-status?tenantId=${encodeURIComponent(this.tenantId)}`,
+        );
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.installed) {
+          this.installed = true;
+          this.step = 4;
+          clearInterval(this.installPollTimer);
+          this.installPollTimer = null;
+          // Refresh parent integrations + progress
+          this.$dispatch("github-installed");
+        }
+      } catch {
+        // Keep polling
+      }
+    },
+
+    skipInstall() {
+      clearInterval(this.installPollTimer);
+      this.installPollTimer = null;
+      this.step = 4;
+    },
+
+    destroy() {
+      if (this.installPollTimer) clearInterval(this.installPollTimer);
     },
   }));
 

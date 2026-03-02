@@ -35,11 +35,11 @@ async function main() {
   const { runSetup } = await import("./setup.js");
   const { banner, error, info, heading, spinner, summary } = await import("./ui.js");
 
-  type CliIntegrationId = "github" | "zendesk" | "gchat" | "slack" | "codex" | "claude_code" | "opencode";
+  type CliIntegrationId = "github" | "zendesk" | "gchat" | "slack" | "codex" | "claude_code" | "opencode" | "openai";
   interface IntegrationSummaryItem {
     id: CliIntegrationId;
     name: string;
-    status: "not_configured" | "configured" | "connected" | "error";
+    status: "not_configured" | "configured" | "connected" | "disconnected" | "error";
     detail?: string;
   }
 
@@ -71,12 +71,11 @@ async function main() {
     process.exit(1);
   }
 
-  // For setup in interactive mode, skip upfront checks — the flow handles everything
+  // For setup in interactive mode, skip upfront checks — the flow handles everything.
+  // The simplified 5-step flow only needs infra, DB, base URL, OpenAI key, and
+  // then starts services. GitHub/agent/webhook config is done in the admin UI.
   if (command === "setup" && !nonInteractive) {
-    // Initialize registry (doesn't need DB)
     const registry = new IntegrationRegistry();
-
-    // We might not have a DB yet — that's OK for interactive setup
     let db = null;
     let credentialResolver: InstanceType<typeof CredentialResolver> | null = null;
 
@@ -85,53 +84,12 @@ async function main() {
       credentialResolver = new CredentialResolver(db, config);
     }
 
-    // Register providers (they'll be used once DB is available)
-    const registerProviders = (
-      cfg: typeof config,
-      database: any,
-      cr: InstanceType<typeof CredentialResolver>,
-    ) => {
-      const githubProvider = new GitHubProvider(cfg, database);
-      githubProvider.setCredentialResolver(cr);
-      registry.register(githubProvider);
-
-      const zendeskProvider = new ZendeskProvider(cfg, database);
-      zendeskProvider.setCredentialResolver(cr);
-      registry.register(zendeskProvider);
-
-      const gchatProvider = new GChatProvider(cfg, database);
-      gchatProvider.setCredentialResolver(cr);
-      registry.register(gchatProvider);
-
-      const slackProvider = new SlackProvider(cfg, database);
-      slackProvider.setCredentialResolver(cr);
-      registry.register(slackProvider);
-
-      const codexProvider = new CodexProvider(cfg, database);
-      codexProvider.setCredentialResolver(cr);
-      registry.register(codexProvider);
-
-      const claudeCodeProvider = new ClaudeCodeProvider(cfg, database);
-      claudeCodeProvider.setCredentialResolver(cr);
-      registry.register(claudeCodeProvider);
-
-      const openCodeProvider = new OpenCodeProvider(cfg, database);
-      openCodeProvider.setCredentialResolver(cr);
-      registry.register(openCodeProvider);
-    };
-
-    if (db && credentialResolver) {
-      registerProviders(config, db, credentialResolver);
-    }
-
     try {
       await runSetup(db, config, registry, credentialResolver!, {
         nonInteractive: false,
         getDb: (uri: string) => {
           const newDb = getDb(uri);
-          // Re-register providers with the new DB
-          const cr = new CredentialResolver(newDb, loadConfig());
-          registerProviders(loadConfig(), newDb, cr);
+          credentialResolver = new CredentialResolver(newDb, loadConfig());
           return newDb;
         },
         reloadConfig: () => loadConfig(),
@@ -294,7 +252,7 @@ function printUsage(): void {
     npx ttpr <command> [options]
 
   Commands:
-    setup     Guided setup wizard (8-step onboarding)
+    setup     Guided setup wizard (5-step onboarding)
     status    Show connection status for all integrations
     health    Run health checks and report results
 

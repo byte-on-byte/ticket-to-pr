@@ -84,28 +84,12 @@ IMPORTANT: You MUST write `_result.json` before finishing. Always include the `c
 
 
 def _global_fallback_credentials(backend_id: str) -> dict:
-    """Map old global env var settings to credential dicts for backward compat."""
-    if backend_id in ("codex",):
-        creds = {}
-        if settings.codex_api_key:
-            creds["apiKey"] = settings.codex_api_key
-        if settings.codex_model:
-            creds["model"] = settings.codex_model
-        return creds
-    if backend_id in ("claude", "claude_code"):
-        return {}  # Claude Code SDK reads ANTHROPIC_API_KEY from env
-    if backend_id == "opencode":
-        creds: dict = {}
-        if settings.opencode_model:
-            creds["model"] = settings.opencode_model
-        # OpenCode can use OpenAI or Anthropic — fall back to available API key
-        if settings.codex_api_key:
-            creds["apiKey"] = settings.codex_api_key
-            creds["provider"] = "openai"
-        elif settings.openai_api_key:
-            creds["apiKey"] = settings.openai_api_key
-            creds["provider"] = "openai"
-        return creds
+    """Legacy fallback — returns empty dict.
+
+    All credentials are now resolved from the integration_configs DB table
+    via CredentialReader. This function is kept as a no-op for backward
+    compatibility with the call site in AgentLaunchStage.execute().
+    """
     return {}
 
 

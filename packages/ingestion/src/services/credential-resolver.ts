@@ -187,6 +187,10 @@ export class CredentialResolver {
         return this.pickDefined({
           apiKey: this.config.OPENCODE_API_KEY,
         });
+      case "openai":
+        return this.pickDefined({
+          apiKey: this.config.OPENAI_API_KEY,
+        });
       default:
         return {};
     }

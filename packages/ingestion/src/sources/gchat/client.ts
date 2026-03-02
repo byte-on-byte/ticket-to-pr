@@ -68,6 +68,50 @@ export class GChatClient {
     }
   }
 
+  /**
+   * Create a GChatClient from explicit credential values (e.g. from DB).
+   * Accepts the service account key JSON content directly (not a file path),
+   * and/or OAuth client credentials.
+   */
+  static fromCredentials(creds: {
+    serviceAccountKey?: string;
+    oauthClientId?: string;
+    oauthClientSecret?: string;
+    oauthRefreshToken?: string;
+  }): GChatClient {
+    const client = Object.create(GChatClient.prototype) as GChatClient;
+    client.botAuth = null;
+    client.userAuth = null;
+
+    if (creds.serviceAccountKey) {
+      try {
+        const keyData = JSON.parse(creds.serviceAccountKey);
+        client.botAuth = new GoogleAuth({
+          credentials: keyData,
+          scopes: ["https://www.googleapis.com/auth/chat.bot"],
+        });
+      } catch {
+        // If it's a file path rather than JSON content, use keyFile
+        client.botAuth = new GoogleAuth({
+          keyFile: creds.serviceAccountKey,
+          scopes: ["https://www.googleapis.com/auth/chat.bot"],
+        });
+      }
+    }
+
+    if (creds.oauthClientId && creds.oauthClientSecret && creds.oauthRefreshToken) {
+      client.userAuth = new OAuth2Client(
+        creds.oauthClientId,
+        creds.oauthClientSecret,
+      );
+      client.userAuth.setCredentials({
+        refresh_token: creds.oauthRefreshToken,
+      });
+    }
+
+    return client;
+  }
+
   async postThreadReply(
     spaceName: string,
     threadName: string,

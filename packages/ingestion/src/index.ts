@@ -1,5 +1,6 @@
 import "dotenv/config";
 import Fastify from "fastify";
+import { eq } from "drizzle-orm";
 import { loadConfig } from "./config.js";
 import { logger } from "./shared/logger.js";
 import { AppError } from "./shared/errors.js";
@@ -88,6 +89,21 @@ async function main() {
   const credentialResolver = new CredentialResolver(db, config);
   const integrationRegistry = new IntegrationRegistry();
 
+  // Wire up tenant status checker so the registry can detect inactive tenants
+  integrationRegistry.setTenantStatusChecker(async (tenantId) => {
+    try {
+      const { tenants: tenantsTable } = await import("./db/schema.js");
+      const [row] = await db
+        .select({ status: tenantsTable.status })
+        .from(tenantsTable)
+        .where(eq(tenantsTable.tenantId, tenantId))
+        .limit(1);
+      return row?.status ?? null;
+    } catch {
+      return null;
+    }
+  });
+
   // Register integration providers
   const githubProvider = new GitHubProvider(config, db);
   githubProvider.setCredentialResolver(credentialResolver);
@@ -145,23 +161,25 @@ async function main() {
     source.registerRoutes(app);
   }
 
-  // Register GitHub App webhook (tenant onboarding)
-  if (config.GITHUB_APP_WEBHOOK_SECRET) {
-    registerGitHubAppWebhook(app, config, db, tenantResolver);
-  }
+  // Register GitHub App webhook (tenant onboarding).
+  // Always registered — webhook secret is resolved per-request from DB or env.
+  registerGitHubAppWebhook(app, config, db, tenantResolver, credentialResolver);
 
   // Register output channels
   const outputRegistry = new OutputRegistry();
 
-  if (config.GITHUB_APP_ID && config.GITHUB_APP_PRIVATE_KEY_PATH) {
-    outputRegistry.register(new GitHubPRChannel(config, db));
-  }
-  if (config.ZENDESK_SUBDOMAIN) {
-    outputRegistry.register(new ZendeskNotifierChannel(config));
-  }
-  if (config.GCHAT_SERVICE_ACCOUNT_KEY_PATH) {
-    outputRegistry.register(new GChatNotifierChannel(config));
-  }
+  // Always register GitHub PR channel — credentials (appId, privateKey)
+  // resolved from DB or env vars at delivery time via CredentialResolver.
+  outputRegistry.register(new GitHubPRChannel(config, db, credentialResolver));
+
+  // Always register Zendesk notifier — credentials are resolved from env var
+  // or from DB-stored credentials (via CredentialResolver) at delivery time.
+  outputRegistry.register(new ZendeskNotifierChannel(config, credentialResolver));
+
+  // Always register GChat notifier — credentials are resolved from env var
+  // or from DB-stored credentials (via CredentialResolver) at delivery time.
+  outputRegistry.register(new GChatNotifierChannel(config, credentialResolver));
+
   // Always register Slack notifier — bot token is resolved from env var
   // or from DB-stored credentials (via CredentialResolver) at delivery time.
   outputRegistry.register(new SlackNotifierChannel(config, credentialResolver));

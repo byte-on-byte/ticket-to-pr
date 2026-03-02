@@ -1,8 +1,3 @@
-import { execFile as execFileCb } from "node:child_process";
-import { createConnection } from "node:net";
-import { promisify } from "node:util";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { confirm } from "@inquirer/prompts";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
@@ -15,12 +10,8 @@ import { OnboardingStateManager, createEmptyState, type OnboardingState } from "
 import { runInfrastructureStep } from "./steps/infrastructure.js";
 import { runMigrationStep } from "./steps/migration.js";
 import { runBaseUrlStep } from "./steps/base-url.js";
-import { runGitHubStep } from "./steps/github.js";
-import { runOrchestratorStep } from "./steps/orchestrator.js";
-import { runCodingAgentStep } from "./steps/coding-agent.js";
-import { runWebhooksStep } from "./steps/webhooks.js";
+import { runOpenAiKeyStep } from "./steps/orchestrator.js";
 import { runCompleteStep } from "./steps/complete.js";
-import { TenantResolver } from "../services/tenant-resolver.js";
 import { tenants, environmentConfigs } from "../db/schema.js";
 
 export interface SetupOptions {
@@ -28,11 +19,12 @@ export interface SetupOptions {
 }
 
 /**
- * Guided 8-step onboarding flow.
+ * Guided 5-step onboarding flow.
  *
  * Steps 1-2 run before a DB connection is available (infrastructure + migration).
- * After step 2, the DB is connected and the flow can optionally hand off to the web UI.
- * Steps 3-8 require DB + registry.
+ * After step 2, the DB is connected.
+ * Steps 3-4 collect base URL and OpenAI key.
+ * Step 5 starts both services and prints the admin URL for remaining setup.
  */
 export async function runSetup(
   db: NodePgDatabase<any> | null,
@@ -59,7 +51,7 @@ export async function runSetup(
   // Try to resume existing session
   let state = await stateManager.load();
   if (state && state.completedSteps.length > 0) {
-    info(`Found existing setup session (step ${state.currentStep} of 8)`);
+    info(`Found existing setup session (step ${state.currentStep} of 5)`);
     const resume = await confirm({
       message: "Resume where you left off?",
       default: true,
@@ -117,16 +109,6 @@ export async function runSetup(
     config = options.reloadConfig();
   }
 
-  // Start the ingestion server in Docker so localhost:{PORT} is functional
-  // (needed for GitHub manifest callback, webhook URL verification, etc.)
-  const port = config.PORT;
-  const serverAlreadyRunning = await isPortInUse(port);
-  if (!serverAlreadyRunning) {
-    await startIngestionDocker(port);
-  } else {
-    info(`Ingestion server already running on port ${port}`);
-  }
-
   // ── Step 3: Base URL ──
   if (!state.completedSteps.includes(3)) {
     state.currentStep = 3;
@@ -138,58 +120,34 @@ export async function runSetup(
     renderProgress(state);
   }
 
-  // ── Step 4: GitHub ──
+  // ── Step 4: OpenAI API Key ──
   if (!state.completedSteps.includes(4)) {
     state.currentStep = 4;
     await stateManager.save(state);
-    await runGitHubStep(state, db, registry, credentialResolver);
+
+    // Resolve tenant ID for storing the key in the DB
+    let openaiTenantId: string | undefined;
+    try {
+      const [first] = await db
+        .select({ tenantId: tenants.tenantId })
+        .from(tenants)
+        .where(eq(tenants.status, "active"))
+        .limit(1);
+      openaiTenantId = first?.tenantId ?? "default";
+    } catch {
+      openaiTenantId = "default";
+    }
+
+    await runOpenAiKeyStep(state, credentialResolver, openaiTenantId);
     state.completedSteps.push(4);
     state.currentStep = 5;
-    // Update tenant in state manager
-    if (state.metadata.tenantId) {
-      stateManager.setTenantId(state.metadata.tenantId);
-    }
     await stateManager.save(state);
     renderProgress(state);
   }
 
-  // ── Step 5: Orchestrator ──
-  if (!state.completedSteps.includes(5)) {
-    state.currentStep = 5;
-    await stateManager.save(state);
-    await runOrchestratorStep(state);
-    state.completedSteps.push(5);
-    state.currentStep = 6;
-    await stateManager.save(state);
-    renderProgress(state);
-  }
-
-  // ── Step 6: Coding Agent ──
-  if (!state.completedSteps.includes(6)) {
-    state.currentStep = 6;
-    await stateManager.save(state);
-    await runCodingAgentStep(state, db, registry, credentialResolver);
-    state.completedSteps.push(6);
-    state.currentStep = 7;
-    await stateManager.save(state);
-    renderProgress(state);
-  }
-
-  // ── Step 7: Webhooks ──
-  if (!state.completedSteps.includes(7)) {
-    state.currentStep = 7;
-    await stateManager.save(state);
-    const tenantResolver = new TenantResolver(db);
-    await runWebhooksStep(state, db, config, registry, credentialResolver, tenantResolver);
-    state.completedSteps.push(7);
-    state.currentStep = 8;
-    await stateManager.save(state);
-    renderProgress(state);
-  }
-
-  // ── Step 8: Complete ──
-  state.currentStep = 8;
-  state.completedSteps.push(8);
+  // ── Step 5: Start services + print admin URL ──
+  state.currentStep = 5;
+  state.completedSteps.push(5);
   await runCompleteStep(state, stateManager);
 }
 
@@ -426,65 +384,4 @@ async function runNonInteractiveSetup(
   }
 
   summary(results);
-}
-
-// --- Helpers: ingestion server management ---
-
-const execFile = promisify(execFileCb);
-
-function isPortInUse(port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = createConnection({ port, host: "127.0.0.1" });
-    socket.once("connect", () => {
-      socket.destroy();
-      resolve(true);
-    });
-    socket.once("error", () => {
-      resolve(false);
-    });
-  });
-}
-
-function findProjectRoot(): string {
-  let dir = process.cwd();
-  for (let i = 0; i < 5; i++) {
-    if (existsSync(join(dir, "docker-compose.yml"))) return dir;
-    dir = join(dir, "..");
-  }
-  return join(process.cwd(), "..", "..");
-}
-
-async function startIngestionDocker(port: number): Promise<void> {
-  const projectRoot = findProjectRoot();
-  info(`Starting ingestion server in Docker on port ${port}...`);
-
-  /** Env with Docker credential helper in PATH (macOS Docker Desktop). */
-  const dockerEnv = {
-    ...process.env,
-    PATH: `/Applications/Docker.app/Contents/Resources/bin:${process.env.PATH}`,
-  };
-
-  try {
-    await execFile("docker", ["compose", "up", "-d", "--build", "ingestion"], {
-      cwd: projectRoot,
-      timeout: 120_000,
-      env: dockerEnv,
-    });
-
-    // Wait for the container to start and the port to be available
-    for (let i = 0; i < 15; i++) {
-      const running = await isPortInUse(port);
-      if (running) {
-        success(`Ingestion server running in Docker on port ${port}`);
-        return;
-      }
-      await new Promise((r) => setTimeout(r, 2000));
-    }
-
-    error("Ingestion container started but port not reachable. Continuing without it.");
-    info("Check logs: docker compose logs ingestion");
-  } catch (err) {
-    error(`Could not start ingestion container: ${err instanceof Error ? err.message : String(err)}`);
-    info("You can start it manually later: docker compose up -d ingestion");
-  }
 }

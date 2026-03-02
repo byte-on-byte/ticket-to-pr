@@ -8,9 +8,31 @@ import type {
 import type { CredentialResolver } from "../services/credential-resolver.js";
 import { logger } from "../shared/logger.js";
 
+/** Optional callback to check whether a tenant is currently active. */
+export type TenantStatusChecker = (tenantId: string) => Promise<string | null>;
+
+/** TTL for cached health check results (5 minutes). */
+const HEALTH_CACHE_TTL_MS = 5 * 60 * 1000;
+
+interface CachedHealth {
+  result: HealthCheckResult;
+  cachedAt: number;
+}
+
 export class IntegrationRegistry {
   private providers = new Map<IntegrationId, IntegrationProvider>();
-  private healthCache = new Map<IntegrationId, HealthCheckResult>();
+  /** Keyed by `${integrationId}:${tenantId}` */
+  private healthCache = new Map<string, CachedHealth>();
+  private tenantStatusChecker: TenantStatusChecker | null = null;
+
+  /** Register a callback to check tenant status (active/inactive/suspended). */
+  setTenantStatusChecker(checker: TenantStatusChecker): void {
+    this.tenantStatusChecker = checker;
+  }
+
+  private cacheKey(id: IntegrationId, tenantId: string): string {
+    return `${id}:${tenantId}`;
+  }
 
   register(provider: IntegrationProvider): void {
     this.providers.set(provider.manifest.id, provider);
@@ -28,6 +50,11 @@ export class IntegrationRegistry {
     return Array.from(this.providers.values());
   }
 
+  /** Invalidate cached health result for a specific integration + tenant. */
+  invalidateHealthCache(id: IntegrationId, tenantId: string): void {
+    this.healthCache.delete(this.cacheKey(id, tenantId));
+  }
+
   async getStatus(
     id: IntegrationId,
     tenantId: string,
@@ -38,23 +65,30 @@ export class IntegrationRegistry {
 
     const creds = await credentialResolver.resolve(id, tenantId);
     let status: ConnectionStatus = "not_configured";
+    let healthResult: HealthCheckResult | undefined;
 
     if (Object.keys(creds).length > 0) {
       status = "configured";
-      // Auto-run health check on first access if not cached
-      let cached = this.healthCache.get(id);
-      if (!cached) {
-        try {
-          cached = await provider.checkHealth(tenantId);
-          this.healthCache.set(id, cached);
-        } catch {
-          // Ignore — leave as "configured"
+
+      // For integrations that preserve credentials on disconnect (e.g. GitHub),
+      // check whether the tenant is actually active.
+      if (this.tenantStatusChecker) {
+        const tenantStatus = await this.tenantStatusChecker(tenantId);
+        if (tenantStatus === "inactive" || tenantStatus === "suspended") {
+          status = "disconnected";
         }
       }
-      if (cached?.healthy) {
-        status = "connected";
-      } else if (cached && !cached.healthy) {
-        status = "error";
+
+      // Check cache with TTL — never auto-trigger a health check
+      const key = this.cacheKey(id, tenantId);
+      const cached = this.healthCache.get(key);
+      if (cached && Date.now() - cached.cachedAt < HEALTH_CACHE_TTL_MS) {
+        healthResult = cached.result;
+        if (healthResult.healthy) {
+          status = "connected";
+        } else if (status !== "disconnected") {
+          status = "error";
+        }
       }
     }
 
@@ -62,7 +96,7 @@ export class IntegrationRegistry {
       id,
       manifest: provider.manifest,
       status,
-      lastHealthCheck: this.healthCache.get(id),
+      lastHealthCheck: healthResult,
     };
   }
 
@@ -91,9 +125,11 @@ export class IntegrationRegistry {
       };
     }
 
+    const key = this.cacheKey(id, tenantId);
+
     try {
       const result = await provider.checkHealth(tenantId);
-      this.healthCache.set(id, result);
+      this.healthCache.set(key, { result, cachedAt: Date.now() });
       return result;
     } catch (err) {
       const result: HealthCheckResult = {
@@ -101,7 +137,7 @@ export class IntegrationRegistry {
         message: err instanceof Error ? err.message : "Health check failed",
         checkedAt: new Date().toISOString(),
       };
-      this.healthCache.set(id, result);
+      this.healthCache.set(key, { result, cachedAt: Date.now() });
       return result;
     }
   }

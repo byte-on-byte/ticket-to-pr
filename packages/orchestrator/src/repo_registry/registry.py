@@ -69,13 +69,15 @@ class RepoRegistry:
         ticket_data: dict[str, Any],
         repo_list: list[dict[str, Any]],
         user_hint: str = "",
+        openai_api_key: str = "",
     ) -> list[tuple[str, float]]:
         """Use LLM to resolve multiple relevant repos using rich profile context.
 
         If user_hint is provided (e.g. user replied "use the web app"), it's included
         as additional context so the LLM can interpret the user's intent.
         """
-        client = openai.OpenAI(api_key=settings.openai_api_key)
+        effective_key = openai_api_key or settings.openai_api_key
+        client = openai.OpenAI(api_key=effective_key)
 
         repo_descriptions = []
         for r in repo_list:

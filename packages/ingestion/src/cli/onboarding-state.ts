@@ -22,7 +22,7 @@ export interface OnboardingMetadata {
 }
 
 export interface OnboardingState {
-  currentStep: number;       // 1-8
+  currentStep: number;       // 1-5
   completedSteps: number[];
   metadata: OnboardingMetadata;
 }
