@@ -5,6 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ticket-to-pr Admin</title>
   <link rel="stylesheet" href="assets/admin.css">
+  <script>
+    (function() {
+      var t = localStorage.getItem('theme') || 'dark';
+      document.documentElement.setAttribute('data-theme', t);
+    })();
+  </script>
   <script src="https://accounts.google.com/gsi/client" async></script>
   <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
   <script src="assets/admin.js"></script>
@@ -20,14 +26,19 @@
       </div>
 
       <div class="navbar-tabs">
-        <button class="navbar-tab" :class="{ active: activeTab === 'sources' }" @click="setTab('sources')">Sources</button>
+        <button class="navbar-tab" :class="{ active: activeTab === 'github' }" @click="setTab('github')">GitHub</button>
+        <button class="navbar-tab" :class="{ active: activeTab === 'webhooks' }" @click="setTab('webhooks')">Webhooks</button>
         <button class="navbar-tab" :class="{ active: activeTab === 'agents' }" @click="setTab('agents')">Agents</button>
         <button class="navbar-tab" :class="{ active: activeTab === 'environments' }" @click="setTab('environments')">Environments</button>
         <button class="navbar-tab" :class="{ active: activeTab === 'sessions' }" @click="setTab('sessions')">Sessions</button>
+        <a href="/admin/jobs/" class="navbar-tab">Jobs</a>
       </div>
 
       <div class="navbar-actions">
-        <a href="/admin/jobs/" class="btn btn-primary">Jobs</a>
+        <button class="theme-toggle" @click="toggleTheme()" title="Toggle theme">
+          <svg class="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+          <svg class="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
         <button class="btn btn-secondary" @click="loadIntegrations()">Refresh</button>
       </div>
     </nav>
@@ -83,10 +94,241 @@
         </div>
       </template>
 
-      <!-- ── Tab: Sources ─────────────────────────────── -->
-      <div x-show="!loading && activeTab === 'sources'" class="tab-content">
+      <!-- ── Tab: GitHub ──────────────────────────────── -->
+      <div x-show="!loading && activeTab === 'github'" class="tab-content">
+
+        <!-- GitHub App integration card -->
+        <template x-if="githubIntegration">
+          <div class="integration-grid" style="margin-bottom: 1.5rem;">
+            <div class="integration-card" x-data="{ get integration() { return $data.githubIntegration } }">
+              <div class="card-header">
+                <div class="card-icon" :style="iconBgForIntegration('github')" x-html="iconForIntegration('github')"></div>
+                <div>
+                  <div class="card-title" x-text="githubIntegration.manifest.name"></div>
+                  <span class="status-badge" :class="'status-' + githubIntegration.status">
+                    <span class="dot"></span>
+                    <span x-text="statusLabel(githubIntegration.status)"></span>
+                  </span>
+                </div>
+              </div>
+              <div class="card-description" x-text="githubIntegration.manifest.description"></div>
+              <template x-if="githubIntegration.lastHealthCheck">
+                <div class="alert" :class="githubIntegration.lastHealthCheck.healthy ? 'alert-success' : 'alert-error'">
+                  <span x-text="githubIntegration.lastHealthCheck.message"></span>
+                </div>
+              </template>
+              <div class="card-actions">
+                <button class="btn btn-primary" @click="toggleExpand('github')" x-show="githubIntegration.status === 'not_configured'">Connect</button>
+                <button class="btn btn-primary" @click="reconnect('github')" x-show="githubIntegration.status === 'disconnected'">Reconnect</button>
+                <button class="btn btn-secondary" @click="toggleExpand('github')" x-show="githubIntegration.status === 'configured' || githubIntegration.status === 'error'">Configure</button>
+                <button class="btn btn-secondary" @click="runHealthCheck('github')" x-show="githubIntegration.status !== 'not_configured' && githubIntegration.status !== 'disconnected'">Health Check</button>
+                <button class="btn btn-danger" @click="disconnect('github')" x-show="githubIntegration.status !== 'not_configured' && githubIntegration.status !== 'disconnected'">Disconnect</button>
+              </div>
+
+              <!-- GitHub setup modal -->
+              <template x-if="expandedId === 'github'">
+                <template x-teleport="body">
+                  <div class="modal-backdrop" @click.self="expandedId = null" @keydown.escape.window="expandedId = null" @close-modal.window="expandedId = null; loadIntegrations()">
+                    <div class="modal-content">
+                      <button class="modal-close" @click="expandedId = null">&times;</button>
+                      <div class="setup-panel">
+                        <div x-data="githubSetup">
+                          <template x-if="error">
+                            <div class="alert alert-error" x-text="error"></div>
+                          </template>
+                          <template x-if="step === 1">
+                            <div>
+                              <h3>Connect GitHub</h3>
+                              <p class="card-description" style="margin-bottom: 1rem;">Create a GitHub App to receive webhooks and create pull requests. Choose where to create the app:</p>
+                              <div class="form-group">
+                                <label>Account type</label>
+                                <div style="display: flex; gap: 0.75rem; margin-bottom: 0.75rem;">
+                                  <button class="btn" :class="ownerType === 'org' ? 'btn-primary' : 'btn-secondary'" @click="ownerType = 'org'">Organization</button>
+                                  <button class="btn" :class="ownerType === 'user' ? 'btn-primary' : 'btn-secondary'" @click="ownerType = 'user'">Personal account</button>
+                                </div>
+                              </div>
+                              <template x-if="ownerType === 'org'">
+                                <div class="form-group">
+                                  <label>Organization name</label>
+                                  <input type="text" x-model="ownerName" placeholder="my-org">
+                                  <div class="help-text">The GitHub organization where the app will be created. You must be an owner of this organization.</div>
+                                </div>
+                              </template>
+                              <template x-if="ownerType === 'user'">
+                                <div class="alert alert-info" style="margin-bottom: 0.875rem;">The app will be created under your personal GitHub account. You can transfer it to an organization later.</div>
+                              </template>
+                              <div class="alert alert-info" style="margin-bottom: 1rem;"><strong>What happens next:</strong> You'll be redirected to GitHub to review and create the app. All permissions and webhook URLs are pre-configured. After creation, you'll return here to install it.</div>
+                              <button class="btn btn-primary" @click="startManifestFlow()" :disabled="loading || (ownerType === 'org' && !ownerName)">
+                                <span x-show="!loading">Create GitHub App</span>
+                                <span x-show="loading">Redirecting to GitHub...</span>
+                              </button>
+                            </div>
+                          </template>
+                          <template x-if="step === 3">
+                            <div>
+                              <h3>Install the GitHub App</h3>
+                              <p class="card-description" style="margin-bottom: 1rem;">Your GitHub App has been created. Now you need to <strong>install</strong> it on your repositories so it can receive events and create pull requests.</p>
+                              <button class="btn btn-primary" @click="openInstallPage()" style="margin-bottom: 1rem;">Install App on GitHub</button>
+                              <div class="alert alert-info" style="margin-bottom: 1rem;">
+                                <ol style="margin: 0 0 0 1rem; line-height: 1.8;">
+                                  <li>Click the button above to open GitHub</li>
+                                  <li>Select the repositories you want to grant access to</li>
+                                  <li>Click <strong>Install</strong></li>
+                                  <li>This page will update automatically once the installation is detected</li>
+                                </ol>
+                              </div>
+                              <div class="loading" style="padding: 0.75rem;"><div class="spinner"></div>Waiting for installation...</div>
+                              <button class="btn btn-secondary" @click="skipInstall()" style="margin-top: 0.5rem;">Skip for now</button>
+                              <div class="help-text" style="margin-top: 0.25rem;">You can install the app later from your GitHub settings.</div>
+                            </div>
+                          </template>
+                          <template x-if="step === 4">
+                            <div>
+                              <h3>GitHub Connected</h3>
+                              <div class="alert alert-success" style="margin-bottom: 1rem;">
+                                <span x-show="installed">GitHub App installed and ready to receive events!</span>
+                                <span x-show="!installed">GitHub App created. You can install it later from GitHub settings.</span>
+                              </div>
+                              <button class="btn btn-secondary" @click="$dispatch('close-modal')">Close</button>
+                            </div>
+                          </template>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </template>
+              </template>
+            </div>
+          </div>
+        </template>
+
+        <!-- Repos section -->
+        <div x-data="reposPanel">
+          <template x-if="error">
+            <div class="alert alert-error" x-text="error"></div>
+          </template>
+
+          <!-- Header row -->
+          <div class="repos-header">
+            <div style="display: flex; align-items: center; gap: 0.75rem;">
+              <h2 style="font-size: 1.125rem; font-weight: 600;">Repositories</h2>
+              <span class="stat-pill" x-show="stats.totalCount > 0" x-text="stats.activeCount + ' active'"></span>
+              <span class="stat-pill stat-pill-muted" x-show="stats.totalCount > 0" x-text="stats.profiledCount + ' profiled'"></span>
+            </div>
+            <a
+              class="btn btn-secondary"
+              :href="githubManageUrl"
+              target="_blank"
+              rel="noopener"
+              x-show="githubManageUrl"
+            >
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+              Manage on GitHub
+            </a>
+          </div>
+
+          <!-- Search + filter bar -->
+          <div style="display: flex; gap: 0.75rem; margin-bottom: 1rem; align-items: center; flex-wrap: wrap;">
+            <input
+              type="text"
+              class="repos-search"
+              placeholder="Search repositories..."
+              x-model.debounce.300ms="search"
+            >
+            <div style="display: flex; gap: 0.25rem;">
+              <button class="btn btn-sm" :class="statusFilter === 'all' ? 'btn-primary' : 'btn-secondary'" @click="statusFilter = 'all'">All</button>
+              <button class="btn btn-sm" :class="statusFilter === 'active' ? 'btn-primary' : 'btn-secondary'" @click="statusFilter = 'active'">Active</button>
+              <button class="btn btn-sm" :class="statusFilter === 'inactive' ? 'btn-primary' : 'btn-secondary'" @click="statusFilter = 'inactive'">Inactive</button>
+            </div>
+          </div>
+
+          <!-- Repos table -->
+          <template x-if="repos.length > 0">
+            <div class="repos-table-wrap">
+              <table class="repos-table">
+                <thead>
+                  <tr>
+                    <th>Repository</th>
+                    <th>Branch</th>
+                    <th>Status</th>
+                    <th>Profiled</th>
+                    <th>Description</th>
+                  </tr>
+                </thead>
+                <template x-for="repo in repos" :key="repo.id">
+                  <tbody>
+                    <tr class="repo-row" @click="toggleDetail(repo.id)" style="cursor: pointer;">
+                      <td>
+                        <a
+                          :href="'https://github.com/' + repo.repoFullName"
+                          target="_blank"
+                          rel="noopener"
+                          @click.stop
+                          style="color: var(--accent-hover); text-decoration: none;"
+                          x-text="repo.repoFullName"
+                        ></a>
+                      </td>
+                      <td class="mono" x-text="repo.defaultBranch"></td>
+                      <td>
+                        <span
+                          class="status-badge"
+                          :class="repo.isActive ? 'status-connected' : 'status-not_configured'"
+                        >
+                          <span class="dot"></span>
+                          <span x-text="repo.isActive ? 'Active' : 'Inactive'"></span>
+                        </span>
+                      </td>
+                      <td>
+                        <template x-if="repo.lastProfiledAt">
+                          <span :title="new Date(repo.lastProfiledAt).toLocaleString()" x-text="timeAgo(repo.lastProfiledAt)"></span>
+                        </template>
+                        <template x-if="!repo.lastProfiledAt">
+                          <span style="color: var(--text-muted);">Not yet</span>
+                        </template>
+                      </td>
+                      <td style="color: var(--text-muted); max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" x-text="repo.description || '-'"></td>
+                    </tr>
+                    <tr class="repo-row-detail" x-show="expandedRepoId === repo.id">
+                      <td colspan="5">
+                        <div style="padding: 0.5rem 0;">
+                          <strong style="font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted);">Profile JSON</strong>
+                          <pre class="repo-profile-json" x-text="JSON.stringify(repo.profile, null, 2)"></pre>
+                        </div>
+                      </td>
+                    </tr>
+                  </tbody>
+                </template>
+              </table>
+            </div>
+          </template>
+
+          <!-- Pagination -->
+          <template x-if="totalPages > 1">
+            <div class="pagination">
+              <button class="btn btn-secondary btn-sm" :disabled="page <= 1" @click="goToPage(page - 1)">Prev</button>
+              <span class="pagination-info" x-text="'Page ' + page + ' of ' + totalPages + ' (' + filteredCount + ' repos)'"></span>
+              <button class="btn btn-secondary btn-sm" :disabled="page >= totalPages" @click="goToPage(page + 1)">Next</button>
+            </div>
+          </template>
+
+          <!-- Empty state -->
+          <template x-if="repos.length === 0 && !loadingRepos">
+            <p class="empty-state">No repositories found.</p>
+          </template>
+
+          <template x-if="loadingRepos">
+            <div class="loading">
+              <div class="spinner"></div>
+              Loading repositories...
+            </div>
+          </template>
+        </div>
+      </div>
+
+      <!-- ── Tab: Webhooks ─────────────────────────────── -->
+      <div x-show="!loading && activeTab === 'webhooks'" class="tab-content">
         <div class="integration-grid">
-          <template x-for="integration in sourceIntegrations" :key="integration.id">
+          <template x-for="integration in webhookIntegrations" :key="integration.id">
             <div class="integration-card">
               <div class="card-header">
                 <div class="card-icon" :style="iconBgForIntegration(integration.id)" x-html="iconForIntegration(integration.id)"></div>
@@ -98,42 +340,18 @@
                   </span>
                 </div>
               </div>
-
               <div class="card-description" x-text="integration.manifest.description"></div>
-
-              <!-- Health check info -->
               <template x-if="integration.lastHealthCheck">
                 <div class="alert" :class="integration.lastHealthCheck.healthy ? 'alert-success' : 'alert-error'">
                   <span x-text="integration.lastHealthCheck.message"></span>
                 </div>
               </template>
-
               <div class="card-actions">
-                <button
-                  class="btn btn-primary"
-                  @click="toggleExpand(integration.id)"
-                  x-show="integration.status === 'not_configured'"
-                >Connect</button>
-                <button
-                  class="btn btn-primary"
-                  @click="reconnect(integration.id)"
-                  x-show="integration.status === 'disconnected'"
-                >Reconnect</button>
-                <button
-                  class="btn btn-secondary"
-                  @click="toggleExpand(integration.id)"
-                  x-show="integration.status === 'configured' || integration.status === 'error'"
-                >Configure</button>
-                <button
-                  class="btn btn-secondary"
-                  @click="runHealthCheck(integration.id)"
-                  x-show="integration.status !== 'not_configured' && integration.status !== 'disconnected'"
-                >Health Check</button>
-                <button
-                  class="btn btn-danger"
-                  @click="disconnect(integration.id)"
-                  x-show="integration.status !== 'not_configured' && integration.status !== 'disconnected'"
-                >Disconnect</button>
+                <button class="btn btn-primary" @click="toggleExpand(integration.id)" x-show="integration.status === 'not_configured'">Connect</button>
+                <button class="btn btn-primary" @click="reconnect(integration.id)" x-show="integration.status === 'disconnected'">Reconnect</button>
+                <button class="btn btn-secondary" @click="toggleExpand(integration.id)" x-show="integration.status === 'configured' || integration.status === 'error'">Configure</button>
+                <button class="btn btn-secondary" @click="runHealthCheck(integration.id)" x-show="integration.status !== 'not_configured' && integration.status !== 'disconnected'">Health Check</button>
+                <button class="btn btn-danger" @click="disconnect(integration.id)" x-show="integration.status !== 'not_configured' && integration.status !== 'disconnected'">Disconnect</button>
               </div>
 
               <!-- Expanded setup panel (modal) -->
@@ -143,117 +361,13 @@
                     <div class="modal-content">
                       <button class="modal-close" @click="expandedId = null">&times;</button>
                       <div class="setup-panel">
-                  <!-- GitHub setup -->
-                  <template x-if="integration.id === 'github'">
-                    <div x-data="githubSetup">
-                      <template x-if="error">
-                        <div class="alert alert-error" x-text="error"></div>
-                      </template>
-
-                      <!-- Step 1: Choose account type -->
-                      <template x-if="step === 1">
-                        <div>
-                          <h3>Connect GitHub</h3>
-                          <p class="card-description" style="margin-bottom: 1rem;">
-                            Create a GitHub App to receive webhooks and create pull requests. Choose where to create the app:
-                          </p>
-
-                          <div class="form-group">
-                            <label>Account type</label>
-                            <div style="display: flex; gap: 0.75rem; margin-bottom: 0.75rem;">
-                              <button class="btn" :class="ownerType === 'org' ? 'btn-primary' : 'btn-secondary'" @click="ownerType = 'org'">Organization</button>
-                              <button class="btn" :class="ownerType === 'user' ? 'btn-primary' : 'btn-secondary'" @click="ownerType = 'user'">Personal account</button>
-                            </div>
-                          </div>
-
-                          <template x-if="ownerType === 'org'">
-                            <div class="form-group">
-                              <label>Organization name</label>
-                              <input type="text" x-model="ownerName" placeholder="my-org">
-                              <div class="help-text">The GitHub organization where the app will be created. You must be an owner of this organization.</div>
-                            </div>
-                          </template>
-
-                          <template x-if="ownerType === 'user'">
-                            <div class="alert alert-info" style="margin-bottom: 0.875rem;">
-                              The app will be created under your personal GitHub account. You can transfer it to an organization later.
-                            </div>
-                          </template>
-
-                          <div class="alert alert-info" style="margin-bottom: 1rem;">
-                            <strong>What happens next:</strong> You'll be redirected to GitHub to review and create the app. All permissions and webhook URLs are pre-configured. After creation, you'll return here to install it.
-                          </div>
-
-                          <button
-                            class="btn btn-primary"
-                            @click="startManifestFlow()"
-                            :disabled="loading || (ownerType === 'org' && !ownerName)"
-                          >
-                            <span x-show="!loading">Create GitHub App</span>
-                            <span x-show="loading">Redirecting to GitHub...</span>
-                          </button>
-                        </div>
-                      </template>
-
-                      <!-- Step 3: Install the app -->
-                      <template x-if="step === 3">
-                        <div>
-                          <h3>Install the GitHub App</h3>
-                          <p class="card-description" style="margin-bottom: 1rem;">
-                            Your GitHub App has been created. Now you need to <strong>install</strong> it on your repositories so it can receive events and create pull requests.
-                          </p>
-
-                          <button class="btn btn-primary" @click="openInstallPage()" style="margin-bottom: 1rem;">
-                            Install App on GitHub
-                          </button>
-
-                          <div class="alert alert-info" style="margin-bottom: 1rem;">
-                            <ol style="margin: 0 0 0 1rem; line-height: 1.8;">
-                              <li>Click the button above to open GitHub</li>
-                              <li>Select the repositories you want to grant access to</li>
-                              <li>Click <strong>Install</strong></li>
-                              <li>This page will update automatically once the installation is detected</li>
-                            </ol>
-                          </div>
-
-                          <div class="loading" style="padding: 0.75rem;">
-                            <div class="spinner"></div>
-                            Waiting for installation...
-                          </div>
-
-                          <button class="btn btn-secondary" @click="skipInstall()" style="margin-top: 0.5rem;">
-                            Skip for now
-                          </button>
-                          <div class="help-text" style="margin-top: 0.25rem;">You can install the app later from your GitHub settings.</div>
-                        </div>
-                      </template>
-
-                      <!-- Step 4: Done -->
-                      <template x-if="step === 4">
-                        <div>
-                          <h3>GitHub Connected</h3>
-                          <div class="alert alert-success" style="margin-bottom: 1rem;">
-                            <span x-show="installed">GitHub App installed and ready to receive events!</span>
-                            <span x-show="!installed">GitHub App created. You can install it later from GitHub settings.</span>
-                          </div>
-                          <button class="btn btn-secondary" @click="$dispatch('close-modal')">Close</button>
-                        </div>
-                      </template>
-                    </div>
-                  </template>
 
                   <!-- Zendesk setup -->
                   <template x-if="integration.id === 'zendesk'">
                     <div x-data="zendeskSetup">
                       <h3>Connect Zendesk</h3>
-
-                      <template x-if="error">
-                        <div class="alert alert-error" x-text="error"></div>
-                      </template>
-                      <template x-if="success">
-                        <div class="alert alert-success" x-text="success"></div>
-                      </template>
-
+                      <template x-if="error"><div class="alert alert-error" x-text="error"></div></template>
+                      <template x-if="success"><div class="alert alert-success" x-text="success"></div></template>
                       <div class="form-group">
                         <label>Zendesk Subdomain</label>
                         <input type="text" x-model="subdomain" placeholder="your-company">
@@ -268,7 +382,6 @@
                         <input type="password" x-model="apiToken" placeholder="Zendesk API token">
                         <div class="help-text">Generate in Zendesk Admin > Channels > API</div>
                       </div>
-
                       <button class="btn btn-primary" @click="submitCredentials()" :disabled="loading || !subdomain || !email || !apiToken">
                         <span x-show="!loading">Connect & Create Webhook</span>
                         <span x-show="loading">Connecting...</span>
@@ -280,15 +393,8 @@
                   <template x-if="integration.id === 'gchat'">
                     <div x-data="gchatSetup">
                       <h3>Connect Google Chat</h3>
-
-                      <template x-if="error">
-                        <div class="alert alert-error" x-text="error"></div>
-                      </template>
-                      <template x-if="success">
-                        <div class="alert alert-success" x-text="success"></div>
-                      </template>
-
-                      <!-- Webhook info after setup -->
+                      <template x-if="error"><div class="alert alert-error" x-text="error"></div></template>
+                      <template x-if="success"><div class="alert alert-success" x-text="success"></div></template>
                       <template x-if="webhookInfo">
                         <div class="alert alert-info" style="margin-bottom: 1rem;">
                           <p style="margin-bottom: 0.5rem;"><strong>Next step:</strong> Configure the Chat App in GCP Console.</p>
@@ -301,13 +407,9 @@
                               </button>
                             </div>
                           </div>
-                          <a :href="'https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=' + webhookInfo.projectId" target="_blank" class="btn btn-secondary" style="margin-top: 0.5rem;">
-                            Open GCP Console
-                          </a>
+                          <a :href="'https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=' + webhookInfo.projectId" target="_blank" class="btn btn-secondary" style="margin-top: 0.5rem;">Open GCP Console</a>
                         </div>
                       </template>
-
-                      <!-- Mode selector -->
                       <template x-if="!mode && !success">
                         <div>
                           <p class="card-description" style="margin-bottom: 1rem;">Choose how you'd like to set up Google Chat:</p>
@@ -317,8 +419,6 @@
                           </div>
                         </div>
                       </template>
-
-                      <!-- Upload mode -->
                       <template x-if="mode === 'upload' && !success">
                         <div>
                           <button class="btn btn-secondary" @click="mode = null" style="margin-bottom: 1rem; padding: 0.25rem 0.5rem; font-size: 0.75rem;">&larr; Back</button>
@@ -332,20 +432,14 @@
                           </button>
                         </div>
                       </template>
-
-                      <!-- Guided wizard mode -->
                       <template x-if="mode === 'guided' && !success">
                         <div>
                           <button class="btn btn-secondary" @click="step > 1 ? prevStep() : mode = null" style="margin-bottom: 1rem; padding: 0.25rem 0.5rem; font-size: 0.75rem;">&larr; Back</button>
-
-                          <!-- Progress -->
                           <div style="display: flex; gap: 0.5rem; margin-bottom: 1.5rem;">
                             <template x-for="s in [1,2,3,4]" :key="s">
                               <div style="flex: 1; height: 4px; border-radius: 2px;" :style="s <= step ? 'background: var(--accent)' : 'background: var(--border)'"></div>
                             </template>
                           </div>
-
-                          <!-- Step 1: Project ID -->
                           <template x-if="step === 1">
                             <div>
                               <h4 style="margin-bottom: 0.5rem;">Step 1: GCP Project ID</h4>
@@ -358,8 +452,6 @@
                               <button class="btn btn-primary" @click="nextStep()" :disabled="!gcpProjectId">Continue</button>
                             </div>
                           </template>
-
-                          <!-- Step 2: OAuth Consent Screen -->
                           <template x-if="step === 2">
                             <div>
                               <h4 style="margin-bottom: 0.5rem;">Step 2: OAuth Consent Screen</h4>
@@ -370,15 +462,11 @@
                                 <li>Fill in the required fields (app name, support email) and save</li>
                                 <li>If External, add yourself as a test user</li>
                               </ol>
-                              <a :href="consentScreenUrl" target="_blank" class="btn btn-secondary" style="margin-bottom: 1rem;">
-                                Open OAuth Consent Screen &nearr;
-                              </a>
+                              <a :href="consentScreenUrl" target="_blank" class="btn btn-secondary" style="margin-bottom: 1rem;">Open OAuth Consent Screen &nearr;</a>
                               <br>
                               <button class="btn btn-primary" @click="nextStep()" style="margin-top: 0.5rem;">I've done this &rarr;</button>
                             </div>
                           </template>
-
-                          <!-- Step 3: Create OAuth Client -->
                           <template x-if="step === 3">
                             <div>
                               <h4 style="margin-bottom: 0.5rem;">Step 3: Create OAuth Client</h4>
@@ -400,9 +488,7 @@
                                 <li>Leave <strong>Authorized redirect URIs</strong> empty</li>
                                 <li>Click <strong>Create</strong> and copy the Client ID and Client Secret below</li>
                               </ol>
-                              <a :href="createCredentialUrl" target="_blank" class="btn btn-secondary" style="margin-bottom: 1rem;">
-                                Create OAuth Client &nearr;
-                              </a>
+                              <a :href="createCredentialUrl" target="_blank" class="btn btn-secondary" style="margin-bottom: 1rem;">Create OAuth Client &nearr;</a>
                               <div class="form-group" style="margin-top: 0.5rem;">
                                 <label>Client ID</label>
                                 <input type="text" x-model="oauthClientId" placeholder="xxxx.apps.googleusercontent.com">
@@ -414,17 +500,11 @@
                               <button class="btn btn-primary" @click="nextStep()" :disabled="!oauthClientId || !oauthClientSecret">Continue</button>
                             </div>
                           </template>
-
-                          <!-- Step 4: Connect -->
                           <template x-if="step === 4">
                             <div>
                               <h4 style="margin-bottom: 0.5rem;">Step 4: Connect & Automate</h4>
-                              <p class="card-description" style="margin-bottom: 1rem;">
-                                Click below to sign in with Google. We'll automatically enable the Chat API, create a service account, and configure everything for you.
-                              </p>
-                              <div class="alert alert-info" style="margin-bottom: 1rem;">
-                                A Google sign-in popup will appear. Grant access to your GCP project <strong x-text="gcpProjectId"></strong>.
-                              </div>
+                              <p class="card-description" style="margin-bottom: 1rem;">Click below to sign in with Google. We'll automatically enable the Chat API, create a service account, and configure everything for you.</p>
+                              <div class="alert alert-info" style="margin-bottom: 1rem;">A Google sign-in popup will appear. Grant access to your GCP project <strong x-text="gcpProjectId"></strong>.</div>
                               <button class="btn btn-primary" @click="connectWithGoogle()" :disabled="loading">
                                 <span x-show="!loading">Connect with Google</span>
                                 <span x-show="loading">Setting up...</span>
@@ -440,15 +520,8 @@
                   <template x-if="integration.id === 'slack'">
                     <div x-data="slackSetup">
                       <h3>Connect Slack</h3>
-
-                      <template x-if="error">
-                        <div class="alert alert-error" x-text="error"></div>
-                      </template>
-                      <template x-if="success">
-                        <div class="alert alert-success" x-text="success"></div>
-                      </template>
-
-                      <!-- Post-connect webhook instructions -->
+                      <template x-if="error"><div class="alert alert-error" x-text="error"></div></template>
+                      <template x-if="success"><div class="alert alert-success" x-text="success"></div></template>
                       <template x-if="webhookUrl">
                         <div class="alert alert-info" style="margin-bottom: 1rem;">
                           <p style="margin-bottom: 0.5rem;"><strong>Next steps:</strong> Configure Event Subscriptions in your Slack App.</p>
@@ -463,13 +536,9 @@
                           </div>
                           <p style="font-size: 0.8rem; margin-top: 0.5rem;">Subscribe to bot event: <strong>app_mention</strong></p>
                           <p style="font-size: 0.8rem;">Then invite the bot to channels: <code>/invite @YourBotName</code></p>
-                          <a href="https://api.slack.com/apps" target="_blank" class="btn btn-secondary" style="margin-top: 0.5rem;">
-                            Open Slack App Settings
-                          </a>
+                          <a href="https://api.slack.com/apps" target="_blank" class="btn btn-secondary" style="margin-top: 0.5rem;">Open Slack App Settings</a>
                         </div>
                       </template>
-
-                      <!-- Mode selector -->
                       <template x-if="!mode && !success">
                         <div>
                           <p class="card-description" style="margin-bottom: 1rem;">Choose how you'd like to set up Slack:</p>
@@ -479,104 +548,60 @@
                           </div>
                         </div>
                       </template>
-
-                      <!-- Create new app flow -->
                       <template x-if="mode === 'create' && !success">
                         <div>
                           <button class="btn btn-secondary" @click="step > 1 ? step-- : mode = null" style="margin-bottom: 1rem; padding: 0.25rem 0.5rem; font-size: 0.75rem;">&larr; Back</button>
-
-                          <!-- Progress -->
                           <div style="display: flex; gap: 0.5rem; margin-bottom: 1.5rem;">
                             <template x-for="s in [1,2,3]" :key="s">
                               <div style="flex: 1; height: 4px; border-radius: 2px;" :style="s <= step ? 'background: var(--accent)' : 'background: var(--border)'"></div>
                             </template>
                           </div>
-
-                          <!-- Step 1: App name -->
                           <template x-if="step === 1">
                             <div>
                               <h4 style="margin-bottom: 0.5rem;">Step 1: Create a Slack App</h4>
                               <p class="card-description" style="margin-bottom: 1rem;">We'll open Slack with a pre-filled manifest containing the correct permissions and webhook URL.</p>
-                              <div class="form-group">
-                                <label>App Name</label>
-                                <input type="text" x-model="appName" placeholder="ticket-to-pr">
-                                <div class="help-text">The display name for your Slack bot</div>
-                              </div>
-                              <button class="btn btn-primary" @click="openManifestFlow()" :disabled="!appName">
-                                Open Slack to Create App
-                              </button>
+                              <div class="form-group"><label>App Name</label><input type="text" x-model="appName" placeholder="ticket-to-pr"><div class="help-text">The display name for your Slack bot</div></div>
+                              <button class="btn btn-primary" @click="openManifestFlow()" :disabled="!appName">Open Slack to Create App</button>
                             </div>
                           </template>
-
-                          <!-- Step 2: Get bot token -->
                           <template x-if="step === 2">
                             <div>
                               <h4 style="margin-bottom: 0.5rem;">Step 2: Install & Copy Bot Token</h4>
-                              <ol style="margin: 0 0 1rem 1.25rem; line-height: 1.8; color: var(--text);">
-                                <li>Review the manifest in Slack and click <strong>Create</strong></li>
-                                <li>Go to <strong>OAuth &amp; Permissions</strong> in the sidebar</li>
-                                <li>Click <strong>Install to Workspace</strong> and authorize</li>
-                                <li>Copy the <strong>Bot User OAuth Token</strong> (starts with xoxb-)</li>
-                              </ol>
-                              <div class="form-group">
-                                <label>Bot User OAuth Token</label>
-                                <input type="password" x-model="botToken" placeholder="xoxb-...">
-                              </div>
+                              <ol style="margin: 0 0 1rem 1.25rem; line-height: 1.8; color: var(--text);"><li>Review the manifest in Slack and click <strong>Create</strong></li><li>Go to <strong>OAuth &amp; Permissions</strong> in the sidebar</li><li>Click <strong>Install to Workspace</strong> and authorize</li><li>Copy the <strong>Bot User OAuth Token</strong> (starts with xoxb-)</li></ol>
+                              <div class="form-group"><label>Bot User OAuth Token</label><input type="password" x-model="botToken" placeholder="xoxb-..."></div>
                               <button class="btn btn-primary" @click="step = 3" :disabled="!botToken">Continue</button>
                             </div>
                           </template>
-
-                          <!-- Step 3: Get signing secret -->
                           <template x-if="step === 3">
                             <div>
                               <h4 style="margin-bottom: 0.5rem;">Step 3: Copy Signing Secret</h4>
-                              <ol style="margin: 0 0 1rem 1.25rem; line-height: 1.8; color: var(--text);">
-                                <li>Go to <strong>Basic Information</strong> in the sidebar</li>
-                                <li>Scroll to <strong>App Credentials</strong></li>
-                                <li>Copy the <strong>Signing Secret</strong></li>
-                              </ol>
-                              <div class="form-group">
-                                <label>Signing Secret</label>
-                                <input type="password" x-model="signingSecret" placeholder="Signing secret from Basic Information">
-                              </div>
+                              <ol style="margin: 0 0 1rem 1.25rem; line-height: 1.8; color: var(--text);"><li>Go to <strong>Basic Information</strong> in the sidebar</li><li>Scroll to <strong>App Credentials</strong></li><li>Copy the <strong>Signing Secret</strong></li></ol>
+                              <div class="form-group"><label>Signing Secret</label><input type="password" x-model="signingSecret" placeholder="Signing secret from Basic Information"></div>
                               <button class="btn btn-primary" @click="submitCredentials()" :disabled="loading || !signingSecret">
-                                <span x-show="!loading">Connect</span>
-                                <span x-show="loading">Connecting...</span>
+                                <span x-show="!loading">Connect</span><span x-show="loading">Connecting...</span>
                               </button>
                             </div>
                           </template>
                         </div>
                       </template>
-
-                      <!-- Existing app flow -->
                       <template x-if="mode === 'existing' && !success">
                         <div>
                           <button class="btn btn-secondary" @click="mode = null" style="margin-bottom: 1rem; padding: 0.25rem 0.5rem; font-size: 0.75rem;">&larr; Back</button>
-
                           <div class="alert alert-info" style="margin-bottom: 1rem;">
                             Find these values in your <a href="https://api.slack.com/apps" target="_blank" style="color: inherit; text-decoration: underline;">Slack App settings</a>:<br>
                             <strong>Bot Token:</strong> OAuth &amp; Permissions &rarr; Bot User OAuth Token<br>
                             <strong>Signing Secret:</strong> Basic Information &rarr; App Credentials
                           </div>
-
-                          <div class="form-group">
-                            <label>Bot User OAuth Token</label>
-                            <input type="password" x-model="botToken" placeholder="xoxb-...">
-                            <div class="help-text">Starts with xoxb-</div>
-                          </div>
-                          <div class="form-group">
-                            <label>Signing Secret</label>
-                            <input type="password" x-model="signingSecret" placeholder="Signing secret">
-                          </div>
-
+                          <div class="form-group"><label>Bot User OAuth Token</label><input type="password" x-model="botToken" placeholder="xoxb-..."><div class="help-text">Starts with xoxb-</div></div>
+                          <div class="form-group"><label>Signing Secret</label><input type="password" x-model="signingSecret" placeholder="Signing secret"></div>
                           <button class="btn btn-primary" @click="submitCredentials()" :disabled="loading || !botToken || !signingSecret">
-                            <span x-show="!loading">Connect</span>
-                            <span x-show="loading">Connecting...</span>
+                            <span x-show="!loading">Connect</span><span x-show="loading">Connecting...</span>
                           </button>
                         </div>
                       </template>
                     </div>
                   </template>
+
                       </div>
                     </div>
                   </div>

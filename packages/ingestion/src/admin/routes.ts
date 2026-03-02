@@ -73,9 +73,9 @@ export function registerAdminRoutes(
     const webhookDone = webhookSources.some((s) => s.status !== "not_configured");
 
     const steps = [
-      { key: "github", label: "Connect GitHub App", done: githubDone, tab: "sources" },
+      { key: "github", label: "Connect GitHub App", done: githubDone, tab: "github" },
       { key: "agent", label: "Configure a coding agent", done: agentDone, tab: "agents" },
-      { key: "webhook", label: "Connect a ticket source", done: webhookDone, tab: "sources" },
+      { key: "webhook", label: "Connect a ticket source", done: webhookDone, tab: "webhooks" },
     ];
 
     const completed = steps.filter((s) => s.done).length;
@@ -647,6 +647,90 @@ export function registerAdminRoutes(
       default:
         return { ok: false, message: `Unknown backend: ${env.backend}` };
     }
+  });
+
+  // --- Repos ---
+
+  // GET /api/admin/repos — paginated repo profiles for the default tenant
+  app.get("/api/admin/repos", async (request) => {
+    const query = request.query as Record<string, string>;
+    const tenantId = query?.tenantId ?? await getDefaultTenantId();
+    const limit = Math.min(parseInt(query?.limit ?? "20", 10), 100);
+    const offset = parseInt(query?.offset ?? "0", 10);
+    const search = query?.search?.trim() ?? "";
+    const status = query?.status; // "active" | "inactive" | undefined (all)
+
+    // Build where conditions
+    const conditions = [eq(repoProfiles.tenantId, tenantId)];
+    if (status === "active") conditions.push(eq(repoProfiles.isActive, true));
+    if (status === "inactive") conditions.push(eq(repoProfiles.isActive, false));
+    if (search) {
+      conditions.push(sql`${repoProfiles.repoFullName} ILIKE ${"%" + search + "%"}`);
+    }
+
+    const where = conditions.length === 1
+      ? conditions[0]
+      : sql.join(conditions, sql` AND `);
+
+    // Total count (with filters)
+    const [{ count: filteredCount }] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(repoProfiles)
+      .where(where);
+
+    // Paginated rows
+    const rows = await db
+      .select()
+      .from(repoProfiles)
+      .where(where)
+      .orderBy(
+        sql`${repoProfiles.isActive} DESC`,
+        repoProfiles.repoFullName,
+      )
+      .limit(limit)
+      .offset(offset);
+
+    // Global stats (unfiltered, for header badges)
+    const [stats] = await db
+      .select({
+        totalCount: sql<number>`count(*)::int`,
+        activeCount: sql<number>`count(*) FILTER (WHERE ${repoProfiles.isActive})::int`,
+        profiledCount: sql<number>`count(*) FILTER (WHERE ${repoProfiles.lastProfiledAt} IS NOT NULL)::int`,
+      })
+      .from(repoProfiles)
+      .where(eq(repoProfiles.tenantId, tenantId));
+
+    return {
+      repos: rows.map((r) => ({
+        id: r.id,
+        repoFullName: r.repoFullName,
+        defaultBranch: r.defaultBranch,
+        description: r.description,
+        isActive: r.isActive,
+        profile: r.profile,
+        lastSyncedAt: r.lastSyncedAt,
+        lastProfiledAt: r.lastProfiledAt,
+        createdAt: r.createdAt,
+      })),
+      filteredCount,
+      totalCount: stats.totalCount,
+      activeCount: stats.activeCount,
+      profiledCount: stats.profiledCount,
+    };
+  });
+
+  // GET /api/admin/repos/github-manage-url — get the GitHub App installation management URL
+  app.get("/api/admin/repos/github-manage-url", async () => {
+    const tenantId = await getDefaultTenantId();
+    try {
+      const creds = await credentialResolver.resolve("github" as IntegrationId, tenantId);
+      if (creds?.appSlug) {
+        return { url: `https://github.com/apps/${creds.appSlug}/installations/new` };
+      }
+    } catch {
+      // No credentials found
+    }
+    return { url: null };
   });
 
   // --- Agent Sessions ---

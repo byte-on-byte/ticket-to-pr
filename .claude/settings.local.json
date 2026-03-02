@@ -21,7 +21,9 @@
       "Bash(kill:*)",
       "Bash(PGPASSWORD=ticketpr psql:*)",
       "Bash(npm run:*)",
-      "Bash(docker compose:*)"
+      "Bash(docker compose:*)",
+      "Bash(git:*)",
+      "WebFetch(domain:docs.github.com)"
     ]
   }
 }

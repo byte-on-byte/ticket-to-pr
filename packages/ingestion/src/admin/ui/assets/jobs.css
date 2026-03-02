@@ -1,5 +1,49 @@
 /* Jobs dashboard — master-detail layout */
 
+:root {
+  --stream-bg: #0d1117;
+  --stream-text: #c9d1d9;
+  --stream-empty: #484f58;
+  --stream-event-bg: rgba(88, 166, 255, 0.06);
+  --stream-event-border: rgba(88, 166, 255, 0.08);
+  --stream-event-text: #58a6ff;
+  --stream-ts: #484f58;
+  --stream-stderr: #f85149;
+  --stream-tool-bg: rgba(136, 98, 232, 0.15);
+  --stream-tool-border: rgba(136, 98, 232, 0.25);
+  --stream-tool-text: #b48eff;
+  --stream-tool-icon-bg: rgba(136, 98, 232, 0.25);
+  --stream-tool-icon-text: #d2b3ff;
+  --stream-cmd-text: #79c0ff;
+  --stream-cmd-prompt: #3fb950;
+  --stream-output-text: #7d8590;
+  --stream-collapsed: #484f58;
+  --stream-narration: #e6edf3;
+  --log-bg: #0d0f14;
+}
+
+[data-theme="light"] {
+  --stream-bg: #f6f8fa;
+  --stream-text: #24292f;
+  --stream-empty: #8b949e;
+  --stream-event-bg: rgba(9, 105, 218, 0.06);
+  --stream-event-border: rgba(9, 105, 218, 0.1);
+  --stream-event-text: #0969da;
+  --stream-ts: #8b949e;
+  --stream-stderr: #cf222e;
+  --stream-tool-bg: rgba(130, 80, 223, 0.08);
+  --stream-tool-border: rgba(130, 80, 223, 0.15);
+  --stream-tool-text: #8250df;
+  --stream-tool-icon-bg: rgba(130, 80, 223, 0.12);
+  --stream-tool-icon-text: #6e40c9;
+  --stream-cmd-text: #0550ae;
+  --stream-cmd-prompt: #1a7f37;
+  --stream-output-text: #6e7781;
+  --stream-collapsed: #8b949e;
+  --stream-narration: #24292f;
+  --log-bg: #f6f8fa;
+}
+
 /* Override container width for wider layout */
 .jobs-container {
   max-width: 1440px;
@@ -7,7 +51,7 @@
   padding: 1.5rem;
   display: flex;
   flex-direction: column;
-  height: 100vh;
+  height: calc(100vh - var(--nav-height));
 }
 
 .jobs-header {
@@ -20,8 +64,8 @@
   flex-shrink: 0;
 }
 
-.jobs-header h1 { font-size: 1.5rem; font-weight: 600; }
-.jobs-header .subtitle { color: var(--text-muted); font-size: 0.875rem; }
+.jobs-header h1 { font-size: 1.25rem; font-weight: 600; }
+.jobs-header .subtitle { color: var(--text-muted); font-size: 0.8125rem; }
 .jobs-header-actions { display: flex; align-items: center; gap: 0.75rem; }
 
 /* Stats bar */
@@ -95,7 +139,7 @@
 }
 
 .job-row:hover {
-  background: var(--bg-hover);
+  background: var(--bg-card-hover);
 }
 
 .job-row.selected {
@@ -120,6 +164,11 @@
   font-weight: 700;
   color: #fff;
   flex-shrink: 0;
+}
+
+.source-badge svg {
+  width: 16px;
+  height: 16px;
 }
 
 /* Job row content */
@@ -509,7 +558,7 @@
 }
 
 .log-viewer {
-  background: #0d0f14;
+  background: var(--log-bg);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 0.75rem;
@@ -729,7 +778,7 @@
 
 /* Stream viewer — terminal-style */
 .stream-viewer {
-  background: #0d1117;
+  background: var(--stream-bg);
   border: 1px solid var(--border);
   border-radius: 6px;
   max-height: 500px;
@@ -737,7 +786,7 @@
   font-family: "SF Mono", "Fira Code", "Cascadia Code", monospace;
   font-size: 0.75rem;
   line-height: 1.5;
-  color: #c9d1d9;
+  color: var(--stream-text);
 }
 
 .stream-viewer.stream-active {
@@ -745,7 +794,7 @@
 }
 
 .stream-empty {
-  color: #484f58;
+  color: var(--stream-empty);
   font-style: italic;
   padding: 2rem 1rem;
   text-align: center;
@@ -765,20 +814,20 @@
   align-items: center;
   gap: 0.5rem;
   padding: 0.375rem 0.75rem;
-  background: rgba(88, 166, 255, 0.06);
-  border-top: 1px solid rgba(88, 166, 255, 0.08);
-  border-bottom: 1px solid rgba(88, 166, 255, 0.08);
+  background: var(--stream-event-bg);
+  border-top: 1px solid var(--stream-event-border);
+  border-bottom: 1px solid var(--stream-event-border);
 }
 
 .sl-ts {
-  color: #484f58;
+  color: var(--stream-ts);
   font-size: 0.625rem;
   flex-shrink: 0;
   user-select: none;
 }
 
 .sl-event-text {
-  color: #58a6ff;
+  color: var(--stream-event-text);
   font-size: 0.6875rem;
   font-weight: 500;
 }
@@ -792,11 +841,11 @@
 }
 
 .stream-line.sl-stdout .sl-text {
-  color: #c9d1d9;
+  color: var(--stream-text);
 }
 
 .stream-line.sl-stderr .sl-text {
-  color: #f85149;
+  color: var(--stream-stderr);
 }
 
 /* Tool marker — badge showing which tool is being called */
@@ -811,12 +860,12 @@
   gap: 4px;
   padding: 2px 8px 2px 4px;
   margin: 0.25rem 0.75rem;
-  background: rgba(136, 98, 232, 0.15);
-  border: 1px solid rgba(136, 98, 232, 0.25);
+  background: var(--stream-tool-bg);
+  border: 1px solid var(--stream-tool-border);
   border-radius: 4px;
   font-size: 0.625rem;
   font-weight: 600;
-  color: #b48eff;
+  color: var(--stream-tool-text);
   text-transform: uppercase;
   letter-spacing: 0.03em;
 }
@@ -827,11 +876,11 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(136, 98, 232, 0.25);
+  background: var(--stream-tool-icon-bg);
   border-radius: 3px;
   font-size: 0.5rem;
   font-weight: 700;
-  color: #d2b3ff;
+  color: var(--stream-tool-icon-text);
 }
 
 /* Tool command line — shows what command/file is being used */
@@ -843,12 +892,12 @@
   display: flex;
   align-items: baseline;
   gap: 0.375rem;
-  color: #79c0ff;
+  color: var(--stream-cmd-text);
   font-size: 0.6875rem;
 }
 
 .sl-cmd-prompt {
-  color: #3fb950;
+  color: var(--stream-cmd-prompt);
   font-weight: 700;
   flex-shrink: 0;
   user-select: none;
@@ -862,7 +911,7 @@
 }
 
 .sl-output-text {
-  color: #7d8590;
+  color: var(--stream-output-text);
   font-size: 0.6875rem;
 }
 
@@ -872,7 +921,7 @@
 }
 
 .sl-collapsed-text {
-  color: #484f58;
+  color: var(--stream-collapsed);
   font-style: italic;
   font-size: 0.625rem;
 }
@@ -885,7 +934,7 @@
 }
 
 .sl-narration-text {
-  color: #e6edf3;
+  color: var(--stream-narration);
   font-size: 0.75rem;
   line-height: 1.5;
 }

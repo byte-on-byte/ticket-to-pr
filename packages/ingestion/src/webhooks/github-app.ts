@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import { eq } from "drizzle-orm";
+import type { Queue } from "bullmq";
+import { eq, and } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Config } from "../config.js";
 import type { CredentialResolver } from "../services/credential-resolver.js";
@@ -8,6 +9,7 @@ import * as schema from "../db/schema.js";
 import { logger, type Logger } from "../shared/logger.js";
 import { WebhookVerificationError } from "../shared/errors.js";
 import type { TenantResolver } from "../services/tenant-resolver.js";
+import { enqueueRepoSync } from "../queue/repo-sync-producer.js";
 
 function verifyWebhookSignature(
   secret: string,
@@ -82,6 +84,7 @@ export function registerGitHubAppWebhook(
   db: NodePgDatabase<typeof schema>,
   tenantResolver: TenantResolver,
   credentialResolver: CredentialResolver,
+  repoSyncQueue: Queue,
 ): void {
   app.post("/webhooks/github/app", async (request, reply) => {
     const log = logger.child({ webhook: "github-app" });
@@ -118,8 +121,45 @@ export function registerGitHubAppWebhook(
 
     if (event === "installation") {
       await handleInstallation(db, payload, action, log, tenantResolver);
+
+      // Trigger full repo sync for new installations
+      if (action === "created") {
+        const orgLogin = payload.installation?.account?.login as string;
+        const repos = payload.repositories as Array<{ full_name: string; default_branch?: string }> | undefined;
+        await enqueueRepoSync(repoSyncQueue, {
+          tenantId: orgLogin,
+          trigger: "installation.created",
+          repos: repos?.map((r) => ({ fullName: r.full_name, defaultBranch: r.default_branch })),
+          enqueuedAt: new Date().toISOString(),
+        });
+      }
     } else if (event === "installation_repositories") {
       await handleInstallationRepositories(db, payload, action, log);
+
+      const added = payload.repositories_added as Array<{ full_name: string; default_branch?: string }> | undefined;
+      const removed = payload.repositories_removed as Array<{ full_name: string }> | undefined;
+      const orgLogin = payload.installation?.account?.login as string;
+
+      if (added?.length) {
+        // Trigger targeted profiling for newly added repos
+        await enqueueRepoSync(repoSyncQueue, {
+          tenantId: orgLogin,
+          trigger: "installation_repositories",
+          repos: added.map((r) => ({ fullName: r.full_name, defaultBranch: r.default_branch, action: "added" })),
+          enqueuedAt: new Date().toISOString(),
+        });
+      }
+
+      if (removed?.length && !added?.length) {
+        // When repos are only removed (e.g. switching from "All" to "Selected"),
+        // trigger a full sync so the orchestrator reconciles against the GitHub API.
+        // This is a safety net in case the webhook payload is incomplete.
+        await enqueueRepoSync(repoSyncQueue, {
+          tenantId: orgLogin,
+          trigger: "installation_repositories",
+          enqueuedAt: new Date().toISOString(),
+        });
+      }
     }
 
     return reply.status(200).send({ received: true });
@@ -235,7 +275,12 @@ async function handleInstallationRepositories(
       await db
         .update(schema.repoProfiles)
         .set({ isActive: false, updatedAt: new Date() })
-        .where(eq(schema.repoProfiles.repoFullName, repo.full_name));
+        .where(
+          and(
+            eq(schema.repoProfiles.tenantId, orgLogin),
+            eq(schema.repoProfiles.repoFullName, repo.full_name),
+          ),
+        );
     }
     log.info({ tenantId: orgLogin, count: removed.length }, "Repos deactivated");
   }
