@@ -99,7 +99,7 @@
 }
 
 .job-row.selected {
-  background: rgba(99, 102, 241, 0.08);
+  background: rgba(37, 99, 235, 0.10);
   border-left: 3px solid var(--accent);
   padding-left: calc(1rem - 3px);
 }
@@ -161,7 +161,7 @@
 }
 
 .chip-classification {
-  background: rgba(99, 102, 241, 0.12);
+  background: rgba(37, 99, 235, 0.14);
   color: var(--accent-hover);
 }
 
@@ -220,7 +220,7 @@
 .pill-pending { color: var(--text-muted); background: rgba(139, 143, 163, 0.1); }
 .pill-pending .pill-dot { background: var(--text-muted); }
 
-.pill-running, .pill-setup { color: var(--accent); background: rgba(99, 102, 241, 0.1); }
+.pill-running, .pill-setup { color: var(--accent); background: rgba(37, 99, 235, 0.12); }
 .pill-running .pill-dot, .pill-setup .pill-dot { background: var(--accent); }
 
 .pill-pr_created, .pill-resolved { color: var(--success); background: rgba(34, 197, 94, 0.1); }
@@ -691,7 +691,7 @@
   text-decoration: underline;
 }
 
-.activity-running { background: rgba(99, 102, 241, 0.05); color: var(--accent-hover); }
+.activity-running { background: rgba(37, 99, 235, 0.08); color: var(--accent-hover); }
 .activity-failed { background: rgba(239, 68, 68, 0.05); color: var(--error); }
 .activity-completed { background: rgba(34, 197, 94, 0.05); color: var(--success); }
 .activity-resolved { background: rgba(56, 189, 248, 0.05); color: #38bdf8; }
@@ -741,7 +741,7 @@
 }
 
 .stream-viewer.stream-active {
-  border-color: rgba(99, 102, 241, 0.3);
+  border-color: rgba(37, 99, 235, 0.3);
 }
 
 .stream-empty {
