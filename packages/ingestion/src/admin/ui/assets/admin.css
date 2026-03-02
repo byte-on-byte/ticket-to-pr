@@ -9,16 +9,17 @@
 }
 
 :root {
-  --bg: #09090b;
-  --bg-card: #111113;
-  --bg-card-hover: #18181b;
-  --border: #27272a;
-  --border-hover: #3f3f46;
-  --text: #fafafa;
-  --text-muted: #a1a1aa;
-  --accent: #6366f1;
-  --accent-hover: #818cf8;
-  --accent-subtle: rgba(99, 102, 241, 0.12);
+  --bg: #fff8fc;
+  --bg-card: #ffffff;
+  --bg-card-hover: #fff1f8;
+  --border: #f3d1e2;
+  --border-hover: #e8aac8;
+  --text: #4f1d38;
+  --text-muted: #8b5c76;
+  --accent: #e7549f;
+  --accent-hover: #d63a87;
+  --accent-subtle: rgba(231, 84, 159, 0.18);
+  --nav-bg: rgba(255, 248, 252, 0.92);
   --success: #22c55e;
   --warning: #f59e0b;
   --error: #ef4444;
@@ -49,7 +50,7 @@ body {
   align-items: center;
   justify-content: space-between;
   padding: 0 1.5rem;
-  background: rgba(9, 9, 11, 0.8);
+  background: var(--nav-bg);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--border);
@@ -64,6 +65,14 @@ body {
   color: var(--text);
   text-decoration: none;
   letter-spacing: -0.01em;
+}
+
+.navbar-brand-main {
+  font-size: 1.05rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--accent);
 }
 
 .navbar-brand svg {
@@ -157,7 +166,7 @@ body {
   background: var(--bg-card-hover);
   border-color: var(--border-hover);
   border-left-color: var(--accent);
-  box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.05), 0 4px 24px rgba(0, 0, 0, 0.25);
+  box-shadow: 0 0 0 1px rgba(231, 84, 159, 0.18), 0 8px 26px rgba(231, 84, 159, 0.12);
 }
 
 .card-header {
@@ -475,9 +484,9 @@ body {
 }
 
 .alert-info {
-  background: rgba(99, 102, 241, 0.08);
+  background: rgba(231, 84, 159, 0.08);
   color: var(--accent-hover);
-  border: 1px solid rgba(99, 102, 241, 0.15);
+  border: 1px solid rgba(231, 84, 159, 0.2);
 }
 
 /* ── Copy Field ────────────────────────────────────────── */
