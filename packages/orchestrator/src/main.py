@@ -18,7 +18,9 @@ from src.stages.environment_setup import EnvironmentSetupStage
 from src.stages.agent_launch import AgentLaunchStage
 from src.streaming.progress import ProgressPublisher
 from src.workers.agent_worker import process_agent_execute, process_agent_resume
+from src.workers.repo_sync_worker import process_repo_sync
 from src.sessions.monitor import monitor_loop
+from src.jobs.repo_sync_cron import start_repo_sync_cron
 
 session_mgr = SessionManager()
 
@@ -311,8 +313,22 @@ async def main():
         },
     )
 
+    # Repo sync worker: handles repo.sync (profile generation)
+    repo_sync_worker = Worker(
+        "repo.sync",
+        process_repo_sync,
+        {
+            "connection": connection_opts,
+            "lockDuration": 600000,  # 10 minutes (clone + LLM per repo)
+            "concurrency": 2,
+        },
+    )
+
     # Start session monitor in background
     monitor_task = asyncio.create_task(monitor_loop())
+
+    # Start repo sync cron in background
+    repo_sync_cron_task = asyncio.create_task(start_repo_sync_cron())
 
     stop_event = asyncio.Event()
 
@@ -326,15 +342,17 @@ async def main():
 
     logger.info(
         "Workers started",
-        queues=["ticket.created", "agent.execute", "agent.resume"],
+        queues=["ticket.created", "agent.execute", "agent.resume", "repo.sync"],
     )
     await stop_event.wait()
 
     logger.info("Closing workers")
     monitor_task.cancel()
+    repo_sync_cron_task.cancel()
     await ticket_worker.close()
     await agent_worker.close()
     await resume_worker.close()
+    await repo_sync_worker.close()
     logger.info("Workers stopped")
 
 

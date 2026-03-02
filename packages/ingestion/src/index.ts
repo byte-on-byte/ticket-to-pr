@@ -6,6 +6,7 @@ import { logger } from "./shared/logger.js";
 import { AppError } from "./shared/errors.js";
 import { getDb, closeDb } from "./db/connection.js";
 import { getTicketQueue, closeTicketQueue } from "./queue/producer.js";
+import { getRepoSyncQueue, closeRepoSyncQueue } from "./queue/repo-sync-producer.js";
 import { SourceRegistry } from "./sources/registry.js";
 import { ZendeskSource } from "./sources/zendesk/webhook.js";
 import { GChatSource } from "./sources/gchat/webhook.js";
@@ -81,6 +82,7 @@ async function main() {
   }
   const db = getDb(config.DATABASE_URL);
   const queue = getTicketQueue(config.REDIS_HOST, config.REDIS_PORT);
+  const repoSyncQueue = getRepoSyncQueue(config.REDIS_HOST, config.REDIS_PORT);
 
   // Initialize tenant resolver
   const tenantResolver = new TenantResolver(db);
@@ -163,7 +165,7 @@ async function main() {
 
   // Register GitHub App webhook (tenant onboarding).
   // Always registered — webhook secret is resolved per-request from DB or env.
-  registerGitHubAppWebhook(app, config, db, tenantResolver, credentialResolver);
+  registerGitHubAppWebhook(app, config, db, tenantResolver, credentialResolver, repoSyncQueue);
 
   // Register output channels
   const outputRegistry = new OutputRegistry();
@@ -208,6 +210,7 @@ async function main() {
     await app.close();
     await resultWorker.close();
     await closeTicketQueue();
+    await closeRepoSyncQueue();
     await closeDb();
     logger.info("Shutdown complete");
     process.exit(0);

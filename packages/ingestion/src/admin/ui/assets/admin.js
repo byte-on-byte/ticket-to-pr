@@ -8,7 +8,7 @@ document.addEventListener("alpine:init", () => {
     expandedId: null,
     setupMessage: null,
     activeCodingAgent: null,
-    activeTab: "sources",
+    activeTab: "github",
     serviceBaseUrl: window.location.origin,
     setupProgress: null,
 
@@ -16,9 +16,13 @@ document.addEventListener("alpine:init", () => {
       this.activeTab = tab;
     },
 
-    get sourceIntegrations() {
+    get githubIntegration() {
+      return this.integrations.find((i) => i.id === "github") || null;
+    },
+
+    get webhookIntegrations() {
       return this.integrations.filter(
-        (i) => i.manifest.category === "source" || !i.manifest.category
+        (i) => (i.manifest.category === "source" || !i.manifest.category) && i.id !== "github"
       );
     },
 
@@ -1175,6 +1179,94 @@ document.addEventListener("alpine:init", () => {
     iconForBackend(backend) {
       const icons = { local: "💻", docker: "🐳", ssh: "🔑", e2b: "☁️" };
       return icons[backend] || "⚙️";
+    },
+  }));
+
+  // --- Repos Panel ---
+  Alpine.data("reposPanel", () => ({
+    repos: [],
+    search: "",
+    statusFilter: "all",
+    expandedRepoId: null,
+    githubManageUrl: null,
+    loadingRepos: false,
+    stats: { totalCount: 0, activeCount: 0, profiledCount: 0 },
+    filteredCount: 0,
+    error: null,
+    page: 1,
+    perPage: 20,
+
+    async init() {
+      await Promise.all([this.loadRepos(), this.loadGithubUrl()]);
+      this.$watch("search", () => { this.page = 1; this.loadRepos(); });
+      this.$watch("statusFilter", () => { this.page = 1; this.loadRepos(); });
+    },
+
+    get totalPages() {
+      return Math.max(1, Math.ceil(this.filteredCount / this.perPage));
+    },
+
+    goToPage(p) {
+      if (p < 1 || p > this.totalPages) return;
+      this.page = p;
+      this.loadRepos();
+    },
+
+    async loadRepos() {
+      this.loadingRepos = true;
+      this.error = null;
+      try {
+        const params = new URLSearchParams({
+          limit: String(this.perPage),
+          offset: String((this.page - 1) * this.perPage),
+        });
+        if (this.search.trim()) params.set("search", this.search.trim());
+        if (this.statusFilter !== "all") params.set("status", this.statusFilter);
+
+        const res = await fetch(`/api/admin/repos?${params}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        this.repos = data.repos;
+        this.filteredCount = data.filteredCount;
+        this.stats = {
+          totalCount: data.totalCount,
+          activeCount: data.activeCount,
+          profiledCount: data.profiledCount,
+        };
+      } catch (err) {
+        this.error = `Failed to load repos: ${err.message}`;
+      } finally {
+        this.loadingRepos = false;
+      }
+    },
+
+    async loadGithubUrl() {
+      try {
+        const res = await fetch("/api/admin/repos/github-manage-url");
+        if (res.ok) {
+          const data = await res.json();
+          this.githubManageUrl = data.url;
+        }
+      } catch {
+        // Silently ignore
+      }
+    },
+
+    toggleDetail(id) {
+      this.expandedRepoId = this.expandedRepoId === id ? null : id;
+    },
+
+    timeAgo(dateStr) {
+      if (!dateStr) return "";
+      const seconds = Math.floor((Date.now() - new Date(dateStr).getTime()) / 1000);
+      if (seconds < 60) return "just now";
+      const minutes = Math.floor(seconds / 60);
+      if (minutes < 60) return `${minutes}m ago`;
+      const hours = Math.floor(minutes / 60);
+      if (hours < 24) return `${hours}h ago`;
+      const days = Math.floor(hours / 24);
+      if (days < 30) return `${days}d ago`;
+      return new Date(dateStr).toLocaleDateString();
     },
   }));
 
