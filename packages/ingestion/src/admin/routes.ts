@@ -19,9 +19,13 @@ export function registerAdminRoutes(
   // Resolve the default tenant dynamically — the CLI creates the tenant with
   // the GitHub org name, so we look up the first active tenant from the DB.
   let cachedDefaultTenantId: string | null = null;
+  let cachedDefaultTenantIdAt = 0;
+  const DEFAULT_TENANT_CACHE_TTL_MS = 30_000; // 30 seconds
 
   async function getDefaultTenantId(): Promise<string> {
-    if (cachedDefaultTenantId) return cachedDefaultTenantId;
+    if (cachedDefaultTenantId && Date.now() - cachedDefaultTenantIdAt < DEFAULT_TENANT_CACHE_TTL_MS) {
+      return cachedDefaultTenantId;
+    }
     try {
       const [first] = await db
         .select({ tenantId: tenants.tenantId })
@@ -30,6 +34,7 @@ export function registerAdminRoutes(
         .limit(1);
       if (first) {
         cachedDefaultTenantId = first.tenantId;
+        cachedDefaultTenantIdAt = Date.now();
         return first.tenantId;
       }
     } catch {
@@ -46,6 +51,36 @@ export function registerAdminRoutes(
     return {
       serviceBaseUrl: config.SERVICE_BASE_URL ?? `http://localhost:${config.PORT}`,
     };
+  });
+
+  // GET /api/admin/setup-progress — tracks onboarding completion
+  app.get("/api/admin/setup-progress", async () => {
+    const tenantId = await getDefaultTenantId();
+    const statuses = await registry.getAllStatuses(tenantId, credentialResolver);
+
+    // Step 1: GitHub App connected
+    const github = statuses.find((s) => s.id === "github");
+    const githubDone = !!github && github.status !== "not_configured";
+
+    // Step 2: At least one coding agent configured
+    const agents = statuses.filter((s) => s.manifest.category === "coding_agent");
+    const agentDone = agents.some((s) => s.status !== "not_configured");
+
+    // Step 3: At least one webhook source configured (excluding GitHub which is the PR target)
+    const webhookSources = statuses.filter(
+      (s) => (s.manifest.category === "source" || !s.manifest.category) && s.id !== "github",
+    );
+    const webhookDone = webhookSources.some((s) => s.status !== "not_configured");
+
+    const steps = [
+      { key: "github", label: "Connect GitHub App", done: githubDone, tab: "sources" },
+      { key: "agent", label: "Configure a coding agent", done: agentDone, tab: "agents" },
+      { key: "webhook", label: "Connect a ticket source", done: webhookDone, tab: "sources" },
+    ];
+
+    const completed = steps.filter((s) => s.done).length;
+
+    return { steps, completed, total: steps.length };
   });
 
   // GET /api/admin/integrations — list all integrations with status
@@ -117,6 +152,9 @@ export function registerAdminRoutes(
       });
     }
 
+    // Invalidate stale health cache and run a fresh check
+    registry.invalidateHealthCache(id, tenantId);
+
     // Run setup automation if available
     let automation = null;
     if (provider.performSetupAutomation) {
@@ -142,9 +180,13 @@ export function registerAdminRoutes(
       }
     }
 
+    // Run fresh health check so the UI reflects the new status immediately
+    const healthResult = await registry.runHealthCheck(id, tenantId);
+
     return {
       success: true,
       automation,
+      healthCheck: healthResult,
     };
   });
 
@@ -205,6 +247,7 @@ export function registerAdminRoutes(
 
       if (Object.keys(credentials).length > 0) {
         await credentialResolver.store(id, tenantId, credentials);
+        registry.invalidateHealthCache(id, tenantId);
       }
 
       return reply.redirect(`/admin/?setup=${id}&status=success`);
@@ -277,6 +320,7 @@ export function registerAdminRoutes(
       };
 
       await credentialResolver.store(id, tenantId, updated);
+      registry.invalidateHealthCache(id, tenantId);
 
       return {
         success: true,
@@ -310,7 +354,37 @@ export function registerAdminRoutes(
       await credentialResolver.delete(id, tenantId);
     }
 
+    registry.invalidateHealthCache(id, tenantId);
+
     return { success: true, message: `${id} disconnected` };
+  });
+
+  // POST /api/admin/integrations/:id/reconnect — reactivate integration (credentials preserved)
+  app.post("/api/admin/integrations/:id/reconnect", async (request, reply) => {
+    const { id } = request.params as { id: IntegrationId };
+    const tenantId =
+      (request.body as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
+
+    const provider = registry.get(id);
+    if (!provider) {
+      return reply.status(404).send({ error: `Unknown integration: ${id}` });
+    }
+
+    // Check that credentials still exist
+    const hasCreds = await credentialResolver.hasCredentials(id, tenantId);
+    if (!hasCreds) {
+      return reply.status(400).send({ error: "No stored credentials. Use Connect to set up from scratch." });
+    }
+
+    if (provider.reconnect) {
+      await provider.reconnect(tenantId);
+    }
+
+    // Run a fresh health check to update status
+    registry.invalidateHealthCache(id, tenantId);
+    const healthResult = await registry.runHealthCheck(id, tenantId);
+
+    return { success: true, message: `${id} reconnected`, healthCheck: healthResult };
   });
 
   // GET /api/admin/coding-agent — get active coding agent for tenant

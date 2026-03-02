@@ -10,7 +10,7 @@
   <script src="assets/admin.js"></script>
 </head>
 <body>
-  <div x-data="adminDashboard">
+  <div x-data="adminDashboard" @github-installed.window="loadIntegrations(); loadSetupProgress()">
 
     <!-- ── Navbar ─────────────────────────────────────── -->
     <nav class="navbar">
@@ -31,6 +31,34 @@
         <button class="btn btn-secondary" @click="loadIntegrations()">Refresh</button>
       </div>
     </nav>
+
+    <!-- ── Setup Progress Bar ──────────────────────────── -->
+    <template x-if="setupIncomplete">
+      <div class="setup-progress-bar">
+        <div class="container">
+          <div class="setup-progress-header">
+            <span class="setup-progress-title">Setup Progress</span>
+            <span class="setup-progress-count" x-text="setupProgress.completed + '/' + setupProgress.total + ' complete'"></span>
+          </div>
+          <div class="setup-progress-track">
+            <div class="setup-progress-fill" :style="'width:' + (setupProgress.completed / setupProgress.total * 100) + '%'"></div>
+          </div>
+          <div class="setup-progress-steps">
+            <template x-for="step in setupProgress.steps" :key="step.key">
+              <div class="setup-progress-step" :class="step.done ? 'done' : ''">
+                <span class="setup-step-icon" x-text="step.done ? '\u2714' : '\u25CB'"></span>
+                <span class="setup-step-label" x-text="step.label"></span>
+                <button
+                  class="btn btn-secondary btn-sm"
+                  x-show="!step.done"
+                  @click="setTab(step.tab)"
+                >Configure</button>
+              </div>
+            </template>
+          </div>
+        </div>
+      </div>
+    </template>
 
     <div class="container">
 
@@ -84,45 +112,133 @@
                 <button
                   class="btn btn-primary"
                   @click="toggleExpand(integration.id)"
-                  x-text="integration.status === 'not_configured' ? 'Connect' : 'Configure'"
-                ></button>
+                  x-show="integration.status === 'not_configured'"
+                >Connect</button>
+                <button
+                  class="btn btn-primary"
+                  @click="reconnect(integration.id)"
+                  x-show="integration.status === 'disconnected'"
+                >Reconnect</button>
+                <button
+                  class="btn btn-secondary"
+                  @click="toggleExpand(integration.id)"
+                  x-show="integration.status === 'configured' || integration.status === 'error'"
+                >Configure</button>
                 <button
                   class="btn btn-secondary"
                   @click="runHealthCheck(integration.id)"
-                  x-show="integration.status !== 'not_configured'"
+                  x-show="integration.status !== 'not_configured' && integration.status !== 'disconnected'"
                 >Health Check</button>
                 <button
                   class="btn btn-danger"
                   @click="disconnect(integration.id)"
-                  x-show="integration.status !== 'not_configured'"
+                  x-show="integration.status !== 'not_configured' && integration.status !== 'disconnected'"
                 >Disconnect</button>
               </div>
 
               <!-- Expanded setup panel (modal) -->
               <template x-if="expandedId === integration.id">
                 <template x-teleport="body">
-                  <div class="modal-backdrop" @click.self="expandedId = null" @keydown.escape.window="expandedId = null">
+                  <div class="modal-backdrop" @click.self="expandedId = null" @keydown.escape.window="expandedId = null" @close-modal.window="expandedId = null; loadIntegrations()">
                     <div class="modal-content">
                       <button class="modal-close" @click="expandedId = null">&times;</button>
                       <div class="setup-panel">
                   <!-- GitHub setup -->
                   <template x-if="integration.id === 'github'">
                     <div x-data="githubSetup">
-                      <h3>Connect GitHub</h3>
-                      <p class="card-description">Create a GitHub App with one click using the manifest flow. All permissions and webhook URLs are pre-configured.</p>
-
                       <template x-if="error">
                         <div class="alert alert-error" x-text="error"></div>
                       </template>
 
-                      <button class="btn btn-primary" @click="startManifestFlow()" :disabled="loading">
-                        <span x-show="!loading">Create GitHub App</span>
-                        <span x-show="loading">Redirecting to GitHub...</span>
-                      </button>
+                      <!-- Step 1: Choose account type -->
+                      <template x-if="step === 1">
+                        <div>
+                          <h3>Connect GitHub</h3>
+                          <p class="card-description" style="margin-bottom: 1rem;">
+                            Create a GitHub App to receive webhooks and create pull requests. Choose where to create the app:
+                          </p>
 
-                      <div class="alert alert-info" style="margin-top: 1rem;">
-                        You'll be redirected to GitHub to create the app. After creation, you'll be sent back here automatically.
-                      </div>
+                          <div class="form-group">
+                            <label>Account type</label>
+                            <div style="display: flex; gap: 0.75rem; margin-bottom: 0.75rem;">
+                              <button class="btn" :class="ownerType === 'org' ? 'btn-primary' : 'btn-secondary'" @click="ownerType = 'org'">Organization</button>
+                              <button class="btn" :class="ownerType === 'user' ? 'btn-primary' : 'btn-secondary'" @click="ownerType = 'user'">Personal account</button>
+                            </div>
+                          </div>
+
+                          <template x-if="ownerType === 'org'">
+                            <div class="form-group">
+                              <label>Organization name</label>
+                              <input type="text" x-model="ownerName" placeholder="my-org">
+                              <div class="help-text">The GitHub organization where the app will be created. You must be an owner of this organization.</div>
+                            </div>
+                          </template>
+
+                          <template x-if="ownerType === 'user'">
+                            <div class="alert alert-info" style="margin-bottom: 0.875rem;">
+                              The app will be created under your personal GitHub account. You can transfer it to an organization later.
+                            </div>
+                          </template>
+
+                          <div class="alert alert-info" style="margin-bottom: 1rem;">
+                            <strong>What happens next:</strong> You'll be redirected to GitHub to review and create the app. All permissions and webhook URLs are pre-configured. After creation, you'll return here to install it.
+                          </div>
+
+                          <button
+                            class="btn btn-primary"
+                            @click="startManifestFlow()"
+                            :disabled="loading || (ownerType === 'org' && !ownerName)"
+                          >
+                            <span x-show="!loading">Create GitHub App</span>
+                            <span x-show="loading">Redirecting to GitHub...</span>
+                          </button>
+                        </div>
+                      </template>
+
+                      <!-- Step 3: Install the app -->
+                      <template x-if="step === 3">
+                        <div>
+                          <h3>Install the GitHub App</h3>
+                          <p class="card-description" style="margin-bottom: 1rem;">
+                            Your GitHub App has been created. Now you need to <strong>install</strong> it on your repositories so it can receive events and create pull requests.
+                          </p>
+
+                          <button class="btn btn-primary" @click="openInstallPage()" style="margin-bottom: 1rem;">
+                            Install App on GitHub
+                          </button>
+
+                          <div class="alert alert-info" style="margin-bottom: 1rem;">
+                            <ol style="margin: 0 0 0 1rem; line-height: 1.8;">
+                              <li>Click the button above to open GitHub</li>
+                              <li>Select the repositories you want to grant access to</li>
+                              <li>Click <strong>Install</strong></li>
+                              <li>This page will update automatically once the installation is detected</li>
+                            </ol>
+                          </div>
+
+                          <div class="loading" style="padding: 0.75rem;">
+                            <div class="spinner"></div>
+                            Waiting for installation...
+                          </div>
+
+                          <button class="btn btn-secondary" @click="skipInstall()" style="margin-top: 0.5rem;">
+                            Skip for now
+                          </button>
+                          <div class="help-text" style="margin-top: 0.25rem;">You can install the app later from your GitHub settings.</div>
+                        </div>
+                      </template>
+
+                      <!-- Step 4: Done -->
+                      <template x-if="step === 4">
+                        <div>
+                          <h3>GitHub Connected</h3>
+                          <div class="alert alert-success" style="margin-bottom: 1rem;">
+                            <span x-show="installed">GitHub App installed and ready to receive events!</span>
+                            <span x-show="!installed">GitHub App created. You can install it later from GitHub settings.</span>
+                          </div>
+                          <button class="btn btn-secondary" @click="$dispatch('close-modal')">Close</button>
+                        </div>
+                      </template>
                     </div>
                   </template>
 
@@ -503,22 +619,27 @@
                 <button
                   class="btn btn-primary"
                   @click="toggleExpand(integration.id)"
-                  x-text="integration.status === 'not_configured' ? 'Connect' : 'Configure'"
-                ></button>
+                  x-show="integration.status === 'not_configured'"
+                >Connect</button>
+                <button
+                  class="btn btn-secondary"
+                  @click="toggleExpand(integration.id)"
+                  x-show="integration.status === 'configured' || integration.status === 'error'"
+                >Configure</button>
                 <button
                   class="btn btn-secondary"
                   @click="setActiveCodingAgent(integration.id)"
-                  x-show="integration.status !== 'not_configured' && activeCodingAgent !== integration.id"
+                  x-show="integration.status !== 'not_configured' && integration.status !== 'disconnected' && activeCodingAgent !== integration.id"
                 >Set as Active</button>
                 <button
                   class="btn btn-secondary"
                   @click="runHealthCheck(integration.id)"
-                  x-show="integration.status !== 'not_configured'"
+                  x-show="integration.status !== 'not_configured' && integration.status !== 'disconnected'"
                 >Health Check</button>
                 <button
                   class="btn btn-danger"
                   @click="disconnect(integration.id)"
-                  x-show="integration.status !== 'not_configured'"
+                  x-show="integration.status !== 'not_configured' && integration.status !== 'disconnected'"
                 >Disconnect</button>
               </div>
 
@@ -541,12 +662,27 @@
                         <div class="alert alert-success" x-text="success"></div>
                       </template>
 
-                      <template x-if="!deviceCodeActive && !success">
+                      <template x-if="!authMethod && !success">
+                        <div>
+                          <p class="card-description" style="margin-bottom: 1rem;">Choose how to connect Codex:</p>
+                          <div style="display: flex; gap: 0.75rem; margin-bottom: 1.25rem;">
+                            <button class="btn btn-primary" @click="authMethod = 'api_key'">
+                              Use API Key
+                            </button>
+                            <button class="btn btn-secondary" @click="startDeviceCode()" :disabled="loading">
+                              Login with ChatGPT
+                            </button>
+                          </div>
+                          <div class="help-text">Login with ChatGPT uses your OpenAI account. API Key is for direct access.</div>
+                        </div>
+                      </template>
+
+                      <!-- API Key form -->
+                      <template x-if="authMethod === 'api_key' && !success">
                         <div>
                           <div class="form-group">
                             <label>OpenAI API Key</label>
                             <input type="password" x-model="apiKey" placeholder="sk-...">
-                            <div class="help-text">Leave empty to use device code login</div>
                           </div>
                           <div class="form-group">
                             <label>Model (optional)</label>
@@ -555,18 +691,18 @@
 
                           <div style="display: flex; gap: 0.75rem;">
                             <button class="btn btn-primary" @click="submitApiKey()" :disabled="loading || !apiKey">
-                              <span x-show="!loading">Connect with API Key</span>
+                              <span x-show="!loading">Connect</span>
                               <span x-show="loading">Connecting...</span>
                             </button>
-                            <button class="btn btn-secondary" @click="startDeviceCode()" :disabled="loading">
-                              Login with ChatGPT
+                            <button class="btn btn-secondary" @click="resetMethod()">
+                              Back
                             </button>
                           </div>
                         </div>
                       </template>
 
                       <!-- Device code display -->
-                      <template x-if="deviceCodeActive && !success">
+                      <template x-if="authMethod === 'device_code' && !success">
                         <div>
                           <p class="card-description" style="margin-bottom: 1rem;">Enter this code at the URL below:</p>
                           <div class="device-code-display" x-text="userCode"></div>

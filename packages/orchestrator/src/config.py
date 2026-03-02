@@ -1,11 +1,28 @@
+from urllib.parse import urlparse
+
+from pydantic import model_validator
 from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
-    # Redis
+    # Redis — prefer TTPR_REDIS_URI, falls back to individual fields
+    ttpr_redis_uri: str = ""
     redis_host: str = "localhost"
     redis_port: int = 6379
     redis_password: str = ""
+
+    @model_validator(mode="after")
+    def _parse_redis_uri(self) -> "Settings":
+        """If ttpr_redis_uri is set, parse it into redis_host/port/password."""
+        if self.ttpr_redis_uri:
+            parsed = urlparse(self.ttpr_redis_uri)
+            if parsed.hostname:
+                self.redis_host = parsed.hostname
+            if parsed.port:
+                self.redis_port = parsed.port
+            if parsed.password:
+                self.redis_password = parsed.password
+        return self
 
     # PostgreSQL
     database_url: str = "postgresql+asyncpg://ticketpr:ticketpr@localhost:5432/ticketpr"

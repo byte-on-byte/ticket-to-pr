@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from src.config import settings
 from src.pipeline.types import PipelineContext, PipelineStage
 from src.repo_registry.registry import RepoRegistry
 from src.shared.logger import logger
@@ -28,6 +29,20 @@ class RepoResolverStage(PipelineStage):
         # Store registry on context for downstream stages to reuse
         ctx.repo_registry = registry
 
+        # Resolve OpenAI key from DB, falling back to env var
+        openai_api_key = ""
+        if ctx.tenant_id and settings.encryption_key:
+            try:
+                from src.db.session import async_session_factory
+                from src.services.credential_reader import CredentialReader
+
+                async with async_session_factory() as db_session:
+                    creds = await CredentialReader.get_credentials("openai", ctx.tenant_id, db_session)
+                    if creds and creds.get("apiKey"):
+                        openai_api_key = creds["apiKey"]
+            except Exception as e:
+                log.warning("Failed to resolve OpenAI key from DB, using env var fallback", error=str(e))
+
         # Build ticket data for LLM resolution
         ticket_data = {
             "title": ctx.title,
@@ -40,6 +55,7 @@ class RepoResolverStage(PipelineStage):
         # Pass user hint if they previously replied to a repo selection question.
         ranked = await registry.llm_resolve_multi(
             ticket_data, registry.repos, user_hint=ctx.repo_selection_hint,
+            openai_api_key=openai_api_key,
         )
         accepted = [(name, conf) for name, conf in ranked if conf >= CONFIDENCE_THRESHOLD]
 

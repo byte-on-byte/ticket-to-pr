@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { eq } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type {
@@ -8,7 +9,7 @@ import type {
 } from "../types.js";
 import type { Config } from "../../config.js";
 import type { CredentialResolver } from "../../services/credential-resolver.js";
-import { setupSessions } from "../../db/schema.js";
+import { setupSessions, tenants } from "../../db/schema.js";
 import { buildGitHubAppManifest } from "./manifest.js";
 import { logger } from "../../shared/logger.js";
 
@@ -79,17 +80,26 @@ export class GitHubProvider implements IntegrationProvider {
     // POST /api/admin/integrations/github/manifest — returns manifest + form data
     app.post("/api/admin/integrations/github/manifest", async (request, reply) => {
       const baseUrl = this.config.SERVICE_BASE_URL ?? `http://localhost:${this.config.PORT}`;
+      const body = request.body as {
+        ownerType?: "user" | "org";
+        ownerName?: string;
+      } | undefined;
+      const ownerType = body?.ownerType ?? "user";
+      const ownerName = body?.ownerName;
+
       const manifest = buildGitHubAppManifest(baseUrl);
 
       // Create a setup session to track the flow
       const state = randomBytes(16).toString("hex");
-      const tenantId = (request.query as Record<string, string>)?.tenantId ?? "default";
+      // Store ownerName as tentative tenant ID so the callback can find it
+      const tentativeTenantId = ownerName || "default";
 
       try {
         await this.db.insert(setupSessions).values({
           integrationId: "github",
-          tenantId,
+          tenantId: tentativeTenantId,
           state,
+          metadata: { ownerType, ownerName },
           redirectUri: `${baseUrl}/api/admin/integrations/github/callback`,
           expiresAt: new Date(Date.now() + 15 * 60 * 1000), // 15 min
         });
@@ -101,10 +111,18 @@ export class GitHubProvider implements IntegrationProvider {
         });
       }
 
+      // Build the correct create URL based on account type
+      let createUrl: string;
+      if (ownerType === "org" && ownerName) {
+        createUrl = `https://github.com/organizations/${encodeURIComponent(ownerName)}/settings/apps/new?state=${state}`;
+      } else {
+        createUrl = `https://github.com/settings/apps/new?state=${state}`;
+      }
+
       return reply.send({
         manifest,
         state,
-        createUrl: `https://github.com/settings/apps/new?state=${state}`,
+        createUrl,
       });
     });
 
@@ -120,7 +138,6 @@ export class GitHubProvider implements IntegrationProvider {
       // Look up tenant from state (if present), otherwise use default
       let tenantId = "default";
       if (state) {
-        const { eq } = await import("drizzle-orm");
         const [session] = await this.db
           .select()
           .from(setupSessions)
@@ -147,7 +164,7 @@ export class GitHubProvider implements IntegrationProvider {
         if (!response.ok) {
           const body = await response.text();
           log.error({ status: response.status, body }, "GitHub manifest exchange failed");
-          return reply.status(502).send({ error: "GitHub manifest exchange failed" });
+          return reply.redirect(`/admin/?setup=github&status=error`);
         }
 
         const appData = (await response.json()) as {
@@ -157,7 +174,7 @@ export class GitHubProvider implements IntegrationProvider {
           webhook_secret: string;
           client_id: string;
           client_secret: string;
-          owner: { login: string };
+          owner: { login: string; type: string };
         };
 
         const credentials: Record<string, string> = {
@@ -168,25 +185,146 @@ export class GitHubProvider implements IntegrationProvider {
           clientId: appData.client_id,
           clientSecret: appData.client_secret,
           ownerLogin: appData.owner.login,
+          ownerType: appData.owner.type, // "User" or "Organization"
         };
 
-        // Store credentials if resolver is available
+        // Use the GitHub org/user login as the tenant ID
+        const effectiveTenantId = appData.owner.login || tenantId;
+
+        // Store credentials
         if (this.credentialResolver) {
-          await this.credentialResolver.store("github", tenantId, credentials);
+          await this.credentialResolver.store("github", effectiveTenantId, credentials);
+        }
+
+        // Create or reactivate tenant
+        try {
+          const [existing] = await this.db
+            .select({ id: tenants.id, status: tenants.status })
+            .from(tenants)
+            .where(eq(tenants.tenantId, effectiveTenantId))
+            .limit(1);
+
+          if (existing) {
+            // Reactivate if it was inactive/suspended
+            await this.db
+              .update(tenants)
+              .set({
+                status: "active",
+                githubOrg: appData.owner.login,
+                updatedAt: new Date(),
+              })
+              .where(eq(tenants.tenantId, effectiveTenantId));
+            log.info({ tenantId: effectiveTenantId }, "Tenant reactivated via GitHub manifest flow");
+          } else {
+            await this.db.insert(tenants).values({
+              tenantId: effectiveTenantId,
+              githubOrg: appData.owner.login,
+              status: "active",
+            });
+            log.info({ tenantId: effectiveTenantId }, "Tenant created via GitHub manifest flow");
+          }
+        } catch (tenantErr) {
+          // Non-fatal — unique constraint race
+          log.warn({ error: tenantErr, tenantId: effectiveTenantId }, "Tenant upsert failed (may already exist)");
         }
 
         log.info(
-          { appId: appData.id, slug: appData.slug, tenantId },
+          { appId: appData.id, slug: appData.slug, tenantId: effectiveTenantId },
           "GitHub App created via manifest flow",
         );
 
-        // Redirect to admin UI with success
-        return reply.redirect(`/admin/?setup=github&status=success`);
+        // Redirect to admin UI with app slug so the UI can show installation step
+        const params = new URLSearchParams({
+          setup: "github",
+          status: "app_created",
+          appSlug: appData.slug,
+          tenant: effectiveTenantId,
+        });
+        return reply.redirect(`/admin/?${params.toString()}`);
       } catch (err) {
         log.error({ error: err }, "GitHub manifest callback error");
         return reply.redirect(`/admin/?setup=github&status=error`);
       }
     });
+
+    // GET /api/admin/integrations/github/installation-status — check if app is installed
+    app.get("/api/admin/integrations/github/installation-status", async (request, reply) => {
+      const query = request.query as Record<string, string>;
+      let tenantId = query?.tenantId;
+
+      // If no tenantId provided, look up the first active tenant
+      if (!tenantId) {
+        const [first] = await this.db
+          .select({ tenantId: tenants.tenantId })
+          .from(tenants)
+          .where(eq(tenants.status, "active"))
+          .limit(1);
+        if (!first) {
+          return { installed: false, tenantId: null, message: "No active tenant found" };
+        }
+        tenantId = first.tenantId;
+      }
+
+      const [tenant] = await this.db
+        .select({
+          installationId: tenants.githubInstallationId,
+          status: tenants.status,
+        })
+        .from(tenants)
+        .where(eq(tenants.tenantId, tenantId))
+        .limit(1);
+
+      if (!tenant) {
+        return { installed: false, tenantId, message: "Tenant not found" };
+      }
+
+      // Also retrieve appSlug from stored credentials
+      let appSlug: string | null = null;
+      if (this.credentialResolver) {
+        try {
+          const creds = await this.credentialResolver.resolve("github", tenantId);
+          appSlug = creds.appSlug ?? null;
+        } catch {
+          // Ignore
+        }
+      }
+
+      return {
+        installed: !!tenant.installationId,
+        installationId: tenant.installationId,
+        tenantId,
+        tenantStatus: tenant.status,
+        appSlug,
+      };
+    });
+  }
+
+  /**
+   * Disconnect: deactivate the tenant but KEEP credentials.
+   *
+   * GitHub App credentials (private key, webhook secret) are generated once
+   * during the manifest flow and cannot be recovered. Deleting them would
+   * force the user to create a new GitHub App. Instead we just deactivate,
+   * allowing a quick reconnect later.
+   */
+  async disconnect(tenantId: string): Promise<void> {
+    // Set tenant to inactive (credentials are preserved for reconnection)
+    try {
+      await this.db
+        .update(tenants)
+        .set({ status: "inactive", updatedAt: new Date() })
+        .where(eq(tenants.tenantId, tenantId));
+    } catch {
+      // Tenant may not exist — that's fine
+    }
+  }
+
+  /** Reconnect: reactivate the tenant (credentials are already stored). */
+  async reconnect(tenantId: string): Promise<void> {
+    await this.db
+      .update(tenants)
+      .set({ status: "active", updatedAt: new Date() })
+      .where(eq(tenants.tenantId, tenantId));
   }
 
   async checkHealth(tenantId: string): Promise<HealthCheckResult> {
@@ -204,20 +342,36 @@ export class GitHubProvider implements IntegrationProvider {
       };
     }
 
+    // Check if app is installed (has installation ID)
+    let installationId: number | null = null;
+    try {
+      const [tenant] = await this.db
+        .select({ installationId: tenants.githubInstallationId })
+        .from(tenants)
+        .where(eq(tenants.tenantId, tenantId))
+        .limit(1);
+      installationId = tenant?.installationId ?? null;
+    } catch {
+      // Ignore DB errors
+    }
+
     try {
       const response = await fetch(`https://api.github.com/app`, {
         headers: {
           Accept: "application/vnd.github+json",
           "User-Agent": "ticket-to-pr",
-          // Note: full auth check requires JWT, this just checks API reachability
         },
       });
 
       // 401 is expected without auth — it means the API is reachable
+      const message = installationId
+        ? `GitHub App ID ${appId} configured and installed (installation ${installationId})`
+        : `GitHub App ID ${appId} configured, API reachable (not yet installed)`;
+
       return {
         healthy: true,
-        message: `GitHub App ID ${appId} configured, API reachable`,
-        details: { appId, apiStatus: response.status },
+        message,
+        details: { appId, apiStatus: response.status, installationId },
         checkedAt: new Date().toISOString(),
       };
     } catch (err) {

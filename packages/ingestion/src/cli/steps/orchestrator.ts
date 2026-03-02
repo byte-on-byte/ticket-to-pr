@@ -6,6 +6,7 @@ import { existsSync } from "node:fs";
 import { confirm, password } from "@inquirer/prompts";
 import { heading, success, error, info, spinner, warn } from "../ui.js";
 import type { OnboardingState } from "../onboarding-state.js";
+import type { CredentialResolver } from "../../services/credential-resolver.js";
 
 const execFile = promisify(execFileCb);
 
@@ -73,6 +74,47 @@ export async function runOrchestratorStep(state: OnboardingState): Promise<void>
     info("Start manually: docker compose up -d orchestrator");
   }
 }
+
+/**
+ * Standalone step: prompt for OpenAI API key and write orchestrator .env.
+ * Used by the simplified 5-step setup flow.
+ *
+ * If credentialResolver and tenantId are provided, the key is also persisted
+ * in the integration_configs DB table so the orchestrator can read it via
+ * CredentialReader without needing an OPENAI_API_KEY env var.
+ */
+export async function runOpenAiKeyStep(
+  state: OnboardingState,
+  credentialResolver?: CredentialResolver,
+  tenantId?: string,
+): Promise<void> {
+  heading("Step 4 · OpenAI API Key");
+
+  await promptOpenAiKey(state);
+
+  // Store in DB so the orchestrator can read via CredentialReader
+  if (credentialResolver && tenantId && state.metadata.openaiApiKey) {
+    try {
+      await credentialResolver.store("openai", tenantId, {
+        apiKey: state.metadata.openaiApiKey,
+      });
+      info("OpenAI API key stored in database");
+    } catch (err) {
+      warn(`Could not store OpenAI key in database: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // Write orchestrator .env so the container picks it up
+  const orchDir = findOrchestratorDir();
+  if (orchDir) {
+    await writeOrchestratorEnv(orchDir, state);
+  } else {
+    warn("Could not find orchestrator directory to write .env");
+    info("Expected at: packages/orchestrator (relative to project root)");
+  }
+}
+
+export { findProjectRoot, findOrchestratorDir, writeOrchestratorEnv };
 
 async function promptOpenAiKey(state: OnboardingState): Promise<void> {
   // Check if already set in environment or state

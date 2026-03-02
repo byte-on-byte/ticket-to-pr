@@ -2,6 +2,7 @@ import type { Octokit } from "@octokit/rest";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { OutputChannel, OutputPayload } from "../types.js";
 import type { Config } from "../../config.js";
+import type { CredentialResolver } from "../../services/credential-resolver.js";
 import * as schema from "../../db/schema.js";
 import { getOctokitForTenant } from "./tenant-auth.js";
 import { pushToExistingBranch, addPrComment } from "./pr-updater.js";
@@ -14,6 +15,7 @@ export class GitHubPRChannel implements OutputChannel {
   constructor(
     private config: Config,
     private db: NodePgDatabase<typeof schema>,
+    private credentialResolver?: CredentialResolver,
   ) {}
 
   canHandle(payload: OutputPayload): boolean {
@@ -35,7 +37,7 @@ export class GitHubPRChannel implements OutputChannel {
 
   private async deliverUpdate(payload: OutputPayload): Promise<void> {
     const log = logger.child({ channel: this.channelId, ticketId: payload.ticketId });
-    const octokit = await getOctokitForTenant(this.config, this.db, payload.tenantId);
+    const octokit = await getOctokitForTenant(this.config, this.db, payload.tenantId, this.credentialResolver);
     const branchName = payload.branchName!;
 
     for (const repoFullName of payload.targetRepos!) {
@@ -93,7 +95,7 @@ export class GitHubPRChannel implements OutputChannel {
 
   private async deliverCreate(payload: OutputPayload): Promise<void> {
     const log = logger.child({ channel: this.channelId, ticketId: payload.ticketId });
-    const octokit = await getOctokitForTenant(this.config, this.db, payload.tenantId);
+    const octokit = await getOctokitForTenant(this.config, this.db, payload.tenantId, this.credentialResolver);
     const branchName = payload.branchName!;
 
     payload.prUrls = {};

@@ -172,6 +172,12 @@ export class SlackSource implements TicketSource {
         metadata: { slack_team: envelope.team_id },
       });
 
+      // Skip processing if the tenant has been deactivated
+      if (resolved.tenantStatus === "inactive" || resolved.tenantStatus === "suspended") {
+        logger.warn({ tenantId: resolved.tenantId }, "Tenant is inactive, skipping webhook");
+        return reply.status(200).send({ ok: true, skipped: "tenant_inactive" });
+      }
+
       // Ensure we have a Slack client for this tenant (lazy init from DB creds)
       const client = await this.ensureClient(resolved.tenantId);
 

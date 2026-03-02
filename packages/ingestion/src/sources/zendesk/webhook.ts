@@ -69,6 +69,24 @@ export class ZendeskSource implements TicketSource {
     };
   }
 
+  /**
+   * Resolve a ZendeskClient with auth — prefer DB credentials, fall back to env-var client.
+   */
+  private async ensureClient(tenantId: string): Promise<ZendeskClient> {
+    if (!this.credentialResolver) return this.client;
+
+    try {
+      const creds = await this.credentialResolver.resolve("zendesk", tenantId);
+      if (creds.subdomain && creds.email && creds.apiToken) {
+        return ZendeskClient.fromCredentials(creds.subdomain, creds.email, creds.apiToken);
+      }
+    } catch (err) {
+      logger.warn({ tenantId, error: err }, "Failed to resolve Zendesk credentials from DB");
+    }
+
+    return this.client;
+  }
+
   registerRoutes(app: FastifyInstance): void {
     app.post("/webhooks/zendesk", async (request, reply) => {
       const { webhookToken, webhookSecret } = await this.resolveWebhookCredentials();
@@ -142,12 +160,20 @@ export class ZendeskSource implements TicketSource {
         explicitTenantId: effectiveTenantId,
         metadata: { zendesk_subdomain: sourceIdentifier },
       });
+
+      // Skip processing if the tenant has been deactivated
+      if (resolved.tenantStatus === "inactive" || resolved.tenantStatus === "suspended") {
+        logger.warn({ tenantId: resolved.tenantId }, "Tenant is inactive, skipping webhook");
+        return reply.status(200).send({ received: true, skipped: "tenant_inactive" });
+      }
+
       const normalized = mapZendeskToNormalized(parsed.data, resolved.tenantId);
 
       // Fetch thread comments (use threadId, not the composite externalId)
       if (normalized.threadId) {
         try {
-          normalized.thread = await this.client.fetchTicketComments(
+          const resolvedClient = await this.ensureClient(resolved.tenantId);
+          normalized.thread = await resolvedClient.fetchTicketComments(
             normalized.threadId,
           );
         } catch (err) {

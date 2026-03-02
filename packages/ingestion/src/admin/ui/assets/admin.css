@@ -238,6 +238,9 @@ body {
 .status-error .dot { background: var(--error); }
 .status-error { color: var(--error); background: rgba(239, 68, 68, 0.1); }
 
+.status-disconnected .dot { background: #f59e0b; }
+.status-disconnected { color: #f59e0b; background: rgba(245, 158, 11, 0.1); }
+
 /* ── Badge Active ─────────────────────────────────────── */
 
 .badge-active {
@@ -663,6 +666,77 @@ body {
   justify-content: center;
   font-size: 0.6875rem;
   font-weight: 600;
+}
+
+/* ── Setup Progress Bar ────────────────────────────────── */
+
+.setup-progress-bar {
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--border);
+  padding: 1rem 0;
+}
+
+.setup-progress-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 0.5rem;
+}
+
+.setup-progress-title {
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.setup-progress-count {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.setup-progress-track {
+  width: 100%;
+  height: 6px;
+  background: var(--border);
+  border-radius: 3px;
+  overflow: hidden;
+  margin-bottom: 0.75rem;
+}
+
+.setup-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 3px;
+  transition: width 0.4s ease;
+}
+
+.setup-progress-steps {
+  display: flex;
+  gap: 1.5rem;
+}
+
+.setup-progress-step {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  font-size: 0.8125rem;
+  color: var(--text-muted);
+}
+
+.setup-progress-step.done {
+  color: var(--success);
+}
+
+.setup-step-icon {
+  font-size: 0.75rem;
+}
+
+.setup-step-label {
+  white-space: nowrap;
+}
+
+.btn-sm {
+  padding: 0.1875rem 0.5rem;
+  font-size: 0.6875rem;
 }
 
 /* ── Responsive ────────────────────────────────────────── */

@@ -3,6 +3,7 @@ import type { FastifyInstance } from "fastify";
 import { eq } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Config } from "../config.js";
+import type { CredentialResolver } from "../services/credential-resolver.js";
 import * as schema from "../db/schema.js";
 import { logger, type Logger } from "../shared/logger.js";
 import { WebhookVerificationError } from "../shared/errors.js";
@@ -21,11 +22,66 @@ function verifyWebhookSignature(
   }
 }
 
+/**
+ * Resolves the webhook secret for a given GitHub App webhook.
+ * Tries DB-stored credentials first (per-tenant), then falls back to env var.
+ */
+async function resolveWebhookSecret(
+  payload: any,
+  config: Config,
+  credentialResolver: CredentialResolver,
+  db: NodePgDatabase<typeof schema>,
+): Promise<string | null> {
+  // Try to determine the tenant from the payload (installation account login)
+  const orgLogin = payload?.installation?.account?.login as string | undefined;
+
+  if (orgLogin) {
+    try {
+      const creds = await credentialResolver.resolve("github", orgLogin);
+      if (creds.webhookSecret) return creds.webhookSecret;
+    } catch {
+      // Fall through to env var
+    }
+  }
+
+  // Also try the "sender" login in case tenant is the user, not the org
+  const senderLogin = payload?.sender?.login as string | undefined;
+  if (senderLogin && senderLogin !== orgLogin) {
+    try {
+      const creds = await credentialResolver.resolve("github", senderLogin);
+      if (creds.webhookSecret) return creds.webhookSecret;
+    } catch {
+      // Fall through
+    }
+  }
+
+  // Try the first active tenant as a fallback (covers ping events and
+  // cases where the payload login doesn't match the stored tenant ID)
+  try {
+    const [firstTenant] = await db
+      .select({ tenantId: schema.tenants.tenantId })
+      .from(schema.tenants)
+      .where(eq(schema.tenants.status, "active"))
+      .limit(1);
+
+    if (firstTenant) {
+      const creds = await credentialResolver.resolve("github", firstTenant.tenantId);
+      if (creds.webhookSecret) return creds.webhookSecret;
+    }
+  } catch {
+    // Fall through
+  }
+
+  // Fall back to env var (legacy/global config)
+  return config.GITHUB_APP_WEBHOOK_SECRET ?? null;
+}
+
 export function registerGitHubAppWebhook(
   app: FastifyInstance,
   config: Config,
   db: NodePgDatabase<typeof schema>,
   tenantResolver: TenantResolver,
+  credentialResolver: CredentialResolver,
 ): void {
   app.post("/webhooks/github/app", async (request, reply) => {
     const log = logger.child({ webhook: "github-app" });
@@ -42,12 +98,20 @@ export function registerGitHubAppWebhook(
         ? request.body
         : JSON.stringify(request.body));
 
-    if (!verifyWebhookSignature(config.GITHUB_APP_WEBHOOK_SECRET!, signature, rawBody)) {
+    // Parse payload first to determine which tenant's secret to use
+    const payload = typeof request.body === "string" ? JSON.parse(request.body) : request.body;
+
+    const secret = await resolveWebhookSecret(payload, config, credentialResolver, db);
+    if (!secret) {
+      log.warn("No webhook secret found — cannot verify signature");
+      throw new WebhookVerificationError("No webhook secret configured");
+    }
+
+    if (!verifyWebhookSignature(secret, signature, rawBody)) {
       throw new WebhookVerificationError("Invalid webhook signature");
     }
 
     const event = request.headers["x-github-event"] as string;
-    const payload = typeof request.body === "string" ? JSON.parse(request.body) : request.body;
     const action = payload.action as string;
 
     log.info({ event, action }, "GitHub App webhook received");
@@ -79,6 +143,18 @@ async function handleInstallation(
       githubInstallationId: installationId,
       githubOrg: orgLogin,
     });
+
+    // Explicitly update the installation ID on the tenant row.
+    // TenantResolver skips upsertTenant() when the tenant already exists
+    // (e.g. created by the manifest callback), so we must update it here.
+    await db
+      .update(schema.tenants)
+      .set({
+        githubInstallationId: installationId,
+        status: "active",
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.tenants.tenantId, resolved.tenantId));
 
     log.info(
       { tenantId: resolved.tenantId, installationId, resolvedVia: resolved.source },

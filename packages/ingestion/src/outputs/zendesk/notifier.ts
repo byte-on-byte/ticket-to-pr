@@ -1,26 +1,60 @@
 import type { OutputChannel, OutputPayload } from "../types.js";
 import type { Config } from "../../config.js";
+import type { CredentialResolver } from "../../services/credential-resolver.js";
 import { ZendeskClient } from "../../sources/zendesk/client.js";
 import { logger } from "../../shared/logger.js";
 
 export class ZendeskNotifierChannel implements OutputChannel {
   readonly channelId = "zendesk-notifier";
-  private client: ZendeskClient;
+  private client: ZendeskClient | null;
+  private credentialResolver: CredentialResolver | null;
 
-  constructor(config: Config) {
-    this.client = new ZendeskClient(config);
+  constructor(config: Config, credentialResolver?: CredentialResolver) {
+    this.client =
+      config.ZENDESK_SUBDOMAIN && config.ZENDESK_EMAIL && config.ZENDESK_API_TOKEN
+        ? new ZendeskClient(config)
+        : null;
+    this.credentialResolver = credentialResolver ?? null;
   }
 
   canHandle(payload: OutputPayload): boolean {
     return payload.source === "zendesk" && !!payload.replyMetadata?.zendesk_ticket_id;
   }
 
+  /**
+   * Resolve a ZendeskClient — use env-var client if available, otherwise
+   * look up credentials from DB-stored credentials for this tenant.
+   */
+  private async ensureClient(tenantId: string): Promise<ZendeskClient | null> {
+    if (this.client) return this.client;
+    if (!this.credentialResolver) return null;
+
+    try {
+      const creds = await this.credentialResolver.resolve("zendesk", tenantId);
+      if (creds.subdomain && creds.email && creds.apiToken) {
+        return ZendeskClient.fromCredentials(creds.subdomain, creds.email, creds.apiToken);
+      }
+    } catch (err) {
+      logger.warn({ tenantId, error: err }, "Failed to resolve Zendesk credentials from DB");
+    }
+    return null;
+  }
+
   async deliver(payload: OutputPayload): Promise<void> {
     const ticketId = payload.replyMetadata!.zendesk_ticket_id as string;
     const message = this.formatMessage(payload);
 
+    const client = await this.ensureClient(payload.tenantId);
+    if (!client) {
+      logger.warn(
+        { tenantId: payload.tenantId, ticketId },
+        "No Zendesk credentials available — skipping notification",
+      );
+      return;
+    }
+
     try {
-      await this.client.postInternalNote(ticketId, message);
+      await client.postInternalNote(ticketId, message);
       logger.info(
         { ticketId, type: payload.type },
         "Zendesk notification sent",

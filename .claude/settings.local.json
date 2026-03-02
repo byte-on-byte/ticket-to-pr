@@ -8,7 +8,20 @@
       "Bash(export:*)",
       "WebSearch",
       "WebFetch(domain:opencode.ai)",
-      "WebFetch(domain:github.com)"
+      "WebFetch(domain:github.com)",
+      "Bash(npx tsc:*)",
+      "Bash(find .:*)",
+      "Bash(ls:*)",
+      "Bash(psql:*)",
+      "Bash(/opt/homebrew/opt/postgresql@16/bin/psql:*)",
+      "Bash(docker ps:*)",
+      "Bash(docker exec:*)",
+      "Bash(kill 12675:*)",
+      "Bash(ps:*)",
+      "Bash(kill:*)",
+      "Bash(PGPASSWORD=ticketpr psql:*)",
+      "Bash(npm run:*)",
+      "Bash(docker compose:*)"
     ]
   }
 }
