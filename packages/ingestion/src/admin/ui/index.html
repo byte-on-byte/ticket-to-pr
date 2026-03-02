@@ -5,6 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ticket-to-pr Admin</title>
   <link rel="stylesheet" href="assets/admin.css">
+  <script>
+    (function() {
+      var t = localStorage.getItem('theme') || 'dark';
+      document.documentElement.setAttribute('data-theme', t);
+    })();
+  </script>
   <script src="https://accounts.google.com/gsi/client" async></script>
   <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
   <script src="assets/admin.js"></script>
@@ -25,10 +31,14 @@
         <button class="navbar-tab" :class="{ active: activeTab === 'agents' }" @click="setTab('agents')">Agents</button>
         <button class="navbar-tab" :class="{ active: activeTab === 'environments' }" @click="setTab('environments')">Environments</button>
         <button class="navbar-tab" :class="{ active: activeTab === 'sessions' }" @click="setTab('sessions')">Sessions</button>
+        <a href="/admin/jobs/" class="navbar-tab">Jobs</a>
       </div>
 
       <div class="navbar-actions">
-        <a href="/admin/jobs/" class="btn btn-primary">Jobs</a>
+        <button class="theme-toggle" @click="toggleTheme()" title="Toggle theme">
+          <svg class="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+          <svg class="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
         <button class="btn btn-secondary" @click="loadIntegrations()">Refresh</button>
       </div>
     </nav>

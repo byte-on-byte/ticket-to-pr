@@ -26,6 +26,42 @@
   --radius-sm: 6px;
   --radius-lg: 14px;
   --nav-height: 56px;
+  --navbar-bg: rgba(9, 9, 11, 0.8);
+  --row-hover: rgba(255, 255, 255, 0.03);
+  --row-even: rgba(255, 255, 255, 0.015);
+  --thead-bg: rgba(255, 255, 255, 0.03);
+  --td-border: rgba(39, 39, 42, 0.5);
+  --shadow-card: 0 0 0 1px rgba(99, 102, 241, 0.05), 0 4px 24px rgba(0, 0, 0, 0.25);
+  --shadow-modal: 0 8px 32px rgba(0, 0, 0, 0.4);
+  --modal-overlay: rgba(0, 0, 0, 0.6);
+  --icon-fill: #fff;
+}
+
+/* ── Light Theme ──────────────────────────────────────── */
+
+[data-theme="light"] {
+  --bg: #f5f5f7;
+  --bg-card: #ffffff;
+  --bg-card-hover: #f0f0f2;
+  --border: #e0e0e4;
+  --border-hover: #c4c4c8;
+  --text: #111113;
+  --text-muted: #6b6b76;
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-subtle: rgba(79, 70, 229, 0.08);
+  --success: #16a34a;
+  --warning: #d97706;
+  --error: #dc2626;
+  --navbar-bg: rgba(245, 245, 247, 0.85);
+  --row-hover: rgba(0, 0, 0, 0.03);
+  --row-even: rgba(0, 0, 0, 0.015);
+  --thead-bg: rgba(0, 0, 0, 0.02);
+  --td-border: rgba(0, 0, 0, 0.06);
+  --shadow-card: 0 0 0 1px rgba(79, 70, 229, 0.08), 0 4px 24px rgba(0, 0, 0, 0.06);
+  --shadow-modal: 0 8px 32px rgba(0, 0, 0, 0.12);
+  --modal-overlay: rgba(0, 0, 0, 0.25);
+  --icon-fill: #fff;
 }
 
 body {
@@ -49,7 +85,7 @@ body {
   align-items: center;
   justify-content: space-between;
   padding: 0 1.5rem;
-  background: rgba(9, 9, 11, 0.8);
+  background: var(--navbar-bg);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--border);
@@ -157,7 +193,7 @@ body {
   background: var(--bg-card-hover);
   border-color: var(--border-hover);
   border-left-color: var(--accent);
-  box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.05), 0 4px 24px rgba(0, 0, 0, 0.25);
+  box-shadow: var(--shadow-card);
 }
 
 .card-header {
@@ -322,7 +358,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(0, 0, 0, 0.6);
+  background: var(--modal-overlay);
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
   animation: modal-in 0.2s ease-out;
@@ -338,7 +374,7 @@ body {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   padding: 1.5rem;
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+  box-shadow: var(--shadow-modal);
 }
 
 .modal-close {
@@ -531,7 +567,7 @@ body {
 }
 
 .session-table thead {
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--thead-bg);
 }
 
 .session-table th {
@@ -547,15 +583,15 @@ body {
 
 .session-table td {
   padding: 0.625rem 1rem;
-  border-bottom: 1px solid rgba(39, 39, 42, 0.5);
+  border-bottom: 1px solid var(--td-border);
 }
 
 .session-table tbody tr:nth-child(even) {
-  background: rgba(255, 255, 255, 0.015);
+  background: var(--row-even);
 }
 
 .session-table tbody tr:hover {
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--row-hover);
 }
 
 .session-table tbody tr:last-child td {
@@ -588,7 +624,7 @@ body {
 
 .auth-method-card:hover {
   border-color: var(--accent);
-  background: var(--bg-hover);
+  background: var(--bg-card-hover);
 }
 
 .auth-method-card .method-title {
@@ -786,7 +822,7 @@ body {
 }
 
 .repos-table thead {
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--thead-bg);
 }
 
 .repos-table th {
@@ -802,7 +838,7 @@ body {
 
 .repos-table td {
   padding: 0.625rem 1rem;
-  border-bottom: 1px solid rgba(39, 39, 42, 0.5);
+  border-bottom: 1px solid var(--td-border);
 }
 
 .repos-table td.mono {
@@ -812,7 +848,7 @@ body {
 }
 
 .repos-table tbody tr.repo-row:hover {
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--row-hover);
 }
 
 .repos-table tbody tr:last-child td {
@@ -867,6 +903,52 @@ body {
 .pagination-info {
   font-size: 0.8125rem;
   color: var(--text-muted);
+}
+
+/* ── Theme Toggle ─────────────────────────────────────── */
+
+.theme-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s;
+}
+
+.theme-toggle:hover {
+  color: var(--text);
+  border-color: var(--border-hover);
+}
+
+.theme-toggle svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* Show sun icon in dark mode (default), moon icon in light mode */
+.theme-icon-moon { display: none; }
+[data-theme="light"] .theme-icon-sun { display: none; }
+[data-theme="light"] .theme-icon-moon { display: block; }
+
+/* ── Navbar Tab Link ──────────────────────────────────── */
+
+a.navbar-tab {
+  text-decoration: none;
+  color: var(--text-muted);
+}
+
+a.navbar-tab:hover {
+  color: var(--text);
+}
+
+a.navbar-tab.active {
+  color: var(--text);
 }
 
 /* ── Responsive ────────────────────────────────────────── */

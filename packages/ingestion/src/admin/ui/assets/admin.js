@@ -16,6 +16,14 @@ document.addEventListener("alpine:init", () => {
       this.activeTab = tab;
     },
 
+    toggleTheme() {
+      const html = document.documentElement;
+      const current = html.getAttribute("data-theme") || "dark";
+      const next = current === "light" ? "dark" : "light";
+      html.setAttribute("data-theme", next);
+      localStorage.setItem("theme", next);
+    },
+
     get githubIntegration() {
       return this.integrations.find((i) => i.id === "github") || null;
     },
@@ -35,8 +43,14 @@ document.addEventListener("alpine:init", () => {
     _healthPollTimer: null,
 
     async init() {
-      // Check URL params for setup status
+      // Check URL params for tab navigation (e.g. from Jobs page links)
       const params = new URLSearchParams(window.location.search);
+      const tabParam = params.get("tab");
+      if (tabParam && ["github", "webhooks", "agents", "environments", "sessions"].includes(tabParam)) {
+        this.activeTab = tabParam;
+      }
+
+      // Check URL params for setup status
       const setup = params.get("setup");
       const status = params.get("status");
       if (setup && status) {
