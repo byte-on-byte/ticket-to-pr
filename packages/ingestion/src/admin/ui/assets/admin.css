@@ -9,19 +9,20 @@
 }
 
 :root {
-  --bg: #09090b;
-  --bg-card: #111113;
-  --bg-card-hover: #18181b;
-  --border: #27272a;
-  --border-hover: #3f3f46;
-  --text: #fafafa;
-  --text-muted: #a1a1aa;
-  --accent: #6366f1;
-  --accent-hover: #818cf8;
-  --accent-subtle: rgba(99, 102, 241, 0.12);
-  --success: #22c55e;
-  --warning: #f59e0b;
-  --error: #ef4444;
+  --bg: #f6f8fb;
+  --bg-card: #ffffff;
+  --bg-card-hover: #f8fafc;
+  --bg-hover: #eef3fb;
+  --border: #dbe3ef;
+  --border-hover: #b8c6da;
+  --text: #0f172a;
+  --text-muted: #475569;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-subtle: rgba(37, 99, 235, 0.15);
+  --success: #16a34a;
+  --warning: #d97706;
+  --error: #dc2626;
   --radius: 10px;
   --radius-sm: 6px;
   --radius-lg: 14px;
@@ -49,7 +50,7 @@ body {
   align-items: center;
   justify-content: space-between;
   padding: 0 1.5rem;
-  background: rgba(9, 9, 11, 0.8);
+  background: rgba(255, 255, 255, 0.92);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--border);
@@ -157,7 +158,7 @@ body {
   background: var(--bg-card-hover);
   border-color: var(--border-hover);
   border-left-color: var(--accent);
-  box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.05), 0 4px 24px rgba(0, 0, 0, 0.25);
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.08), 0 8px 24px rgba(15, 23, 42, 0.08);
 }
 
 .card-header {
@@ -319,7 +320,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(0, 0, 0, 0.6);
+  background: rgba(15, 23, 42, 0.25);
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
   animation: modal-in 0.2s ease-out;
@@ -335,7 +336,7 @@ body {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   padding: 1.5rem;
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+  box-shadow: 0 12px 36px rgba(15, 23, 42, 0.16);
 }
 
 .modal-close {
@@ -475,9 +476,9 @@ body {
 }
 
 .alert-info {
-  background: rgba(99, 102, 241, 0.08);
+  background: rgba(37, 99, 235, 0.1);
   color: var(--accent-hover);
-  border: 1px solid rgba(99, 102, 241, 0.15);
+  border: 1px solid rgba(37, 99, 235, 0.2);
 }
 
 /* ── Copy Field ────────────────────────────────────────── */
@@ -528,7 +529,7 @@ body {
 }
 
 .session-table thead {
-  background: rgba(255, 255, 255, 0.03);
+  background: rgba(15, 23, 42, 0.04);
 }
 
 .session-table th {
@@ -544,15 +545,15 @@ body {
 
 .session-table td {
   padding: 0.625rem 1rem;
-  border-bottom: 1px solid rgba(39, 39, 42, 0.5);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.35);
 }
 
 .session-table tbody tr:nth-child(even) {
-  background: rgba(255, 255, 255, 0.015);
+  background: rgba(15, 23, 42, 0.015);
 }
 
 .session-table tbody tr:hover {
-  background: rgba(255, 255, 255, 0.03);
+  background: rgba(15, 23, 42, 0.04);
 }
 
 .session-table tbody tr:last-child td {
