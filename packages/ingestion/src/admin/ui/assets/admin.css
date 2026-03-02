@@ -9,19 +9,24 @@
 }
 
 :root {
-  --bg: #09090b;
-  --bg-card: #111113;
-  --bg-card-hover: #18181b;
-  --border: #27272a;
-  --border-hover: #3f3f46;
-  --text: #fafafa;
-  --text-muted: #a1a1aa;
+  --bg: #f5f7fb;
+  --bg-card: #ffffff;
+  --bg-card-hover: #f2f5fb;
+  --bg-hover: #eef2fb;
+  --border: #d9e0ec;
+  --border-hover: #bdc9dc;
+  --text: #1f2937;
+  --text-muted: #64748b;
   --accent: #6366f1;
   --accent-hover: #818cf8;
   --accent-subtle: rgba(99, 102, 241, 0.12);
   --success: #22c55e;
   --warning: #f59e0b;
   --error: #ef4444;
+  --surface-overlay: rgba(15, 23, 42, 0.04);
+  --surface-overlay-hover: rgba(15, 23, 42, 0.06);
+  --table-row-border: rgba(148, 163, 184, 0.4);
+  --modal-overlay: rgba(15, 23, 42, 0.28);
   --radius: 10px;
   --radius-sm: 6px;
   --radius-lg: 14px;
@@ -49,7 +54,7 @@ body {
   align-items: center;
   justify-content: space-between;
   padding: 0 1.5rem;
-  background: rgba(9, 9, 11, 0.8);
+  background: rgba(245, 247, 251, 0.85);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--border);
@@ -157,7 +162,7 @@ body {
   background: var(--bg-card-hover);
   border-color: var(--border-hover);
   border-left-color: var(--accent);
-  box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.05), 0 4px 24px rgba(0, 0, 0, 0.25);
+  box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.07), 0 8px 24px rgba(15, 23, 42, 0.1);
 }
 
 .card-header {
@@ -319,7 +324,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(0, 0, 0, 0.6);
+  background: var(--modal-overlay);
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
   animation: modal-in 0.2s ease-out;
@@ -335,7 +340,7 @@ body {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   padding: 1.5rem;
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+  box-shadow: 0 20px 42px rgba(15, 23, 42, 0.2);
 }
 
 .modal-close {
@@ -528,7 +533,7 @@ body {
 }
 
 .session-table thead {
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-overlay);
 }
 
 .session-table th {
@@ -544,15 +549,15 @@ body {
 
 .session-table td {
   padding: 0.625rem 1rem;
-  border-bottom: 1px solid rgba(39, 39, 42, 0.5);
+  border-bottom: 1px solid var(--table-row-border);
 }
 
 .session-table tbody tr:nth-child(even) {
-  background: rgba(255, 255, 255, 0.015);
+  background: var(--surface-overlay);
 }
 
 .session-table tbody tr:hover {
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-overlay-hover);
 }
 
 .session-table tbody tr:last-child td {
