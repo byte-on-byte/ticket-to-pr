@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
-from sqlalchemy import insert
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.models import WorkflowEvent
@@ -59,6 +59,8 @@ async def register_events(
             "payload": event.get("payload", {}),
         })
 
-    await db_session.execute(insert(WorkflowEvent), rows)
+    statement = insert(WorkflowEvent).values(rows).on_conflict_do_nothing(
+        index_elements=[WorkflowEvent.run_id, WorkflowEvent.sequence]
+    )
+    await db_session.execute(statement)
     return numbered
-

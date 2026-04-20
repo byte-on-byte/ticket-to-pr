@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import insert
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.models import WorkflowArtifact
@@ -37,5 +37,7 @@ async def register_artifact(
             size_bytes=size_bytes,
             artifact_metadata=metadata,
         )
+        .on_conflict_do_nothing(
+            index_elements=[WorkflowArtifact.run_id, WorkflowArtifact.artifact_key]
+        )
     )
-

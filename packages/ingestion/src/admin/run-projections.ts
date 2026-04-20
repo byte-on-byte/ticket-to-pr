@@ -20,8 +20,10 @@ export function projectRunDetail(input: {
   events: RunEvent[];
   artifacts: RunArtifact[];
 }) {
+  const orderedEvents = [...input.events].sort((left, right) => left.sequence - right.sequence);
+
   return {
-    timeline: input.events.map((event) => ({
+    timeline: orderedEvents.map((event) => ({
       id: event.sequence,
       label: event.name ?? event.eventType ?? event.event_type ?? "unknown",
       payload: event.payload ?? {},
@@ -38,4 +40,3 @@ export function projectRunDetail(input: {
     })),
   };
 }
-

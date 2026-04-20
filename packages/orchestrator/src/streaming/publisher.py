@@ -15,6 +15,19 @@ import redis.asyncio as aioredis
 from src.config import settings
 from src.shared.logger import logger
 
+LiveCallback = Callable[[dict[str, Any]], Awaitable[None]]
+Unsubscribe = Callable[[], Awaitable[None]]
+
+
+def _chunk_identity(chunk: dict[str, Any]) -> str:
+    seq = chunk.get("seq")
+    if seq is not None:
+        return f"seq:{seq}"
+    sequence = chunk.get("sequence")
+    if sequence is not None:
+        return f"sequence:{sequence}"
+    return json.dumps(chunk, sort_keys=True, separators=(",", ":"))
+
 
 class StreamPublisher:
     """Best-effort publisher: Redis errors are logged at debug level and never
@@ -25,7 +38,7 @@ class StreamPublisher:
         session_id: str,
         *,
         history_store: Any | None = None,
-        live_subscriber: Callable[[str, Callable[[dict[str, Any]], Awaitable[None]]], Awaitable[None]] | None = None,
+        live_subscriber: Callable[[str, LiveCallback], Awaitable[Unsubscribe | None]] | None = None,
     ) -> None:
         self._session_id = session_id
         self._channel = f"session:progress:{session_id}"
@@ -111,20 +124,50 @@ class StreamPublisher:
     async def subscribe_live(
         self,
         session_id: str,
-        on_chunk: Callable[[dict[str, Any]], Awaitable[None]],
-    ) -> None:
+        on_chunk: LiveCallback,
+    ) -> Unsubscribe | None:
         if self.live_subscriber is not None:
-            await self.live_subscriber(session_id, on_chunk)
+            return await self.live_subscriber(session_id, on_chunk)
+        return None
 
     async def replay_then_subscribe(
         self,
         session_id: str,
-        on_chunk: Callable[[dict[str, Any]], Awaitable[None]],
-    ) -> None:
+        on_chunk: LiveCallback,
+    ) -> Unsubscribe | None:
+        buffered_live: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        replay_complete = False
+
+        async def handoff_chunk(chunk: dict[str, Any]) -> None:
+            nonlocal replay_complete
+            if not replay_complete:
+                buffered_live.append(chunk)
+                return
+            identity = _chunk_identity(chunk)
+            if identity in seen:
+                return
+            seen.add(identity)
+            await on_chunk(chunk)
+
+        unsubscribe = await self.subscribe_live(session_id, handoff_chunk)
         history = await self.load_history(session_id)
         for chunk in history:
+            identity = _chunk_identity(chunk)
+            if identity in seen:
+                continue
+            seen.add(identity)
             await on_chunk(chunk)
-        await self.subscribe_live(session_id, on_chunk)
+
+        replay_complete = True
+        for chunk in buffered_live:
+            identity = _chunk_identity(chunk)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            await on_chunk(chunk)
+
+        return unsubscribe
 
     async def close(self) -> None:
         if self._redis:

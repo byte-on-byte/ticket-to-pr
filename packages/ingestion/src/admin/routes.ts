@@ -13,6 +13,8 @@ import {
   listAvailableSkills,
   listProfiles,
 } from "./runtime-profile-service.js";
+import { projectRunDetail } from "./run-projections.js";
+import { workflowArtifacts, workflowEvents } from "../db/schema.js";
 
 export function registerAdminRoutes(
   app: FastifyInstance,
@@ -992,7 +994,51 @@ export function registerAdminRoutes(
       .where(eq(agentSessions.ticketId, ticketId))
       .orderBy(desc(agentSessions.createdAt));
 
-    return { ticket, runs: ticketRuns, sessions: ticketSessions };
+    const runIds = ticketRuns.map((run) => run.id);
+    const events = runIds.length === 0
+      ? []
+      : await db
+          .select()
+          .from(workflowEvents)
+          .where(inArray(workflowEvents.runId, runIds))
+          .orderBy(workflowEvents.sequence);
+
+    const artifacts = runIds.length === 0
+      ? []
+      : await db
+          .select()
+          .from(workflowArtifacts)
+          .where(inArray(workflowArtifacts.runId, runIds))
+          .orderBy(workflowArtifacts.createdAt);
+
+    const runProjections = Object.fromEntries(
+      ticketRuns.map((run) => {
+        const runEvents = events
+          .filter((event) => event.runId === run.id)
+          .map((event) => ({
+            sequence: event.sequence,
+            name: event.eventType,
+            payload: event.payload,
+          }));
+        const runArtifacts = artifacts
+          .filter((artifact) => artifact.runId === run.id)
+          .map((artifact) => ({
+            artifactKey: artifact.artifactKey,
+            artifactType: artifact.artifactType,
+            path: artifact.path,
+          }));
+
+        return [
+          run.id,
+          projectRunDetail({
+            events: runEvents,
+            artifacts: runArtifacts,
+          }),
+        ];
+      }),
+    );
+
+    return { ticket, runs: ticketRuns, sessions: ticketSessions, runProjections };
   });
 
   // --- Live Output SSE ---
