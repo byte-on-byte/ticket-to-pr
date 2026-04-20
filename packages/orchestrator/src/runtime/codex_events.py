@@ -12,11 +12,15 @@ class NormalizedEvent:
     payload: dict[str, Any]
 
 
-def parse_codex_jsonl_line(line: str) -> NormalizedEvent:
+def parse_codex_jsonl_line(line: str, *, stream: str = "stderr") -> NormalizedEvent:
     try:
         raw = json.loads(line)
     except json.JSONDecodeError:
-        return NormalizedEvent(name="stderr.line", level="warn", payload={"text": line})
+        return NormalizedEvent(
+            name=f"{stream}.line",
+            level="warn" if stream == "stderr" else "info",
+            payload={"text": line},
+        )
 
     if not isinstance(raw, dict):
         return NormalizedEvent(name="unknown", level="info", payload={"value": raw})

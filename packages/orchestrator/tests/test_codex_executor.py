@@ -26,6 +26,14 @@ def test_parse_codex_jsonl_line_marks_non_json_as_stderr():
     assert event.payload == {"text": "warning: migration skipped"}
 
 
+def test_parse_codex_jsonl_line_preserves_stdout_provenance_when_requested():
+    event = parse_codex_jsonl_line("plain progress line", stream="stdout")
+
+    assert event.name == "stdout.line"
+    assert event.level == "info"
+    assert event.payload == {"text": "plain progress line"}
+
+
 @pytest.mark.asyncio
 async def test_run_codex_stages_runtime_streams_events_and_captures_artifacts(tmp_path: Path):
     materialized_runtime = _build_materialized_runtime(tmp_path)
@@ -42,14 +50,16 @@ async def test_run_codex_stages_runtime_streams_events_and_captures_artifacts(tm
             ),
             StreamChunk(text="warning: migration", stream="stderr"),
             StreamChunk(text=" skipped\nfinal warning without newline", stream="stderr"),
+            StreamChunk(text='{"type":"codex.exit","exit_code":0}\n', stream="stdout"),
         ],
     )
     observed_events = []
+    prompt = "Implement Task 4 with remote staging"
 
     result = await run_codex(
         environment=environment,
         materialized_runtime=materialized_runtime,
-        prompt="Implement Task 4",
+        prompt=prompt,
         on_event=observed_events.append,
     )
 
@@ -59,37 +69,48 @@ async def test_run_codex_stages_runtime_streams_events_and_captures_artifacts(tm
         "turn.completed",
         "stderr.line",
         "stderr.line",
+        "codex.exit",
     ]
     assert observed_events[0].payload["turn_id"] == "turn_1"
     assert observed_events[1].payload["done"] == 1
     assert observed_events[3].level == "warn"
     assert observed_events[3].payload["text"] == "warning: migration skipped"
     assert observed_events[4].payload["text"] == "final warning without newline"
+    assert observed_events[5].payload["exit_code"] == 0
 
-    assert materialized_runtime.prompt_path.read_text(encoding="utf-8") == "Implement Task 4"
+    assert materialized_runtime.prompt_path.read_text(encoding="utf-8") == prompt
     assert materialized_runtime.codex_jsonl_path.read_text(encoding="utf-8") == (
         '{"type":"turn.started","turn_id":"turn_1"}\n'
         '{"type":"turn.progress","done":1}\n'
         '{"type":"turn.completed","turn_id":"turn_1"}\n'
+        '{"type":"codex.exit","exit_code":0}\n'
     )
     assert materialized_runtime.codex_stderr_path.read_text(encoding="utf-8") == (
         "warning: migration skipped\nfinal warning without newline"
     )
 
+    expected_remote_agents = (
+        "# Run Instructions\n\n"
+        "Mounted skills:\n"
+        "- using-superpowers: /remote/workspace/.ttpr/runtime-123/codex-home/skills/using-superpowers\n\n"
+        "Mounted plugins:\n"
+        "- github: /remote/workspace/.ttpr/runtime-123/codex-home/plugins/github\n"
+    )
     assert environment.write_calls == [
         (".ttpr/runtime-123/codex-home/config.toml", 'model = "gpt-5-codex"\n'),
         (".ttpr/runtime-123/codex-home/skills/using-superpowers/SKILL.md", "---\n"),
         (".ttpr/runtime-123/codex-home/plugins/github/plugin.json", '{"name":"github"}\n'),
         (".ttpr/runtime-123/artifacts/runtime-spec.json", '{"id":"runtime-123"}\n'),
-        ("AGENTS.md", "# Runtime instructions\n"),
-        (".ttpr/runtime-123/artifacts/prompt.md", "Implement Task 4"),
+        ("AGENTS.md", expected_remote_agents),
+        (".ttpr/runtime-123/artifacts/prompt.md", prompt),
         (".ttpr/runtime-123/artifacts/codex-output.jsonl", ""),
         (".ttpr/runtime-123/artifacts/codex-stderr.log", ""),
         (
             ".ttpr/runtime-123/artifacts/codex-output.jsonl",
             '{"type":"turn.started","turn_id":"turn_1"}\n'
             '{"type":"turn.progress","done":1}\n'
-            '{"type":"turn.completed","turn_id":"turn_1"}\n',
+            '{"type":"turn.completed","turn_id":"turn_1"}\n'
+            '{"type":"codex.exit","exit_code":0}\n',
         ),
         (
             ".ttpr/runtime-123/artifacts/codex-stderr.log",
@@ -99,12 +120,47 @@ async def test_run_codex_stages_runtime_streams_events_and_captures_artifacts(tm
 
     assert "export CODEX_HOME=/remote/workspace/.ttpr/runtime-123/codex-home" in result.command
     assert "export HOME=/remote/workspace/.ttpr/runtime-123/codex-home" in result.command
-    assert "codex exec --json --cd /remote/workspace 'Implement Task 4'" in result.command
+    assert "--dangerously-bypass-approvals-and-sandbox" in result.command
+    assert "--skip-git-repo-check" in result.command
+    assert 'prompt="$(cat /remote/workspace/.ttpr/runtime-123/artifacts/prompt.md)"' in result.command
+    assert 'codex exec "$prompt" --json' in result.command
+    assert "--cd /remote/workspace" in result.command
+    assert prompt not in result.command
     assert environment.commands == [result.command]
     assert result.remote_workspace_root == "/remote/workspace"
     assert result.remote_codex_home == "/remote/workspace/.ttpr/runtime-123/codex-home"
+    assert result.exit_code == 0
+    assert result.succeeded is True
     assert result.jsonl_path == materialized_runtime.codex_jsonl_path
     assert result.stderr_path == materialized_runtime.codex_stderr_path
+
+
+@pytest.mark.asyncio
+async def test_run_codex_reports_nonzero_exit_code_from_synthetic_completion_event(tmp_path: Path):
+    materialized_runtime = _build_materialized_runtime(tmp_path)
+    environment = FakeStreamingEnvironment(
+        working_dir="/remote/workspace",
+        chunks=[
+            StreamChunk(text='{"type":"turn.started","turn_id":"turn_9"}\n', stream="stdout"),
+            StreamChunk(text='{"type":"codex.exit","exit_code":23}\n', stream="stdout"),
+        ],
+    )
+    observed_events = []
+
+    result = await run_codex(
+        environment=environment,
+        materialized_runtime=materialized_runtime,
+        prompt="Failing run",
+        on_event=observed_events.append,
+    )
+
+    assert [event.name for event in observed_events] == ["turn.started", "codex.exit"]
+    assert result.exit_code == 23
+    assert result.succeeded is False
+    assert materialized_runtime.codex_jsonl_path.read_text(encoding="utf-8") == (
+        '{"type":"turn.started","turn_id":"turn_9"}\n'
+        '{"type":"codex.exit","exit_code":23}\n'
+    )
 
 
 def _build_materialized_runtime(tmp_path: Path) -> MaterializedRuntime:
@@ -128,7 +184,14 @@ def _build_materialized_runtime(tmp_path: Path) -> MaterializedRuntime:
     (skills_dir / "using-superpowers" / "SKILL.md").write_text("---\n", encoding="utf-8")
     (plugins_dir / "github" / "plugin.json").write_text('{"name":"github"}\n', encoding="utf-8")
     runtime_spec_path.write_text('{"id":"runtime-123"}\n', encoding="utf-8")
-    agents_path.write_text("# Runtime instructions\n", encoding="utf-8")
+    agents_path.write_text(
+        "# Run Instructions\n\n"
+        "Mounted skills:\n"
+        f"- using-superpowers: {skills_dir / 'using-superpowers'}\n\n"
+        "Mounted plugins:\n"
+        f"- github: {plugins_dir / 'github'}\n",
+        encoding="utf-8",
+    )
 
     return MaterializedRuntime(
         workspace_root=workspace_root,

@@ -16,7 +16,11 @@ EventHandler = Callable[[NormalizedEvent], object | Awaitable[object]]
 @dataclass(frozen=True)
 class EnvironmentRuntimePaths:
     workspace_root: str
+    run_root: str
     codex_home: str
+    mounted_skills_dir: str
+    mounted_plugins_dir: str
+    prompt_path: str
 
 
 @dataclass(frozen=True)
@@ -24,8 +28,13 @@ class CodexExecutionResult:
     command: str
     remote_workspace_root: str
     remote_codex_home: str
+    exit_code: int | None
     jsonl_path: Path
     stderr_path: Path
+
+    @property
+    def succeeded(self) -> bool:
+        return self.exit_code == 0
 
 
 async def run_codex(*, environment, materialized_runtime: MaterializedRuntime, prompt: str, on_event: EventHandler) -> CodexExecutionResult:
@@ -56,28 +65,37 @@ async def run_codex(*, environment, materialized_runtime: MaterializedRuntime, p
     stderr_buffer = ""
     raw_stdout_parts: list[str] = []
     raw_stderr_parts: list[str] = []
+    exit_code: int | None = None
 
-    command = _build_codex_command(remote_paths=remote_paths, prompt=prompt)
+    command = _build_codex_command(remote_paths=remote_paths)
 
     async for chunk in environment.run_command_streaming(command):
         if chunk.stream == "stderr":
             raw_stderr_parts.append(chunk.text)
-            stderr_buffer = await _consume_stream_text(
+            stderr_buffer, _ = await _consume_stream_text(
                 buffer=stderr_buffer,
                 text=chunk.text,
+                stream=chunk.stream,
                 on_event=on_event,
             )
             continue
 
         raw_stdout_parts.append(chunk.text)
-        stdout_buffer = await _consume_stream_text(
+        stdout_buffer, event_exit_code = await _consume_stream_text(
             buffer=stdout_buffer,
             text=chunk.text,
+            stream=chunk.stream,
+            stderr_buffer=stderr_buffer,
             on_event=on_event,
         )
+        if event_exit_code is not None:
+            exit_code = event_exit_code
+            stderr_buffer = ""
 
-    await _flush_buffer(stdout_buffer, on_event)
-    await _flush_buffer(stderr_buffer, on_event)
+    flushed_stdout_exit_code = await _flush_buffer(stdout_buffer, "stdout", on_event)
+    if flushed_stdout_exit_code is not None:
+        exit_code = flushed_stdout_exit_code
+    await _flush_buffer(stderr_buffer, "stderr", on_event)
 
     raw_stdout = "".join(raw_stdout_parts)
     raw_stderr = "".join(raw_stderr_parts)
@@ -97,6 +115,7 @@ async def run_codex(*, environment, materialized_runtime: MaterializedRuntime, p
         command=command,
         remote_workspace_root=remote_paths.workspace_root,
         remote_codex_home=remote_paths.codex_home,
+        exit_code=exit_code,
         jsonl_path=materialized_runtime.codex_jsonl_path,
         stderr_path=materialized_runtime.codex_stderr_path,
     )
@@ -106,7 +125,15 @@ def _build_environment_runtime_paths(*, environment, materialized_runtime: Mater
     workspace_root = environment.working_dir.rstrip("/") or "/"
     return EnvironmentRuntimePaths(
         workspace_root=workspace_root,
+        run_root=f"{workspace_root}/{materialized_runtime.workspace_relative_path(materialized_runtime.run_root)}",
         codex_home=f"{workspace_root}/{materialized_runtime.workspace_relative_path(materialized_runtime.codex_home)}",
+        mounted_skills_dir=(
+            f"{workspace_root}/{materialized_runtime.workspace_relative_path(materialized_runtime.mounted_skills_dir)}"
+        ),
+        mounted_plugins_dir=(
+            f"{workspace_root}/{materialized_runtime.workspace_relative_path(materialized_runtime.mounted_plugins_dir)}"
+        ),
+        prompt_path=f"{workspace_root}/{materialized_runtime.workspace_relative_path(materialized_runtime.prompt_path)}",
     )
 
 
@@ -116,6 +143,17 @@ async def _stage_materialized_runtime(*, environment, materialized_runtime: Mate
             materialized_runtime.workspace_relative_path(path),
             path.read_text(encoding="utf-8"),
         )
+    remote_paths = _build_environment_runtime_paths(
+        environment=environment,
+        materialized_runtime=materialized_runtime,
+    )
+    await environment.write_file(
+        materialized_runtime.workspace_relative_path(materialized_runtime.agents_path),
+        _build_remote_agents_content(
+            materialized_runtime=materialized_runtime,
+            remote_paths=remote_paths,
+        ),
+    )
 
 
 def _runtime_files_to_stage(materialized_runtime: MaterializedRuntime) -> list[Path]:
@@ -130,31 +168,79 @@ def _runtime_files_to_stage(materialized_runtime: MaterializedRuntime) -> list[P
         *skill_files,
         *plugin_files,
         materialized_runtime.runtime_spec_path,
-        materialized_runtime.agents_path,
     ]
 
 
-def _build_codex_command(*, remote_paths: EnvironmentRuntimePaths, prompt: str) -> str:
+def _build_remote_agents_content(
+    *,
+    materialized_runtime: MaterializedRuntime,
+    remote_paths: EnvironmentRuntimePaths,
+) -> str:
+    agents_text = materialized_runtime.agents_path.read_text(encoding="utf-8")
+    replacements = [
+        (str(materialized_runtime.mounted_skills_dir), remote_paths.mounted_skills_dir),
+        (str(materialized_runtime.mounted_plugins_dir), remote_paths.mounted_plugins_dir),
+        (str(materialized_runtime.codex_home), remote_paths.codex_home),
+        (str(materialized_runtime.run_root), remote_paths.run_root),
+        (str(materialized_runtime.workspace_root), remote_paths.workspace_root),
+    ]
+    rewritten = agents_text
+    for source, target in replacements:
+        rewritten = rewritten.replace(source, target)
+    return rewritten
+
+
+def _build_codex_command(*, remote_paths: EnvironmentRuntimePaths) -> str:
     return (
         f"export CODEX_HOME={shlex.quote(remote_paths.codex_home)} && "
         f"export HOME={shlex.quote(remote_paths.codex_home)} && "
-        f"codex exec --json --cd {shlex.quote(remote_paths.workspace_root)} {shlex.quote(prompt)}"
+        "status=0; "
+        f'prompt="$(cat {shlex.quote(remote_paths.prompt_path)})" || status=$?; '
+        'if [ "$status" -eq 0 ]; then '
+        f'codex exec "$prompt" --json '
+        "--dangerously-bypass-approvals-and-sandbox "
+        "--skip-git-repo-check "
+        f"--cd {shlex.quote(remote_paths.workspace_root)}; "
+        'status=$?; '
+        "fi; "
+        "printf '{\"type\":\"codex.exit\",\"exit_code\":%s}\\n' \"$status\"; "
+        'exit "$status"'
     )
 
 
-async def _consume_stream_text(*, buffer: str, text: str, on_event: EventHandler) -> str:
+async def _consume_stream_text(
+    *,
+    buffer: str,
+    text: str,
+    stream: str,
+    on_event: EventHandler,
+    stderr_buffer: str = "",
+) -> tuple[str, int | None]:
     pending = buffer + text
+    exit_code: int | None = None
     while "\n" in pending:
         line, pending = pending.split("\n", 1)
         if not line:
             continue
-        await _emit_event(parse_codex_jsonl_line(line), on_event)
-    return pending
+        event = parse_codex_jsonl_line(line, stream=stream)
+        if event.name == "codex.exit" and stderr_buffer:
+            await _emit_event(parse_codex_jsonl_line(stderr_buffer, stream="stderr"), on_event)
+        await _emit_event(event, on_event)
+        if event.name == "codex.exit":
+            payload_exit_code = event.payload.get("exit_code")
+            if isinstance(payload_exit_code, int):
+                exit_code = payload_exit_code
+    return pending, exit_code
 
 
-async def _flush_buffer(buffer: str, on_event: EventHandler) -> None:
+async def _flush_buffer(buffer: str, stream: str, on_event: EventHandler) -> int | None:
     if buffer:
-        await _emit_event(parse_codex_jsonl_line(buffer), on_event)
+        event = parse_codex_jsonl_line(buffer, stream=stream)
+        await _emit_event(event, on_event)
+        payload_exit_code = event.payload.get("exit_code")
+        if event.name == "codex.exit" and isinstance(payload_exit_code, int):
+            return payload_exit_code
+    return None
 
 
 async def _emit_event(event: NormalizedEvent, on_event: EventHandler) -> None:
