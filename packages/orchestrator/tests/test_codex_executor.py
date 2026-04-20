@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from src.environments.types import CommandResult
 from src.environments.types import StreamChunk
 from src.runtime.codex_events import parse_codex_jsonl_line
 from src.runtime.codex_executor import run_codex
@@ -163,6 +164,53 @@ async def test_run_codex_reports_nonzero_exit_code_from_synthetic_completion_eve
     )
 
 
+@pytest.mark.asyncio
+async def test_run_codex_bootstraps_login_with_isolated_runtime_home(tmp_path: Path):
+    materialized_runtime = _build_materialized_runtime(tmp_path)
+    environment = FakeStreamingEnvironment(
+        working_dir="/remote/workspace",
+        chunks=[StreamChunk(text='{"type":"codex.exit","exit_code":0}\n', stream="stdout")],
+    )
+
+    result = await run_codex(
+        environment=environment,
+        materialized_runtime=materialized_runtime,
+        prompt="Authenticated run",
+        api_key="sk-test-123",
+        on_event=lambda _event: None,
+    )
+
+    assert len(environment.run_commands) == 1
+    assert "export CODEX_HOME=/remote/workspace/.ttpr/runtime-123/codex-home" in environment.run_commands[0]
+    assert "export HOME=/remote/workspace/.ttpr/runtime-123/codex-home" in environment.run_commands[0]
+    assert "codex login --with-api-key" in environment.run_commands[0]
+    assert "sk-test-123" in environment.run_commands[0]
+    assert len(environment.commands) == 1
+    assert result.succeeded is True
+
+
+@pytest.mark.asyncio
+async def test_run_codex_raises_when_login_bootstrap_fails(tmp_path: Path):
+    materialized_runtime = _build_materialized_runtime(tmp_path)
+    environment = FakeStreamingEnvironment(
+        working_dir="/remote/workspace",
+        chunks=[StreamChunk(text='{"type":"codex.exit","exit_code":0}\n', stream="stdout")],
+        login_result=CommandResult(stdout="", stderr="login failed", exit_code=7),
+    )
+
+    with pytest.raises(RuntimeError, match="Codex login failed"):
+        await run_codex(
+            environment=environment,
+            materialized_runtime=materialized_runtime,
+            prompt="Authenticated run",
+            api_key="sk-test-123",
+            on_event=lambda _event: None,
+        )
+
+    assert len(environment.run_commands) == 1
+    assert environment.commands == []
+
+
 def _build_materialized_runtime(tmp_path: Path) -> MaterializedRuntime:
     workspace_root = tmp_path / "workspace"
     run_root = workspace_root / ".ttpr" / "runtime-123"
@@ -210,11 +258,23 @@ def _build_materialized_runtime(tmp_path: Path) -> MaterializedRuntime:
 
 
 class FakeStreamingEnvironment:
-    def __init__(self, *, working_dir: str, chunks: list[StreamChunk]) -> None:
+    def __init__(
+        self,
+        *,
+        working_dir: str,
+        chunks: list[StreamChunk],
+        login_result: CommandResult | None = None,
+    ) -> None:
         self.working_dir = working_dir
         self._chunks = chunks
         self.commands: list[str] = []
+        self.run_commands: list[str] = []
         self.write_calls: list[tuple[str, str]] = []
+        self._login_result = login_result or CommandResult(stdout="", stderr="", exit_code=0)
+
+    async def run_command(self, cmd: str, timeout: int = 300) -> CommandResult:
+        self.run_commands.append(cmd)
+        return self._login_result
 
     async def run_command_streaming(self, cmd: str, timeout: int = 1800):
         self.commands.append(cmd)

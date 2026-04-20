@@ -37,12 +37,24 @@ class CodexExecutionResult:
         return self.exit_code == 0
 
 
-async def run_codex(*, environment, materialized_runtime: MaterializedRuntime, prompt: str, on_event: EventHandler) -> CodexExecutionResult:
+async def run_codex(
+    *,
+    environment,
+    materialized_runtime: MaterializedRuntime,
+    prompt: str,
+    api_key: str | None = None,
+    on_event: EventHandler,
+) -> CodexExecutionResult:
     remote_paths = _build_environment_runtime_paths(
         environment=environment,
         materialized_runtime=materialized_runtime,
     )
     await _stage_materialized_runtime(environment=environment, materialized_runtime=materialized_runtime)
+    await _bootstrap_codex_login(
+        environment=environment,
+        remote_paths=remote_paths,
+        api_key=api_key,
+    )
 
     materialized_runtime.prompt_path.write_text(prompt, encoding="utf-8")
     materialized_runtime.codex_jsonl_path.write_text("", encoding="utf-8")
@@ -206,6 +218,21 @@ def _build_codex_command(*, remote_paths: EnvironmentRuntimePaths) -> str:
         "printf '{\"type\":\"codex.exit\",\"exit_code\":%s}\\n' \"$status\"; "
         'exit "$status"'
     )
+
+
+async def _bootstrap_codex_login(*, environment, remote_paths: EnvironmentRuntimePaths, api_key: str | None) -> None:
+    if not api_key:
+        return
+
+    command = (
+        f"export CODEX_HOME={shlex.quote(remote_paths.codex_home)} && "
+        f"export HOME={shlex.quote(remote_paths.codex_home)} && "
+        f"printf '%s\\n' {shlex.quote(api_key)} | codex login --with-api-key"
+    )
+    result = await environment.run_command(command)
+    if result.exit_code != 0:
+        detail = result.stderr or result.stdout or f"exit code {result.exit_code}"
+        raise RuntimeError(f"Codex login failed: {detail}")
 
 
 async def _consume_stream_text(
