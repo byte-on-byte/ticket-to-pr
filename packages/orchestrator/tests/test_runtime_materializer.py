@@ -73,8 +73,12 @@ def test_materialize_runtime_merges_config_and_mounts_bundles(tmp_path: Path):
         encoding="utf-8"
     ) == '{"name":"github"}\n'
 
-    assert "Mounted skills:" in result.agents_path.read_text(encoding="utf-8")
-    assert "using-superpowers" in result.agents_path.read_text(encoding="utf-8")
+    agents_text = result.agents_path.read_text(encoding="utf-8")
+    assert "Mounted skills:" in agents_text
+    assert "using-superpowers" in agents_text
+    assert str(result.codex_home / "skills" / "using-superpowers") in agents_text
+    assert str(result.codex_home / "plugins" / "github") in agents_text
+    assert ".staging-" not in agents_text
     assert json.loads(result.runtime_spec_path.read_text(encoding="utf-8")) == spec.to_payload()
 
 

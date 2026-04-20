@@ -47,6 +47,8 @@ def materialize_runtime(
         spec=spec,
         codex_home_template=codex_home_template,
         agents_path=staging_root / "AGENTS.md",
+        agents_mounted_skills_dir=run_root / "codex-home" / "skills",
+        agents_mounted_plugins_dir=run_root / "codex-home" / "plugins",
     )
 
     try:
@@ -80,6 +82,8 @@ def _materialize_run_root(
     spec: RuntimeSpec,
     codex_home_template: Path,
     agents_path: Path,
+    agents_mounted_skills_dir: Path | None = None,
+    agents_mounted_plugins_dir: Path | None = None,
 ) -> MaterializedRuntime:
     codex_home = run_root / "codex-home"
     artifacts_dir = run_root / "artifacts"
@@ -102,8 +106,8 @@ def _materialize_run_root(
         path=agents_path,
         skill_bundles=spec.skill_bundles,
         plugin_bundles=spec.plugin_bundles,
-        mounted_skills_dir=mounted_skills_dir,
-        mounted_plugins_dir=mounted_plugins_dir,
+        mounted_skills_dir=agents_mounted_skills_dir or mounted_skills_dir,
+        mounted_plugins_dir=agents_mounted_plugins_dir or mounted_plugins_dir,
     )
     _write_json(runtime_spec_path, spec.to_payload())
 
