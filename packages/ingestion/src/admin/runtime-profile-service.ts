@@ -78,6 +78,14 @@ export function listAvailablePlugins(): RuntimeCatalogEntry[] {
   return [...AVAILABLE_PLUGIN_BUNDLES];
 }
 
+export function getRuntimeCatalog() {
+  return {
+    runtimeFamily: "codex" as const,
+    skills: listAvailableSkills(),
+    plugins: listAvailablePlugins(),
+  };
+}
+
 function normalizeRuntimeProfileContent(
   content: RuntimeProfileContent,
 ): RuntimeProfileContent & { runtimeFamily: RuntimeFamily } {

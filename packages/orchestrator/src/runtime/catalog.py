@@ -11,7 +11,7 @@ def _discover_bundle_refs(base_path: Path) -> dict[str, BundleRef]:
         return {}
 
     return {
-        entry.name: BundleRef(slug=entry.name, path=entry)
+        entry.name: BundleRef(slug=entry.name, path=entry, source="filesystem")
         for entry in sorted(base_path.iterdir())
         if entry.is_dir()
     }

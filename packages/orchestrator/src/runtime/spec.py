@@ -9,6 +9,7 @@ from typing import Any
 class BundleRef:
     slug: str
     path: Path
+    source: str
 
 
 @dataclass(frozen=True)
