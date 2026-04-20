@@ -70,33 +70,48 @@ export function createResultWorker(
         // Store target repos as comma-separated string
         const targetRepoStr = (data.targetRepos as string[] | undefined)?.join(",");
 
-        // Create agent run record (skip for needs_input — session is still active)
-        let agentRunId: string | undefined;
-        if (data.status !== "needs_input") {
-          try {
-            const [inserted] = await db.insert(agentRuns).values({
-              tenantId: data.tenantId,
-              ticketId: data.ticketId,
-              targetRepo: targetRepoStr,
-              status: data.status,
-              branchName: data.branchName,
-              diff: combinedDiff,
-              filesChanged: allFilePaths,
-              tokenUsage: data.tokenUsage,
-              costUsd: data.costUsd?.toString(),
-              completedAt: data.completedAt ? new Date(data.completedAt) : new Date(),
-              durationSeconds: data.durationSeconds?.toString(),
-              errorMessage: data.failureReason,
-              prUrl: data.prUrl,
-              prNumber: data.prNumbers ? Object.values(data.prNumbers as Record<string, number>)[0] : undefined,
-              stagesCompleted: (data.stagesCompleted ?? data.stages_completed ?? []) as string[],
-              failedStage: (data.failedStage ?? data.failed_stage ?? null) as string | undefined,
-              startedAt: data.startedAt ? new Date(data.startedAt) : (data.started_at ? new Date(data.started_at) : null),
-            }).returning({ id: agentRuns.id });
+        const agentRunValues = {
+          tenantId: data.tenantId,
+          ticketId: data.ticketId,
+          targetRepo: targetRepoStr,
+          status: data.status,
+          branchName: data.branchName,
+          diff: combinedDiff,
+          filesChanged: allFilePaths,
+          tokenUsage: data.tokenUsage,
+          costUsd: data.costUsd?.toString(),
+          durationSeconds: data.durationSeconds?.toString(),
+          errorMessage: data.failureReason,
+          prUrl: data.prUrl,
+          prNumber: data.prNumbers ? Object.values(data.prNumbers as Record<string, number>)[0] : undefined,
+          stagesCompleted: (data.stagesCompleted ?? data.stages_completed ?? []) as string[],
+          failedStage: (data.failedStage ?? data.failed_stage ?? null) as string | undefined,
+          startedAt: data.startedAt ? new Date(data.startedAt) : (data.started_at ? new Date(data.started_at) : null),
+          ...(data.status !== "needs_input"
+            ? {
+                completedAt: data.completedAt ? new Date(data.completedAt) : new Date(),
+              }
+            : {}),
+        };
+
+        // Phase-1 result payloads include a stable runId; update that row in place.
+        // Keep the legacy insert fallback only for older payloads that do not have one.
+        let agentRunId: string | undefined = data.runId;
+        try {
+          if (data.runId) {
+            await db
+              .update(agentRuns)
+              .set(agentRunValues)
+              .where(eq(agentRuns.id, data.runId));
+          } else if (data.status !== "needs_input") {
+            const [inserted] = await db
+              .insert(agentRuns)
+              .values(agentRunValues)
+              .returning({ id: agentRuns.id });
             agentRunId = inserted?.id;
-          } catch (insertErr) {
-            log.warn({ error: insertErr }, "Failed to insert agent_run record, continuing");
           }
+        } catch (runErr) {
+          log.warn({ error: runErr }, data.runId ? "Failed to update agent_run record, continuing" : "Failed to insert agent_run record, continuing");
         }
 
         // Determine the source from the ticket
@@ -163,6 +178,7 @@ export function createResultWorker(
                 .update(agentSessions)
                 .set({
                   result: {
+                    ...(data.runId ? { runId: data.runId } : {}),
                     targetRepos: data.targetRepos ?? [],
                     branchName: data.branchName ?? "",
                   },
