@@ -152,6 +152,62 @@ def test_materialize_runtime_recreates_run_root_for_same_runtime_id(tmp_path: Pa
     ) == "version-two\n"
 
 
+def test_materialize_runtime_preserves_previous_runtime_when_rematerialization_fails(
+    tmp_path: Path,
+):
+    skill_dir = tmp_path / "skill"
+    plugin_dir = tmp_path / "plugin"
+    workspace_root = tmp_path / "workspace"
+    template_dir = tmp_path / "template"
+
+    _write_bundle_file(skill_dir / "SKILL.md", "version-one\n")
+    _write_bundle_file(plugin_dir / "plugin.json", '{"name":"github"}\n')
+    _write_bundle_file(
+        template_dir / "config.toml",
+        'model = "gpt-5.4"\n\n[mcp_servers.playwright]\nurl = "https://example.test/mcp"\n',
+    )
+
+    spec = RuntimeSpec(
+        id="11111111-1111-1111-1111-111111111111",
+        tenant_id="acme",
+        runtime_family="codex",
+        environment_backend="local",
+        model="gpt-5-codex",
+        skill_bundles=[BundleRef(slug="using-superpowers", path=skill_dir, source="local")],
+        plugin_bundles=[BundleRef(slug="github", path=plugin_dir, source="local")],
+        mcp_servers=["playwright"],
+        observability_policy={"captureJsonl": True},
+    )
+
+    first = materialize_runtime(
+        spec=spec,
+        workspace_root=workspace_root,
+        codex_home_template=template_dir,
+    )
+
+    original_config = first.config_path.read_text(encoding="utf-8")
+    original_skill = (first.codex_home / "skills" / "using-superpowers" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    original_runtime_spec = first.runtime_spec_path.read_text(encoding="utf-8")
+
+    _write_bundle_file(template_dir / "config.toml", 'model = "gpt-5.4"\n')
+    _write_bundle_file(skill_dir / "SKILL.md", "version-two\n")
+
+    with pytest.raises(ValueError, match="Missing MCP server config for requested server: playwright"):
+        materialize_runtime(
+            spec=spec,
+            workspace_root=workspace_root,
+            codex_home_template=template_dir,
+        )
+
+    assert first.config_path.read_text(encoding="utf-8") == original_config
+    assert (first.codex_home / "skills" / "using-superpowers" / "SKILL.md").read_text(
+        encoding="utf-8"
+    ) == original_skill
+    assert first.runtime_spec_path.read_text(encoding="utf-8") == original_runtime_spec
+
+
 def _write_bundle_file(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")

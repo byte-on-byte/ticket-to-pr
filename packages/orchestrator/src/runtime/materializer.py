@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .spec import BundleRef, RuntimeSpec
 
@@ -33,16 +34,60 @@ def materialize_runtime(
     workspace_root: Path,
     codex_home_template: Path,
 ) -> MaterializedRuntime:
+    ttpr_root = workspace_root / ".ttpr"
     run_root = workspace_root / ".ttpr" / spec.id
+    agents_path = workspace_root / "AGENTS.md"
+    staging_root = ttpr_root / f"{spec.id}.staging-{uuid4().hex}"
+
+    workspace_root.mkdir(parents=True, exist_ok=True)
+    ttpr_root.mkdir(parents=True, exist_ok=True)
+
+    staged = _materialize_run_root(
+        run_root=staging_root,
+        spec=spec,
+        codex_home_template=codex_home_template,
+        agents_path=staging_root / "AGENTS.md",
+    )
+
+    try:
+        _commit_staged_runtime(
+            staged_run_root=staging_root,
+            final_run_root=run_root,
+            staged_agents_path=staged.agents_path,
+            final_agents_path=agents_path,
+        )
+    except Exception:
+        if staging_root.exists():
+            shutil.rmtree(staging_root)
+        raise
+
+    return MaterializedRuntime(
+        workspace_root=workspace_root,
+        codex_home=run_root / "codex-home",
+        artifacts_dir=run_root / "artifacts",
+        mounted_skills_dir=run_root / "codex-home" / "skills",
+        mounted_plugins_dir=run_root / "codex-home" / "plugins",
+        prompt_path=run_root / "artifacts" / "prompt.md",
+        config_path=run_root / "codex-home" / "config.toml",
+        agents_path=agents_path,
+        runtime_spec_path=run_root / "artifacts" / "runtime-spec.json",
+    )
+
+
+def _materialize_run_root(
+    *,
+    run_root: Path,
+    spec: RuntimeSpec,
+    codex_home_template: Path,
+    agents_path: Path,
+) -> MaterializedRuntime:
     codex_home = run_root / "codex-home"
     artifacts_dir = run_root / "artifacts"
     mounted_skills_dir = codex_home / "skills"
     mounted_plugins_dir = codex_home / "plugins"
     config_path = codex_home / "config.toml"
-    agents_path = workspace_root / "AGENTS.md"
     runtime_spec_path = artifacts_dir / "runtime-spec.json"
 
-    workspace_root.mkdir(parents=True, exist_ok=True)
     if run_root.exists():
         shutil.rmtree(run_root)
     codex_home.mkdir(parents=True, exist_ok=True)
@@ -63,7 +108,7 @@ def materialize_runtime(
     _write_json(runtime_spec_path, spec.to_payload())
 
     return MaterializedRuntime(
-        workspace_root=workspace_root,
+        workspace_root=run_root.parent.parent,
         codex_home=codex_home,
         artifacts_dir=artifacts_dir,
         mounted_skills_dir=mounted_skills_dir,
@@ -73,6 +118,48 @@ def materialize_runtime(
         agents_path=agents_path,
         runtime_spec_path=runtime_spec_path,
     )
+
+
+def _commit_staged_runtime(
+    *,
+    staged_run_root: Path,
+    final_run_root: Path,
+    staged_agents_path: Path,
+    final_agents_path: Path,
+) -> None:
+    backup_run_root = final_run_root.parent / f"{final_run_root.name}.backup-{uuid4().hex}"
+    backup_agents_path = final_run_root.parent / f"{final_run_root.name}.agents.backup-{uuid4().hex}"
+    moved_run_root = False
+    moved_agents = False
+    staged_run_root_committed = False
+    committed_agents_path = final_run_root / staged_agents_path.relative_to(staged_run_root)
+
+    try:
+        if final_run_root.exists():
+            final_run_root.replace(backup_run_root)
+            moved_run_root = True
+        if final_agents_path.exists():
+            final_agents_path.replace(backup_agents_path)
+            moved_agents = True
+
+        staged_run_root.replace(final_run_root)
+        staged_run_root_committed = True
+        committed_agents_path.replace(final_agents_path)
+    except Exception:
+        if final_agents_path.exists():
+            final_agents_path.unlink()
+        if moved_agents and backup_agents_path.exists():
+            backup_agents_path.replace(final_agents_path)
+        if staged_run_root_committed and final_run_root.exists():
+            shutil.rmtree(final_run_root)
+        if moved_run_root and backup_run_root.exists():
+            backup_run_root.replace(final_run_root)
+        raise
+    else:
+        if backup_agents_path.exists():
+            backup_agents_path.unlink()
+        if backup_run_root.exists():
+            shutil.rmtree(backup_run_root)
 
 
 def _copy_codex_template(source: Path, destination: Path) -> None:
