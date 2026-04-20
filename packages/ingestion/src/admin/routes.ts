@@ -8,6 +8,11 @@ import type { CredentialResolver } from "../services/credential-resolver.js";
 import type { IntegrationId } from "../integrations/types.js";
 import { tenants, environmentConfigs, agentSessions, tickets, agentRuns, repoProfiles } from "../db/schema.js";
 import { logger } from "../shared/logger.js";
+import {
+  listAvailablePlugins,
+  listAvailableSkills,
+  listProfiles,
+} from "./runtime-profile-service.js";
 
 export function registerAdminRoutes(
   app: FastifyInstance,
@@ -446,6 +451,22 @@ export function registerAdminRoutes(
       .where(eq(environmentConfigs.tenantId, tenantId));
 
     return configs;
+  });
+
+  // GET /api/admin/runtime/catalog — list runtime bundles available to the admin UI
+  app.get("/api/admin/runtime/catalog", async () => {
+    return {
+      skills: listAvailableSkills(),
+      plugins: listAvailablePlugins(),
+    };
+  });
+
+  // GET /api/admin/runtime/profiles — list runtime profiles for tenant
+  app.get("/api/admin/runtime/profiles", async (request) => {
+    const tenantId =
+      (request.query as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
+
+    return listProfiles(db, tenantId);
   });
 
   // POST /api/admin/environments — create environment config
