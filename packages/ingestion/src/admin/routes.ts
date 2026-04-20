@@ -16,6 +16,109 @@ import {
 import { projectRunDetail } from "./run-projections.js";
 import { workflowArtifacts, workflowEvents } from "../db/schema.js";
 
+type RedisLike = {
+  lrange?: (key: string, start: number, stop: number) => Promise<string[]>;
+  subscribe: (channel: string) => Promise<unknown>;
+  on: (event: "message", handler: (channel: string, message: string) => void) => unknown;
+  unsubscribe: () => Promise<unknown>;
+  quit: () => Promise<unknown>;
+};
+
+function getMessageIdentity(message: string): string {
+  try {
+    const parsed = JSON.parse(message) as { seq?: number; sequence?: number };
+    if (parsed.seq !== undefined) return `seq:${parsed.seq}`;
+    if (parsed.sequence !== undefined) return `sequence:${parsed.sequence}`;
+  } catch {
+    // Fall back to raw payload identity when message is not valid JSON.
+  }
+  return message;
+}
+
+function isDoneMessage(message: string): boolean {
+  try {
+    const parsed = JSON.parse(message) as { type?: string };
+    return parsed.type === "done";
+  } catch {
+    return false;
+  }
+}
+
+async function streamSseWithReplay(params: {
+  raw: NodeJS.WritableStream & { end: () => void };
+  sub: RedisLike;
+  reader: RedisLike;
+  listKey: string;
+  channel: string;
+  cleanup: () => void;
+  isClosed: () => boolean;
+  shouldCloseAfterReplay: () => Promise<boolean>;
+}) {
+  const {
+    raw,
+    sub,
+    reader,
+    listKey,
+    channel,
+    cleanup,
+    isClosed,
+    shouldCloseAfterReplay,
+  } = params;
+
+  let replaying = true;
+  let sawDone = false;
+  const bufferedLive: string[] = [];
+  const seen = new Set<string>();
+
+  const writeMessage = (message: string, { closeOnDone }: { closeOnDone: boolean }) => {
+    if (isClosed()) return;
+    const identity = getMessageIdentity(message);
+    if (seen.has(identity)) return;
+    seen.add(identity);
+    raw.write(`data: ${message}\n\n`);
+    if (isDoneMessage(message)) {
+      sawDone = true;
+      if (closeOnDone) {
+        raw.end();
+        cleanup();
+      }
+    }
+  };
+
+  sub.on("message", (_messageChannel: string, message: string) => {
+    if (isClosed()) return;
+    if (replaying) {
+      bufferedLive.push(message);
+      return;
+    }
+    writeMessage(message, { closeOnDone: true });
+  });
+
+  await sub.subscribe(channel);
+
+  const history = await reader.lrange?.(listKey, 0, -1) ?? [];
+  for (const entry of history) {
+    if (isClosed()) return;
+    writeMessage(entry, { closeOnDone: false });
+  }
+
+  replaying = false;
+  for (const message of bufferedLive) {
+    if (isClosed()) return;
+    writeMessage(message, { closeOnDone: true });
+  }
+
+  if (isClosed()) return;
+
+  if (await shouldCloseAfterReplay()) {
+    if (!sawDone) {
+      raw.write(`data: ${JSON.stringify({ type: "done", seq: -1 })}\n\n`);
+    }
+    raw.end();
+    cleanup();
+  }
+}
+
 export function registerAdminRoutes(
   app: FastifyInstance,
   config: Config,
@@ -1095,58 +1198,32 @@ export function registerAdminRoutes(
     request.raw.on("close", cleanup);
 
     try {
-      const history = await reader.lrange(listKey, 0, -1);
-      for (const entry of history) {
-        if (closed) break;
-        raw.write(`data: ${entry}\n\n`);
-      }
+      await streamSseWithReplay({
+        raw,
+        sub,
+        reader,
+        listKey,
+        channel,
+        cleanup,
+        isClosed: () => closed,
+        shouldCloseAfterReplay: async () => {
+          const [latestRun] = await db
+            .select()
+            .from(agentRuns)
+            .where(eq(agentRuns.ticketId, id))
+            .orderBy(desc(agentRuns.completedAt))
+            .limit(1);
+          const [latestSession] = await db
+            .select()
+            .from(agentSessions)
+            .where(eq(agentSessions.ticketId, id))
+            .orderBy(desc(agentSessions.createdAt))
+            .limit(1);
 
-      // Determine terminal state from latest run/session.
-      const [latestRun] = await db
-        .select()
-        .from(agentRuns)
-        .where(eq(agentRuns.ticketId, id))
-        .orderBy(desc(agentRuns.completedAt))
-        .limit(1);
-      const [latestSession] = await db
-        .select()
-        .from(agentSessions)
-        .where(eq(agentSessions.ticketId, id))
-        .orderBy(desc(agentSessions.createdAt))
-        .limit(1);
-
-      const runTerminal = latestRun && ["pr_created", "resolved", "failed"].includes(latestRun.status);
-      const sessionTerminal = latestSession && ["completed", "failed", "awaiting_input"].includes(latestSession.status);
-      if (runTerminal || sessionTerminal) {
-        const lastEntry = history[history.length - 1];
-        let hasDone = false;
-        if (lastEntry) {
-          try {
-            const parsed = JSON.parse(lastEntry);
-            hasDone = parsed.type === "done";
-          } catch { /* ignore */ }
-        }
-        if (!hasDone) {
-          raw.write(`data: ${JSON.stringify({ type: "done", seq: -1 })}\n\n`);
-        }
-        raw.end();
-        cleanup();
-        return reply;
-      }
-
-      await sub.subscribe(channel);
-      sub.on("message", (_ch: string, message: string) => {
-        if (closed) return;
-        try {
-          raw.write(`data: ${message}\n\n`);
-          const parsed = JSON.parse(message);
-          if (parsed.type === "done") {
-            raw.end();
-            cleanup();
-          }
-        } catch {
-          /* ignore parse errors */
-        }
+          const runTerminal = !!latestRun && ["pr_created", "resolved", "failed"].includes(latestRun.status);
+          const sessionTerminal = !!latestSession && ["completed", "failed", "awaiting_input"].includes(latestSession.status);
+          return runTerminal || sessionTerminal;
+        },
       });
     } catch (err) {
       logger.error({ ticketId: id, error: err }, "Ticket SSE stream error");
@@ -1216,48 +1293,15 @@ export function registerAdminRoutes(
     request.raw.on("close", cleanup);
 
     try {
-      // Replay history
-      const history = await reader.lrange(listKey, 0, -1);
-      for (const entry of history) {
-        if (closed) break;
-        raw.write(`data: ${entry}\n\n`);
-      }
-
-      // If session is already terminal, send done and close
-      const terminalStatuses = ["completed", "failed"];
-      if (terminalStatuses.includes(session.status)) {
-        // Check if history already included a done message
-        const lastEntry = history[history.length - 1];
-        let hasDone = false;
-        if (lastEntry) {
-          try {
-            const parsed = JSON.parse(lastEntry);
-            hasDone = parsed.type === "done";
-          } catch { /* ignore */ }
-        }
-        if (!hasDone) {
-          raw.write(`data: ${JSON.stringify({ type: "done", seq: -1 })}\n\n`);
-        }
-        raw.end();
-        cleanup();
-        return reply;
-      }
-
-      // Subscribe for live updates
-      await sub.subscribe(channel);
-      sub.on("message", (_ch: string, message: string) => {
-        if (closed) return;
-        try {
-          raw.write(`data: ${message}\n\n`);
-          // Close on done signal
-          const parsed = JSON.parse(message);
-          if (parsed.type === "done") {
-            raw.end();
-            cleanup();
-          }
-        } catch {
-          /* ignore parse errors */
-        }
+      await streamSseWithReplay({
+        raw,
+        sub,
+        reader,
+        listKey,
+        channel,
+        cleanup,
+        isClosed: () => closed,
+        shouldCloseAfterReplay: async () => ["completed", "failed"].includes(session.status),
       });
     } catch (err) {
       logger.error({ sessionId: id, error: err }, "SSE stream error");
