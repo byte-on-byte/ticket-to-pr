@@ -82,6 +82,7 @@ class PipelineContext:
     environment_info: Any = None
     environment_config: Any = None
     session_id: str | None = None
+    run_id: str | None = None
 
     # Agent execution (built by AgentLaunchStage, consumed by agent worker)
     agent_prompt: str = ""

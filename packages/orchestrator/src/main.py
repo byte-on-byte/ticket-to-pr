@@ -220,6 +220,8 @@ async def process_ticket_job(job, token):
             "ticketDescription": ctx.description,
             "preCodingStages": pre_coding_summary.get("stages", []) if pre_coding_summary else [],
         }
+        if ctx.run_id:
+            agent_execute_payload["runId"] = ctx.run_id
 
         execute_queue = Queue(
             "agent.execute",

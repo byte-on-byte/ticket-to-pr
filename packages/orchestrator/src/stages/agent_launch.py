@@ -3,6 +3,7 @@ from __future__ import annotations
 from src.config import settings
 from src.pipeline.types import PipelineContext, PipelineStage
 from src.shared.logger import logger
+from src.workflows.control_plane import ensure_agent_run
 
 AGENT_PROMPT = """You are an autonomous support engineer. A user has submitted a support ticket. Your job is to **investigate first, then decide what action to take**.
 
@@ -249,6 +250,18 @@ class AgentLaunchStage(PipelineStage):
                         agent_backend=backend_id,
                         llm_model=credentials.get("model", ""),
                     )
+                    if (
+                        settings.enable_phase1_runtime_v2
+                        and backend_id == "codex"
+                        and not ctx.run_id
+                    ):
+                        ctx.run_id = await ensure_agent_run(
+                            db_session,
+                            ticket_id=ctx.ticket_id,
+                            tenant_id=ctx.tenant_id,
+                            session_id=ctx.session_id,
+                            target_repos=ctx.target_repos,
+                        )
                     await db_session.commit()
             except Exception as e:
                 log.warning("Failed to update session agent_backend", error=str(e))

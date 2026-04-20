@@ -24,9 +24,27 @@ from src.stages.result_collection import collect_pr_details, detect_outcome
 from src.shared.logger import logger
 from src.streaming.progress import ProgressPublisher
 from src.streaming.publisher import StreamPublisher
+from src.workflows.control_plane import execute_phase1_control_plane, update_agent_run
 
 
 session_mgr = SessionManager()
+
+
+def _is_phase1_codex_path(data: dict) -> bool:
+    return (
+        settings.enable_phase1_runtime_v2
+        and data.get("agentBackend") == "codex"
+        and bool(data.get("runId"))
+    )
+
+
+def _resolve_phase1_resume_run_id(data: dict, agent_session) -> str | None:
+    if data.get("runId"):
+        return data["runId"]
+    session_result = getattr(agent_session, "result", None)
+    if isinstance(session_result, dict):
+        return session_result.get("runId")
+    return None
 
 
 async def process_agent_execute(job, token):
@@ -155,17 +173,8 @@ async def process_agent_execute(job, token):
                 phase="coding",
             )
 
-        # Run the coding agent
-        agent = EnvironmentCodingAgent(
-            backend_id=data["agentBackend"],
-            environment=environment,
-            credentials=data.get("agentCredentials", {}),
-            repo_profiles=data.get("repoProfiles", {}),
-            mcp_config_path=mcp_config_path,
-            tenant_environment_profiles=data.get("tenantEnvironmentProfiles", {}),
-        )
-
         parsed_meta = {}
+        phase1_result = None
         try:
             async def _publish_both(chunk) -> None:
                 if stream_pub:
@@ -173,18 +182,41 @@ async def process_agent_execute(job, token):
                 if progress_pub:
                     await progress_pub.publish_chunk(chunk, session_id=session_id)
 
-            result = await agent.run(
-                data["prompt"],
-                environment.working_dir,
-                on_chunk=_publish_both,
-            )
-            if result:
-                log.debug("Agent raw output (first 2000 chars)", output=result.output[:2000])
-                # Parse structured output from Claude Code (--output-format json)
-                parsed_meta = _parse_agent_output(result.output, data["agentBackend"], log, stream_meta=result.metadata)
+            if _is_phase1_codex_path(data):
+                phase1_result = await execute_phase1_control_plane(
+                    payload=data,
+                    environment=environment,
+                    on_chunk=_publish_both,
+                )
+                outcome = phase1_result.outcome
+            else:
+                agent = EnvironmentCodingAgent(
+                    backend_id=data["agentBackend"],
+                    environment=environment,
+                    credentials=data.get("agentCredentials", {}),
+                    repo_profiles=data.get("repoProfiles", {}),
+                    mcp_config_path=mcp_config_path,
+                    tenant_environment_profiles=data.get("tenantEnvironmentProfiles", {}),
+                )
+                result = await agent.run(
+                    data["prompt"],
+                    environment.working_dir,
+                    on_chunk=_publish_both,
+                )
+                if result:
+                    log.debug("Agent raw output (first 2000 chars)", output=result.output[:2000])
+                    # Parse structured output from Claude Code (--output-format json)
+                    parsed_meta = _parse_agent_output(
+                        result.output,
+                        data["agentBackend"],
+                        log,
+                        stream_meta=result.metadata,
+                    )
+                outcome = await detect_outcome(environment)
         except Exception as e:
             log.error("Agent execution failed", error=str(e))
             result = None
+            outcome = {"outcome": "failed", "error": str(e)}
 
         # Stop heartbeat
         heartbeat_task.cancel()
@@ -193,12 +225,9 @@ async def process_agent_execute(job, token):
         except asyncio.CancelledError:
             pass
 
-        # Store observability metadata
-        mcp_servers = ["playwright"] if mcp_config_path else None
-        await _store_session_metadata(session_id, parsed_meta, mcp_servers)
-
-        # Detect outcome from _result.json
-        outcome = await detect_outcome(environment)
+        if not _is_phase1_codex_path(data):
+            mcp_servers = ["playwright"] if mcp_config_path else None
+            await _store_session_metadata(session_id, parsed_meta, mcp_servers)
         outcome_type = outcome.get("outcome", "failed")
         _exec_elapsed = time.monotonic() - _exec_start
         if progress_pub:
@@ -216,7 +245,15 @@ async def process_agent_execute(job, token):
             await progress_pub.publish_stage_start("result")
 
         # Build result payload for agent.result queue
-        result_payload = _build_result_payload(data, outcome, started_at=_job_started_at)
+        result_data = dict(data)
+        if phase1_result is not None:
+            result_data.update({
+                "runtimeProfileId": phase1_result.runtime_profile_id,
+                "runtimeSpecId": phase1_result.runtime_spec_id,
+                "artifactKeys": phase1_result.artifact_keys,
+                "eventStats": phase1_result.event_stats,
+            })
+        result_payload = _build_result_payload(result_data, outcome, started_at=_job_started_at)
 
         if outcome_type == "pr_created":
             # Use prUrls from _result.json if the agent provided them
@@ -261,6 +298,12 @@ async def process_agent_execute(job, token):
             result_payload["sessionId"] = session_id
 
             async with async_session_factory() as db_session:
+                await session_mgr.update_status(
+                    db_session,
+                    session_id,
+                    "awaiting_input",
+                    result=_build_resume_state(result_payload),
+                )
                 await session_mgr.set_awaiting_input(db_session, session_id, question)
                 await db_session.commit()
 
@@ -283,6 +326,19 @@ async def process_agent_execute(job, token):
 
         # Publish to agent.result queue
         await _publish_result(result_payload)
+        if data.get("runId"):
+            async with async_session_factory() as db_session:
+                await update_agent_run(
+                    db_session,
+                    run_id=data["runId"],
+                    status=result_payload["status"],
+                    runtime_spec_id=result_payload.get("runtimeSpecId"),
+                    error_message=result_payload.get("failureReason"),
+                    branch_name=result_payload.get("branchName"),
+                    completed_at=datetime.now(timezone.utc),
+                    duration_seconds=result_payload.get("durationSeconds"),
+                )
+                await db_session.commit()
 
         _result_elapsed = time.monotonic() - _result_start
         if progress_pub:
@@ -315,6 +371,7 @@ async def process_agent_execute(job, token):
         failure_payload = {
             "ticketId": data.get("ticketId", ""),
             "tenantId": data.get("tenantId", ""),
+            "runId": data.get("runId"),
             "status": "failed",
             "classification": data.get("classification", "unknown"),
             "failureReason": str(e),
@@ -325,6 +382,20 @@ async def process_agent_execute(job, token):
             "completedAt": _completed.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
         }
         await _publish_result(failure_payload)
+        if data.get("runId"):
+            try:
+                async with async_session_factory() as db_session:
+                    await update_agent_run(
+                        db_session,
+                        run_id=data["runId"],
+                        status="failed",
+                        error_message=str(e),
+                        completed_at=_completed,
+                        duration_seconds=failure_payload["durationSeconds"],
+                    )
+                    await db_session.commit()
+            except Exception:
+                pass
         raise
 
     finally:
@@ -421,8 +492,12 @@ async def process_agent_resume(job, token):
                 )
                 return {"status": "re_enqueued", "userHint": user_answer}
 
-            # Grab claude_session_id for native resume
-            claude_session_id = agent_session.claude_session_id
+            resume_state = agent_session.result or {}
+            run_id = _resolve_phase1_resume_run_id(data, agent_session)
+            if data.get("agentBackend") == "codex" and resume_state.get("phase1Runtime"):
+                claude_session_id = agent_session.codex_thread_id or agent_session.claude_session_id
+            else:
+                claude_session_id = agent_session.claude_session_id
 
             await session_mgr.increment_resume(db_session, session_id)
             await db_session.commit()
@@ -470,17 +545,8 @@ async def process_agent_resume(job, token):
                 phase="coding",
             )
 
-        # Run agent with resume — use native session resume if available
-        agent = EnvironmentCodingAgent(
-            backend_id=data["agentBackend"],
-            environment=environment,
-            credentials=data.get("agentCredentials", {}),
-            repo_profiles=data.get("repoProfiles", {}),
-            mcp_config_path=mcp_config_path,
-            resume_session_id=claude_session_id,
-        )
-
         parsed_meta = {}
+        phase1_result = None
         try:
             async def _publish_both(chunk) -> None:
                 if stream_pub:
@@ -488,16 +554,45 @@ async def process_agent_resume(job, token):
                 if progress_pub:
                     await progress_pub.publish_chunk(chunk, session_id=session_id)
 
-            result = await agent.run(
-                resume_prompt,
-                environment.working_dir,
-                on_chunk=_publish_both,
-            )
-            if result:
-                log.debug("Agent resume output (first 2000 chars)", output=result.output[:2000])
-                parsed_meta = _parse_agent_output(result.output, data["agentBackend"], log, stream_meta=result.metadata)
+            if (
+                settings.enable_phase1_runtime_v2
+                and data.get("agentBackend") == "codex"
+                and run_id
+            ):
+                phase1_result = await execute_phase1_control_plane(
+                    payload={
+                        **data,
+                        "runId": run_id,
+                        "lastEventSequence": agent_session.last_event_sequence,
+                        "resumeCount": agent_session.resume_count + 1,
+                        "prompt": resume_prompt,
+                    },
+                    environment=environment,
+                    on_chunk=_publish_both,
+                )
+                outcome = phase1_result.outcome
+            else:
+                agent = EnvironmentCodingAgent(
+                    backend_id=data["agentBackend"],
+                    environment=environment,
+                    credentials=data.get("agentCredentials", {}),
+                    repo_profiles=data.get("repoProfiles", {}),
+                    mcp_config_path=mcp_config_path,
+                    resume_session_id=claude_session_id,
+                )
+
+                result = await agent.run(
+                    resume_prompt,
+                    environment.working_dir,
+                    on_chunk=_publish_both,
+                )
+                if result:
+                    log.debug("Agent resume output (first 2000 chars)", output=result.output[:2000])
+                    parsed_meta = _parse_agent_output(result.output, data["agentBackend"], log, stream_meta=result.metadata)
+                outcome = await detect_outcome(environment)
         except Exception as e:
             log.error("Agent resume execution failed", error=str(e))
+            outcome = {"outcome": "failed", "error": str(e)}
 
         # Stop heartbeat
         heartbeat_task.cancel()
@@ -507,11 +602,10 @@ async def process_agent_resume(job, token):
             pass
 
         # Store observability metadata
-        mcp_servers = ["playwright"] if mcp_config_path else None
-        await _store_session_metadata(session_id, parsed_meta, mcp_servers)
+        if phase1_result is None:
+            mcp_servers = ["playwright"] if mcp_config_path else None
+            await _store_session_metadata(session_id, parsed_meta, mcp_servers)
 
-        # Detect outcome (same flow as execute)
-        outcome = await detect_outcome(environment)
         outcome_type = outcome.get("outcome", "failed")
         _exec_elapsed = time.monotonic() - _exec_start
         if progress_pub:
@@ -527,7 +621,21 @@ async def process_agent_resume(job, token):
         if progress_pub:
             await progress_pub.publish_stage_start("result")
 
-        result_payload = _build_result_payload(data, outcome, started_at=_resume_started_at)
+        result_data = dict(data)
+        if run_id:
+            result_data["runId"] = run_id
+        if isinstance(resume_state, dict):
+            for key in ("runId", "runtimeProfileId", "runtimeSpecId", "artifactKeys", "eventStats"):
+                if resume_state.get(key) is not None:
+                    result_data[key] = resume_state[key]
+        if phase1_result is not None:
+            result_data.update({
+                "runtimeProfileId": phase1_result.runtime_profile_id,
+                "runtimeSpecId": phase1_result.runtime_spec_id,
+                "artifactKeys": phase1_result.artifact_keys,
+                "eventStats": phase1_result.event_stats,
+            })
+        result_payload = _build_result_payload(result_data, outcome, started_at=_resume_started_at)
 
         if outcome_type == "pr_created":
             agent_pr_urls = outcome.get("prUrls", {})
@@ -566,6 +674,12 @@ async def process_agent_resume(job, token):
             result_payload["question"] = question
             result_payload["sessionId"] = session_id
             async with async_session_factory() as db_session:
+                await session_mgr.update_status(
+                    db_session,
+                    session_id,
+                    "awaiting_input",
+                    result=_build_resume_state(result_payload),
+                )
                 await session_mgr.set_awaiting_input(db_session, session_id, question)
                 await db_session.commit()
             environment = None  # Keep alive
@@ -577,6 +691,19 @@ async def process_agent_resume(job, token):
                 await db_session.commit()
 
         await _publish_result(result_payload)
+        if result_payload.get("runId"):
+            async with async_session_factory() as db_session:
+                await update_agent_run(
+                    db_session,
+                    run_id=result_payload["runId"],
+                    status=result_payload["status"],
+                    runtime_spec_id=result_payload.get("runtimeSpecId"),
+                    error_message=result_payload.get("failureReason"),
+                    branch_name=result_payload.get("branchName"),
+                    completed_at=datetime.now(timezone.utc),
+                    duration_seconds=result_payload.get("durationSeconds"),
+                )
+                await db_session.commit()
 
         _result_elapsed = time.monotonic() - _result_start
         if progress_pub:
@@ -605,6 +732,7 @@ async def process_agent_resume(job, token):
         failure_payload = {
             "ticketId": data.get("ticketId", ""),
             "tenantId": data.get("tenantId", ""),
+            "runId": (agent_session.result or {}).get("runId") if "agent_session" in locals() else data.get("runId"),
             "status": "failed",
             "failureReason": str(e),
             "replyMetadata": data.get("replyMetadata"),
@@ -834,6 +962,11 @@ def _build_result_payload(data: dict, outcome: dict, *, started_at: datetime | N
     return {
         "ticketId": data.get("ticketId", ""),
         "tenantId": data.get("tenantId", ""),
+        "runId": data.get("runId"),
+        "runtimeProfileId": data.get("runtimeProfileId"),
+        "runtimeSpecId": data.get("runtimeSpecId"),
+        "artifactKeys": data.get("artifactKeys"),
+        "eventStats": data.get("eventStats"),
         "status": status_map.get(outcome_type, "failed"),
         "classification": outcome.get("classification", data.get("classification", "unknown")),
         "classificationConfidence": outcome.get("classificationConfidence", data.get("classificationConfidence", 0)),
@@ -848,6 +981,34 @@ def _build_result_payload(data: dict, outcome: dict, *, started_at: datetime | N
         "completedAt": completed_at.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
         "failureReason": outcome.get("error") if outcome_type == "failed" else None,
     }
+
+
+def _build_resume_state(result_payload: dict) -> dict:
+    return {
+        "phase1Runtime": bool(result_payload.get("runId")),
+        "runId": result_payload.get("runId"),
+        "runtimeProfileId": result_payload.get("runtimeProfileId"),
+        "runtimeSpecId": result_payload.get("runtimeSpecId"),
+        "artifactKeys": result_payload.get("artifactKeys"),
+        "eventStats": result_payload.get("eventStats"),
+        "targetRepos": result_payload.get("targetRepos") or [],
+        "branchName": result_payload.get("branchName") or "",
+    }
+
+
+def _resolve_phase1_resume_run_id(data: dict, agent_session) -> str | None:
+    payload_run_id = data.get("runId")
+    if isinstance(payload_run_id, str) and payload_run_id:
+        return payload_run_id
+
+    result = getattr(agent_session, "result", None)
+    if not isinstance(result, dict):
+        return None
+
+    stored_run_id = result.get("runId")
+    if isinstance(stored_run_id, str) and stored_run_id:
+        return stored_run_id
+    return None
 
 
 def _first_value(d: dict) -> str | None:

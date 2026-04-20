@@ -13,6 +13,7 @@ from src.db.session import async_session_factory
 from src.environments.factory import get_environment
 from src.environments.types import EnvironmentBackend, EnvironmentConfig
 from src.shared.logger import logger
+from src.workflows.control_plane import update_agent_run
 
 
 async def timeout_sweep() -> int:
@@ -29,17 +30,37 @@ async def timeout_sweep() -> int:
                 AgentSession.heartbeat_at.isnot(None),
             )
         )
-        running_sessions = result.scalars().all()
+        scalars = result.scalars()
+        if asyncio.iscoroutine(scalars):
+            scalars = await scalars
+        running_sessions = scalars.all()
+        if asyncio.iscoroutine(running_sessions):
+            running_sessions = await running_sessions
 
         now = datetime.now(timezone.utc)
         for agent_session in running_sessions:
             timeout_delta = timedelta(seconds=agent_session.timeout_seconds * 2)
             if agent_session.heartbeat_at and (now - agent_session.heartbeat_at) > timeout_delta:
+                if getattr(agent_session, "last_event_sequence", 0) > 0:
+                    timeout_error = (
+                        f"Session timed out after durable event {agent_session.last_event_sequence}"
+                    )
+                else:
+                    timeout_error = "No phase-1 events received before timeout"
                 await session.execute(
                     update(AgentSession)
                     .where(AgentSession.id == agent_session.id)
-                    .values(status="timeout", completed_at=now, error="Session timed out")
+                    .values(status="timeout", completed_at=now, error=timeout_error)
                 )
+                session_result = getattr(agent_session, "result", None)
+                if isinstance(session_result, dict) and session_result.get("runId"):
+                    await update_agent_run(
+                        session,
+                        run_id=str(session_result["runId"]),
+                        status="failed",
+                        error_message=timeout_error,
+                        completed_at=now,
+                    )
                 count += 1
                 logger.warning(
                     "Session timed out",
@@ -69,7 +90,12 @@ async def cleanup_stale_awaiting() -> int:
                 AgentSession.heartbeat_at < cutoff,
             )
         )
-        stale_sessions = result.scalars().all()
+        scalars = result.scalars()
+        if asyncio.iscoroutine(scalars):
+            scalars = await scalars
+        stale_sessions = scalars.all()
+        if asyncio.iscoroutine(stale_sessions):
+            stale_sessions = await stale_sessions
 
         for agent_session in stale_sessions:
             # Try to cleanup the environment
@@ -100,6 +126,15 @@ async def cleanup_stale_awaiting() -> int:
                     error=f"Awaiting input timed out after {max_hours} hours",
                 )
             )
+            session_result = getattr(agent_session, "result", None)
+            if isinstance(session_result, dict) and session_result.get("runId"):
+                await update_agent_run(
+                    session,
+                    run_id=str(session_result["runId"]),
+                    status="failed",
+                    error_message=f"Awaiting input timed out after {max_hours} hours",
+                    completed_at=datetime.now(timezone.utc),
+                )
             count += 1
             logger.info(
                 "Cleaned up stale awaiting_input session",
