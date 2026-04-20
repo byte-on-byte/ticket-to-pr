@@ -1,0 +1,67 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "workflow-artifact",
+  "title": "WorkflowArtifact",
+  "description": "Durable metadata contract for workflow artifacts produced during agent execution",
+  "type": "object",
+  "required": ["id", "tenantId", "runId", "sessionId", "artifactKey", "artifactType", "storageBackend", "metadata", "createdAt"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Workflow artifact ID"
+    },
+    "tenantId": {
+      "type": "string",
+      "description": "Tenant identifier"
+    },
+    "runId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Agent run ID that owns the artifact"
+    },
+    "sessionId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Agent session ID associated with the artifact"
+    },
+    "runtimeSpecId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Runtime spec ID used by the artifact producer"
+    },
+    "artifactKey": {
+      "type": "string",
+      "description": "Stable artifact lookup key within the run"
+    },
+    "artifactType": {
+      "type": "string",
+      "description": "Artifact type, such as transcript, patch, or output bundle"
+    },
+    "storageBackend": {
+      "type": "string",
+      "enum": ["database", "blob", "filesystem"],
+      "description": "Storage backend used for the artifact payload"
+    },
+    "contentType": {
+      "type": "string",
+      "description": "Media type for the stored artifact payload"
+    },
+    "sizeBytes": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Artifact size in bytes, when known"
+    },
+    "metadata": {
+      "type": "object",
+      "description": "Durable artifact metadata",
+      "additionalProperties": true
+    },
+    "createdAt": {
+      "type": "string",
+      "format": "date-time",
+      "description": "When the artifact metadata was recorded"
+    }
+  },
+  "additionalProperties": false
+}

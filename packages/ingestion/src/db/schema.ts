@@ -228,7 +228,9 @@ export const agentSessions = pgTable(
     costUsd: numeric("cost_usd"),
     llmModel: varchar("llm_model", { length: 100 }),
     claudeSessionId: varchar("claude_session_id", { length: 255 }),
+    codexThreadId: varchar("codex_thread_id", { length: 255 }),
     mcpServersLoaded: text("mcp_servers_loaded").array(),
+    lastEventSequence: integer("last_event_sequence").notNull().default(0),
     retryCount: integer("retry_count").notNull().default(0),
     retryErrors: jsonb("retry_errors"),
     // Phase 4: investigation support
@@ -288,6 +290,79 @@ export const tenantEnvironmentProfiles = pgTable(
   ],
 );
 
+export const tenantRuntimeProfiles = pgTable(
+  "tenant_runtime_profiles",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 255 })
+      .notNull()
+      .references(() => tenants.tenantId),
+    profileKey: varchar("profile_key", { length: 100 }).notNull(),
+    runtimeFamily: varchar("runtime_family", { length: 50 })
+      .notNull()
+      .default("codex"),
+    environmentBackend: varchar("environment_backend", { length: 50 }).notNull(),
+    skillBundles: text("skill_bundles")
+      .array()
+      .notNull()
+      .default([]),
+    pluginBundles: text("plugin_bundles")
+      .array()
+      .notNull()
+      .default([]),
+    observabilityPolicy: jsonb("observability_policy").notNull().default({}),
+    isActive: boolean("is_active").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("tenant_runtime_profiles_tenant_key_idx").on(
+      table.tenantId,
+      table.profileKey,
+    ),
+    index("tenant_runtime_profiles_tenant_idx").on(table.tenantId),
+  ],
+);
+
+export const runtimeSpecs = pgTable(
+  "runtime_specs",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 255 })
+      .notNull()
+      .references(() => tenants.tenantId),
+    runtimeProfileId: uuid("runtime_profile_id").references(
+      () => tenantRuntimeProfiles.id,
+    ),
+    runtimeFamily: varchar("runtime_family", { length: 50 })
+      .notNull()
+      .default("codex"),
+    environmentBackend: varchar("environment_backend", { length: 50 }).notNull(),
+    skillBundles: text("skill_bundles")
+      .array()
+      .notNull()
+      .default([]),
+    pluginBundles: text("plugin_bundles")
+      .array()
+      .notNull()
+      .default([]),
+    observabilityPolicy: jsonb("observability_policy").notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("runtime_specs_tenant_idx").on(table.tenantId),
+  ],
+);
+
 export const agentMemories = pgTable(
   "agent_memories",
   {
@@ -342,6 +417,8 @@ export const agentRuns = pgTable(
     branchName: varchar("branch_name", { length: 255 }),
     prUrl: varchar("pr_url", { length: 500 }),
     prNumber: integer("pr_number"),
+    runtimeSpecId: uuid("runtime_spec_id").references(() => runtimeSpecs.id),
+    sessionId: uuid("session_id").references(() => agentSessions.id),
     tokenUsage: jsonb("token_usage"),
     costUsd: numeric("cost_usd"),
     startedAt: timestamp("started_at", { withTimezone: true }),
@@ -351,5 +428,67 @@ export const agentRuns = pgTable(
   (table) => [
     index("agent_runs_ticket_idx").on(table.ticketId),
     index("agent_runs_status_idx").on(table.status),
+  ],
+);
+
+export const workflowEvents = pgTable(
+  "workflow_events",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 255 })
+      .notNull()
+      .references(() => tenants.tenantId),
+    runId: uuid("run_id")
+      .notNull()
+      .references(() => agentRuns.id),
+    sessionId: uuid("session_id")
+      .notNull()
+      .references(() => agentSessions.id),
+    runtimeSpecId: uuid("runtime_spec_id").references(() => runtimeSpecs.id),
+    sequence: integer("sequence").notNull(),
+    source: varchar("source", { length: 50 }).notNull().default("codex"),
+    eventType: varchar("event_type", { length: 100 }).notNull(),
+    eventFamily: varchar("event_family", { length: 50 }),
+    artifactKey: varchar("artifact_key", { length: 255 }),
+    payload: jsonb("payload").notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("workflow_events_tenant_idx").on(table.tenantId),
+    index("workflow_events_run_sequence_idx").on(table.runId, table.sequence),
+  ],
+);
+
+export const workflowArtifacts = pgTable(
+  "workflow_artifacts",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 255 })
+      .notNull()
+      .references(() => tenants.tenantId),
+    runId: uuid("run_id")
+      .notNull()
+      .references(() => agentRuns.id),
+    sessionId: uuid("session_id")
+      .notNull()
+      .references(() => agentSessions.id),
+    runtimeSpecId: uuid("runtime_spec_id").references(() => runtimeSpecs.id),
+    artifactKey: varchar("artifact_key", { length: 255 }).notNull(),
+    artifactType: varchar("artifact_type", { length: 100 }).notNull(),
+    storageBackend: varchar("storage_backend", { length: 50 })
+      .notNull()
+      .default("database"),
+    contentType: varchar("content_type", { length: 100 }),
+    sizeBytes: bigint("size_bytes", { mode: "number" }),
+    metadata: jsonb("metadata").notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("workflow_artifacts_tenant_idx").on(table.tenantId),
+    index("workflow_artifacts_run_idx").on(table.runId),
   ],
 );

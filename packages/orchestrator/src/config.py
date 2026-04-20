@@ -48,6 +48,11 @@ class Settings(BaseSettings):
 
     # Feature flags
     enable_follow_ups: bool = True
+    enable_phase1_runtime_v2: bool = False
+    enable_event_journal_v1: bool = False
+    enable_run_explorer_v2: bool = False
+    enable_codex_only_onboarding_v1: bool = False
+    codex_home_template: str = ""
 
     # Pipeline
     agent_timeout_seconds: int = 1800  # 30 min default for agent execution

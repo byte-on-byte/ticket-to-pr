@@ -6,6 +6,11 @@
   "type": "object",
   "required": ["ticketId", "tenantId", "status"],
   "properties": {
+    "runId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Agent run ID for this result"
+    },
     "ticketId": {
       "type": "string",
       "format": "uuid",
@@ -14,6 +19,11 @@
     "tenantId": {
       "type": "string",
       "description": "Tenant identifier"
+    },
+    "runtimeSpecId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Runtime spec ID used by the run"
     },
     "status": {
       "type": "string",
@@ -85,6 +95,21 @@
     "replyMetadata": {
       "type": "object",
       "description": "Source-specific metadata for replying",
+      "additionalProperties": true
+    },
+    "artifactKeys": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Durable workflow artifact keys produced during execution"
+    },
+    "eventStats": {
+      "type": "object",
+      "description": "Summary counts for durable workflow event capture",
+      "properties": {
+        "captured": { "type": "integer", "minimum": 0 },
+        "persisted": { "type": "integer", "minimum": 0 },
+        "lastSequence": { "type": "integer", "minimum": 0 }
+      },
       "additionalProperties": true
     },
     "tokenUsage": {

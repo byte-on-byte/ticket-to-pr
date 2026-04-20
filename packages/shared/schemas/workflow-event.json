@@ -1,0 +1,67 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "workflow-event",
+  "title": "WorkflowEvent",
+  "description": "Durable metadata contract for workflow journal events emitted during agent execution",
+  "type": "object",
+  "required": ["id", "tenantId", "runId", "sessionId", "sequence", "eventType", "payload", "createdAt"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Workflow event ID"
+    },
+    "tenantId": {
+      "type": "string",
+      "description": "Tenant identifier"
+    },
+    "runId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Agent run ID that owns the event"
+    },
+    "sessionId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Agent session ID associated with the event stream"
+    },
+    "runtimeSpecId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Runtime spec ID used for the event stream"
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Monotonic per-run sequence number"
+    },
+    "source": {
+      "type": "string",
+      "enum": ["codex"],
+      "description": "Event producer family"
+    },
+    "eventType": {
+      "type": "string",
+      "description": "Workflow event type"
+    },
+    "eventFamily": {
+      "type": "string",
+      "description": "High-level event grouping"
+    },
+    "artifactKey": {
+      "type": "string",
+      "description": "Artifact key linked to this event, when applicable"
+    },
+    "payload": {
+      "type": "object",
+      "description": "Durable event payload",
+      "additionalProperties": true
+    },
+    "createdAt": {
+      "type": "string",
+      "format": "date-time",
+      "description": "When the event was recorded"
+    }
+  },
+  "additionalProperties": false
+}

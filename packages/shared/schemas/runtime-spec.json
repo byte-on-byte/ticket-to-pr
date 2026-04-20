@@ -1,0 +1,50 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "runtime-spec",
+  "title": "RuntimeSpec",
+  "description": "Durable runtime configuration resolved for a phase-1 Codex execution",
+  "type": "object",
+  "required": ["id", "tenantId", "runtimeFamily", "environmentBackend", "skillBundles", "pluginBundles", "observabilityPolicy"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Runtime spec ID"
+    },
+    "tenantId": {
+      "type": "string",
+      "description": "Tenant identifier"
+    },
+    "runtimeProfileId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Tenant runtime profile ID that produced this spec"
+    },
+    "runtimeFamily": {
+      "type": "string",
+      "enum": ["codex"],
+      "description": "Resolved runtime family"
+    },
+    "environmentBackend": {
+      "type": "string",
+      "enum": ["local", "ssh", "e2b"],
+      "description": "Execution environment backend selected for the runtime"
+    },
+    "skillBundles": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Named skill bundles attached to the runtime"
+    },
+    "pluginBundles": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Named plugin bundles attached to the runtime"
+    },
+    "observabilityPolicy": {
+      "type": "object",
+      "description": "Durable observability policy applied to the runtime",
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": false
+}

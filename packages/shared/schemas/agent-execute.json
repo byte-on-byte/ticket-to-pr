@@ -6,6 +6,11 @@
   "type": "object",
   "required": ["sessionId", "ticketId", "tenantId", "prompt", "agentBackend", "environmentBackend", "environmentId"],
   "properties": {
+    "runId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Agent run ID linked to this execution request"
+    },
     "sessionId": {
       "type": "string",
       "format": "uuid",
@@ -52,6 +57,25 @@
     "environmentId": {
       "type": "string",
       "description": "ID of the provisioned environment (container ID, SSH session, etc.)"
+    },
+    "runtimeProfileId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Tenant runtime profile ID selected for this execution"
+    },
+    "runtimeSpecId": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Resolved runtime spec ID for the execution"
+    },
+    "codexThreadId": {
+      "type": "string",
+      "description": "Codex thread identifier for durable resume/event journal flows"
+    },
+    "lastEventSequence": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Last durable workflow event sequence observed before resuming"
     },
     "targetRepos": {
       "type": "array",

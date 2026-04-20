@@ -69,6 +69,8 @@ class AgentRun(Base):
     branch_name = Column(String(255), nullable=True)
     pr_url = Column(String(500), nullable=True)
     pr_number = Column(Integer, nullable=True)
+    runtime_spec_id = Column(UUID(as_uuid=True), ForeignKey("runtime_specs.id"), nullable=True)
+    session_id = Column(UUID(as_uuid=True), ForeignKey("agent_sessions.id"), nullable=True)
     token_usage = Column(JSON, nullable=True)
     cost_usd = Column(Float, nullable=True)
     started_at = Column(DateTime(timezone=True), nullable=True)
@@ -216,7 +218,9 @@ class AgentSession(Base):
     cost_usd = Column(Float, nullable=True)               # LLM spend
     llm_model = Column(String(100), nullable=True)        # model used
     claude_session_id = Column(String(255), nullable=True) # for native resume
+    codex_thread_id = Column(String(255), nullable=True)
     mcp_servers_loaded = Column(ARRAY(Text), nullable=True) # which MCP servers activated
+    last_event_sequence = Column(Integer, nullable=False, default=0)
     retry_count = Column(Integer, nullable=False, default=0)
     retry_errors = Column(JSONB, nullable=True)            # error history
     # Phase 4: investigation support
@@ -244,6 +248,44 @@ class TenantEnvironmentProfile(Base):
     updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class TenantRuntimeProfile(Base):
+    __tablename__ = "tenant_runtime_profiles"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "profile_key", name="tenant_runtime_profiles_tenant_key_idx"),
+        Index("tenant_runtime_profiles_tenant_idx", "tenant_id"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id = Column(String(255), ForeignKey("tenants.tenant_id"), nullable=False)
+    profile_key = Column(String(100), nullable=False)
+    runtime_family = Column(String(50), nullable=False, default="codex")
+    environment_backend = Column(String(50), nullable=False)
+    skill_bundles = Column(ARRAY(Text), nullable=False, default=list)
+    plugin_bundles = Column(ARRAY(Text), nullable=False, default=list)
+    observability_policy = Column(JSONB, nullable=False, default=dict)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class RuntimeSpec(Base):
+    __tablename__ = "runtime_specs"
+    __table_args__ = (
+        Index("runtime_specs_tenant_idx", "tenant_id"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id = Column(String(255), ForeignKey("tenants.tenant_id"), nullable=False)
+    runtime_profile_id = Column(UUID(as_uuid=True), ForeignKey("tenant_runtime_profiles.id"), nullable=True)
+    runtime_family = Column(String(50), nullable=False, default="codex")
+    environment_backend = Column(String(50), nullable=False)
+    skill_bundles = Column(ARRAY(Text), nullable=False, default=list)
+    plugin_bundles = Column(ARRAY(Text), nullable=False, default=list)
+    observability_policy = Column(JSONB, nullable=False, default=dict)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class AgentMemory(Base):
     __tablename__ = "agent_memories"
     __table_args__ = (
@@ -264,4 +306,46 @@ class AgentMemory(Base):
     pr_url = Column(String(500), nullable=True)
     quality_score = Column(Float, nullable=True)
     memory_metadata = Column("memory_metadata", JSONB, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+
+
+class WorkflowEvent(Base):
+    __tablename__ = "workflow_events"
+    __table_args__ = (
+        Index("workflow_events_tenant_idx", "tenant_id"),
+        Index("workflow_events_run_sequence_idx", "run_id", "sequence"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id = Column(String(255), ForeignKey("tenants.tenant_id"), nullable=False)
+    run_id = Column(UUID(as_uuid=True), ForeignKey("agent_runs.id"), nullable=False)
+    session_id = Column(UUID(as_uuid=True), ForeignKey("agent_sessions.id"), nullable=False)
+    runtime_spec_id = Column(UUID(as_uuid=True), ForeignKey("runtime_specs.id"), nullable=True)
+    sequence = Column(Integer, nullable=False)
+    source = Column(String(50), nullable=False, default="codex")
+    event_type = Column(String(100), nullable=False)
+    event_family = Column(String(50), nullable=True)
+    artifact_key = Column(String(255), nullable=True)
+    payload = Column(JSONB, nullable=False, default=dict)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+
+
+class WorkflowArtifact(Base):
+    __tablename__ = "workflow_artifacts"
+    __table_args__ = (
+        Index("workflow_artifacts_tenant_idx", "tenant_id"),
+        Index("workflow_artifacts_run_idx", "run_id"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id = Column(String(255), ForeignKey("tenants.tenant_id"), nullable=False)
+    run_id = Column(UUID(as_uuid=True), ForeignKey("agent_runs.id"), nullable=False)
+    session_id = Column(UUID(as_uuid=True), ForeignKey("agent_sessions.id"), nullable=False)
+    runtime_spec_id = Column(UUID(as_uuid=True), ForeignKey("runtime_specs.id"), nullable=True)
+    artifact_key = Column(String(255), nullable=False)
+    artifact_type = Column(String(100), nullable=False)
+    storage_backend = Column(String(50), nullable=False, default="database")
+    content_type = Column(String(100), nullable=True)
+    size_bytes = Column(BigInteger, nullable=True)
+    artifact_metadata = Column("metadata", JSONB, nullable=False, default=dict)
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)

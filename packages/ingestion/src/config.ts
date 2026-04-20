@@ -81,6 +81,23 @@ const configSchema = z.object({
     .enum(["true", "false"])
     .default("true")
     .transform((v) => v === "true"),
+  ENABLE_PHASE1_RUNTIME_V2: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  ENABLE_EVENT_JOURNAL_V1: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  ENABLE_RUN_EXPLORER_V2: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  ENABLE_CODEX_ONLY_ONBOARDING_V1: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  CODEX_HOME_TEMPLATE: z.string().default(""),
 
   // Service
   PORT: z.coerce.number().default(3000),
