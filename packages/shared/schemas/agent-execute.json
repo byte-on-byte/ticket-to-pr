@@ -4,7 +4,7 @@
   "title": "AgentExecute",
   "description": "Payload for agent.execute queue — sent from pre-coding worker to agent worker",
   "type": "object",
-  "required": ["sessionId", "ticketId", "tenantId", "prompt", "agentBackend", "environmentBackend", "environmentId"],
+  "required": ["runId", "sessionId", "ticketId", "tenantId", "prompt", "agentBackend", "environmentBackend", "environmentId"],
   "properties": {
     "runId": {
       "type": "string",

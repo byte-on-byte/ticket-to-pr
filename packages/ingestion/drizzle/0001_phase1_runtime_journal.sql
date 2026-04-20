@@ -67,6 +67,6 @@ CREATE UNIQUE INDEX "tenant_runtime_profiles_tenant_key_idx" ON "tenant_runtime_
 CREATE INDEX "tenant_runtime_profiles_tenant_idx" ON "tenant_runtime_profiles" USING btree ("tenant_id");--> statement-breakpoint
 CREATE INDEX "runtime_specs_tenant_idx" ON "runtime_specs" USING btree ("tenant_id");--> statement-breakpoint
 CREATE INDEX "workflow_events_tenant_idx" ON "workflow_events" USING btree ("tenant_id");--> statement-breakpoint
-CREATE INDEX "workflow_events_run_sequence_idx" ON "workflow_events" USING btree ("run_id","sequence");--> statement-breakpoint
+CREATE UNIQUE INDEX "workflow_events_run_sequence_idx" ON "workflow_events" USING btree ("run_id","sequence");--> statement-breakpoint
 CREATE INDEX "workflow_artifacts_tenant_idx" ON "workflow_artifacts" USING btree ("tenant_id");--> statement-breakpoint
-CREATE INDEX "workflow_artifacts_run_idx" ON "workflow_artifacts" USING btree ("run_id");
+CREATE UNIQUE INDEX "workflow_artifacts_run_artifact_key_idx" ON "workflow_artifacts" USING btree ("run_id","artifact_key");

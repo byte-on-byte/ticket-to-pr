@@ -307,7 +307,7 @@ class WorkflowEvent(Base):
     __tablename__ = "workflow_events"
     __table_args__ = (
         Index("workflow_events_tenant_idx", "tenant_id"),
-        Index("workflow_events_run_sequence_idx", "run_id", "sequence"),
+        Index("workflow_events_run_sequence_idx", "run_id", "sequence", unique=True),
     )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
@@ -328,7 +328,7 @@ class WorkflowArtifact(Base):
     __tablename__ = "workflow_artifacts"
     __table_args__ = (
         Index("workflow_artifacts_tenant_idx", "tenant_id"),
-        Index("workflow_artifacts_run_idx", "run_id"),
+        Index("workflow_artifacts_run_artifact_key_idx", "run_id", "artifact_key", unique=True),
     )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)

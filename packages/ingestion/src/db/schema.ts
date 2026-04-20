@@ -433,7 +433,10 @@ export const workflowEvents = pgTable(
   },
   (table) => [
     index("workflow_events_tenant_idx").on(table.tenantId),
-    index("workflow_events_run_sequence_idx").on(table.runId, table.sequence),
+    uniqueIndex("workflow_events_run_sequence_idx").on(
+      table.runId,
+      table.sequence,
+    ),
   ],
 );
 
@@ -466,6 +469,9 @@ export const workflowArtifacts = pgTable(
   },
   (table) => [
     index("workflow_artifacts_tenant_idx").on(table.tenantId),
-    index("workflow_artifacts_run_idx").on(table.runId),
+    uniqueIndex("workflow_artifacts_run_artifact_key_idx").on(
+      table.runId,
+      table.artifactKey,
+    ),
   ],
 );

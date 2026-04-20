@@ -4,7 +4,7 @@
   "title": "RuntimeSpec",
   "description": "Durable runtime configuration resolved for a phase-1 Codex execution",
   "type": "object",
-  "required": ["id", "tenantId", "runtimeFamily", "environmentBackend", "skillBundles", "pluginBundles", "observabilityPolicy"],
+  "required": ["id", "tenantId", "runtimeFamily", "environmentBackend", "model", "runtimeTarget", "skillBundles", "pluginBundles", "mcpServers", "observabilityPolicy"],
   "properties": {
     "id": {
       "type": "string",
@@ -30,6 +30,15 @@
       "enum": ["local", "ssh", "e2b"],
       "description": "Execution environment backend selected for the runtime"
     },
+    "model": {
+      "type": "string",
+      "description": "Resolved model identifier used for the runtime"
+    },
+    "runtimeTarget": {
+      "type": "object",
+      "description": "Resolved runtime target details for the execution backend",
+      "additionalProperties": true
+    },
     "skillBundles": {
       "type": "array",
       "items": { "type": "string" },
@@ -39,6 +48,11 @@
       "type": "array",
       "items": { "type": "string" },
       "description": "Named plugin bundles attached to the runtime"
+    },
+    "mcpServers": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "MCP server identifiers resolved into the runtime"
     },
     "observabilityPolicy": {
       "type": "object",
