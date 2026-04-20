@@ -48,12 +48,15 @@ def test_materialize_runtime_merges_config_and_mounts_bundles(tmp_path: Path):
     )
 
     assert result.workspace_root == workspace_root
+    assert result.run_root == workspace_root / ".ttpr" / spec.id
     assert result.codex_home == workspace_root / ".ttpr" / spec.id / "codex-home"
     assert result.artifacts_dir == workspace_root / ".ttpr" / spec.id / "artifacts"
     assert result.prompt_path == result.artifacts_dir / "prompt.md"
     assert result.config_path == result.codex_home / "config.toml"
     assert result.agents_path == workspace_root / "AGENTS.md"
     assert result.runtime_spec_path == result.artifacts_dir / "runtime-spec.json"
+    assert result.codex_jsonl_path == result.artifacts_dir / "codex-output.jsonl"
+    assert result.codex_stderr_path == result.artifacts_dir / "codex-stderr.log"
 
     config = tomllib.loads(result.config_path.read_text(encoding="utf-8"))
     assert config["model"] == "gpt-5-codex"

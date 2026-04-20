@@ -18,6 +18,7 @@ _BARE_TOML_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 @dataclass(frozen=True)
 class MaterializedRuntime:
     workspace_root: Path
+    run_root: Path
     codex_home: Path
     artifacts_dir: Path
     mounted_skills_dir: Path
@@ -26,6 +27,11 @@ class MaterializedRuntime:
     config_path: Path
     agents_path: Path
     runtime_spec_path: Path
+    codex_jsonl_path: Path
+    codex_stderr_path: Path
+
+    def workspace_relative_path(self, path: Path) -> str:
+        return path.relative_to(self.workspace_root).as_posix()
 
 
 def materialize_runtime(
@@ -65,6 +71,7 @@ def materialize_runtime(
 
     return MaterializedRuntime(
         workspace_root=workspace_root,
+        run_root=run_root,
         codex_home=run_root / "codex-home",
         artifacts_dir=run_root / "artifacts",
         mounted_skills_dir=run_root / "codex-home" / "skills",
@@ -73,6 +80,8 @@ def materialize_runtime(
         config_path=run_root / "codex-home" / "config.toml",
         agents_path=agents_path,
         runtime_spec_path=run_root / "artifacts" / "runtime-spec.json",
+        codex_jsonl_path=run_root / "artifacts" / "codex-output.jsonl",
+        codex_stderr_path=run_root / "artifacts" / "codex-stderr.log",
     )
 
 
@@ -113,6 +122,7 @@ def _materialize_run_root(
 
     return MaterializedRuntime(
         workspace_root=run_root.parent.parent,
+        run_root=run_root,
         codex_home=codex_home,
         artifacts_dir=artifacts_dir,
         mounted_skills_dir=mounted_skills_dir,
@@ -121,6 +131,8 @@ def _materialize_run_root(
         config_path=config_path,
         agents_path=agents_path,
         runtime_spec_path=runtime_spec_path,
+        codex_jsonl_path=artifacts_dir / "codex-output.jsonl",
+        codex_stderr_path=artifacts_dir / "codex-stderr.log",
     )
 
 
