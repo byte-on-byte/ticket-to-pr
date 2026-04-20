@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import time
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 import redis.asyncio as aioredis
 
@@ -64,12 +64,20 @@ def extract_stage_output(stage_name: str, ctx: "PipelineContext") -> dict[str, A
 class ProgressPublisher:
     """Best-effort ticket progress publisher for full lifecycle observability."""
 
-    def __init__(self, ticket_id: str) -> None:
+    def __init__(
+        self,
+        ticket_id: str,
+        *,
+        history_store: Any | None = None,
+        live_subscriber: Callable[[str, Callable[[dict[str, Any]], Awaitable[None]]], Awaitable[None]] | None = None,
+    ) -> None:
         self._ticket_id = ticket_id
         self._channel = f"ticket:progress:{ticket_id}"
         self._list_key = f"ticket:log:{ticket_id}"
         self._seq = 0
         self._redis: aioredis.Redis | None = None
+        self.history_store = history_store
+        self.live_subscriber = live_subscriber
         self._log = logger.bind(ticket_id=ticket_id, component="progress_publisher")
 
         # In-memory summary that can be persisted once per run.
@@ -280,6 +288,48 @@ class ProgressPublisher:
             await self._redis.expire(self._list_key, 21600)  # 6h
         except Exception as exc:
             self._log.debug("ProgressPublisher expire failed", error=str(exc))
+
+    async def load_history(self, ticket_id: str | None = None) -> list[dict[str, Any]]:
+        target_ticket_id = ticket_id or self._ticket_id
+        if self.history_store is not None:
+            return await self.history_store.load(target_ticket_id)
+        if not self._redis:
+            return []
+
+        list_key = f"ticket:log:{target_ticket_id}"
+        try:
+            history = await self._redis.lrange(list_key, 0, -1)
+        except Exception as exc:
+            self._log.debug("ProgressPublisher load_history failed", error=str(exc))
+            return []
+
+        loaded: list[dict[str, Any]] = []
+        for item in history:
+            try:
+                decoded = json.loads(item)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(decoded, dict):
+                loaded.append(decoded)
+        return loaded
+
+    async def subscribe_live(
+        self,
+        ticket_id: str,
+        on_chunk: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        if self.live_subscriber is not None:
+            await self.live_subscriber(ticket_id, on_chunk)
+
+    async def replay_then_subscribe(
+        self,
+        ticket_id: str,
+        on_chunk: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        history = await self.load_history(ticket_id)
+        for chunk in history:
+            await on_chunk(chunk)
+        await self.subscribe_live(ticket_id, on_chunk)
 
     async def close(self) -> None:
         if self._redis:

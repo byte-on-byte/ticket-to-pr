@@ -152,9 +152,11 @@ class SessionManager:
         cost_usd: float | None = None,
         llm_model: str | None = None,
         claude_session_id: str | None = None,
+        codex_thread_id: str | None = None,
+        last_event_sequence: int | None = None,
         mcp_servers_loaded: list[str] | None = None,
     ) -> None:
-        """Store observability metadata on the session."""
+        """Store observability metadata and runtime cursor fields on the session."""
         values: dict = {}
         if token_usage is not None:
             values["token_usage"] = token_usage
@@ -166,6 +168,10 @@ class SessionManager:
             values["llm_model"] = llm_model
         if claude_session_id is not None:
             values["claude_session_id"] = claude_session_id
+        if codex_thread_id is not None:
+            values["codex_thread_id"] = codex_thread_id
+        if last_event_sequence is not None:
+            values["last_event_sequence"] = last_event_sequence
         if mcp_servers_loaded is not None:
             values["mcp_servers_loaded"] = mcp_servers_loaded
 

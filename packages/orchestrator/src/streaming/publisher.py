@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import time
+from typing import Any, Awaitable, Callable
 
 import redis.asyncio as aioredis
 
@@ -19,12 +20,20 @@ class StreamPublisher:
     """Best-effort publisher: Redis errors are logged at debug level and never
     propagate to the caller, so streaming never blocks agent execution."""
 
-    def __init__(self, session_id: str) -> None:
+    def __init__(
+        self,
+        session_id: str,
+        *,
+        history_store: Any | None = None,
+        live_subscriber: Callable[[str, Callable[[dict[str, Any]], Awaitable[None]]], Awaitable[None]] | None = None,
+    ) -> None:
         self._session_id = session_id
         self._channel = f"session:progress:{session_id}"
         self._list_key = f"session:log:{session_id}"
         self._seq = 0
         self._redis: aioredis.Redis | None = None
+        self.history_store = history_store
+        self.live_subscriber = live_subscriber
         self._log = logger.bind(session_id=session_id, component="stream_publisher")
 
     async def connect(self) -> None:
@@ -74,6 +83,48 @@ class StreamPublisher:
             await pipe.execute()
         except Exception as exc:
             self._log.debug("publish_done failed", error=str(exc))
+
+    async def load_history(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        target_session_id = session_id or self._session_id
+        if self.history_store is not None:
+            return await self.history_store.load(target_session_id)
+        if not self._redis:
+            return []
+
+        list_key = f"session:log:{target_session_id}"
+        try:
+            history = await self._redis.lrange(list_key, 0, -1)
+        except Exception as exc:
+            self._log.debug("load_history failed", error=str(exc))
+            return []
+
+        loaded: list[dict[str, Any]] = []
+        for item in history:
+            try:
+                decoded = json.loads(item)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(decoded, dict):
+                loaded.append(decoded)
+        return loaded
+
+    async def subscribe_live(
+        self,
+        session_id: str,
+        on_chunk: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        if self.live_subscriber is not None:
+            await self.live_subscriber(session_id, on_chunk)
+
+    async def replay_then_subscribe(
+        self,
+        session_id: str,
+        on_chunk: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        history = await self.load_history(session_id)
+        for chunk in history:
+            await on_chunk(chunk)
+        await self.subscribe_live(session_id, on_chunk)
 
     async def close(self) -> None:
         if self._redis:
