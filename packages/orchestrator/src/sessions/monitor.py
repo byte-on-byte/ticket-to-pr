@@ -41,18 +41,24 @@ async def timeout_sweep() -> int:
         for agent_session in running_sessions:
             timeout_delta = timedelta(seconds=agent_session.timeout_seconds * 2)
             if agent_session.heartbeat_at and (now - agent_session.heartbeat_at) > timeout_delta:
-                if getattr(agent_session, "last_event_sequence", 0) > 0:
+                session_result = getattr(agent_session, "result", None)
+                is_phase1_runtime = (
+                    isinstance(session_result, dict)
+                    and bool(session_result.get("phase1Runtime"))
+                )
+                if is_phase1_runtime and getattr(agent_session, "last_event_sequence", 0) > 0:
                     timeout_error = (
                         f"Session timed out after durable event {agent_session.last_event_sequence}"
                     )
-                else:
+                elif is_phase1_runtime:
                     timeout_error = "No phase-1 events received before timeout"
+                else:
+                    timeout_error = "Session timed out"
                 await session.execute(
                     update(AgentSession)
                     .where(AgentSession.id == agent_session.id)
                     .values(status="timeout", completed_at=now, error=timeout_error)
                 )
-                session_result = getattr(agent_session, "result", None)
                 if isinstance(session_result, dict) and session_result.get("runId"):
                     await update_agent_run(
                         session,

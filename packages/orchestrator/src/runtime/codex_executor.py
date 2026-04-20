@@ -43,6 +43,7 @@ async def run_codex(
     materialized_runtime: MaterializedRuntime,
     prompt: str,
     api_key: str | None = None,
+    resume_session_id: str | None = None,
     on_event: EventHandler,
 ) -> CodexExecutionResult:
     remote_paths = _build_environment_runtime_paths(
@@ -79,7 +80,10 @@ async def run_codex(
     raw_stderr_parts: list[str] = []
     exit_code: int | None = None
 
-    command = _build_codex_command(remote_paths=remote_paths)
+    command = _build_codex_command(
+        remote_paths=remote_paths,
+        resume_session_id=resume_session_id,
+    )
 
     async for chunk in environment.run_command_streaming(command):
         if chunk.stream == "stderr":
@@ -202,17 +206,32 @@ def _build_remote_agents_content(
     return rewritten
 
 
-def _build_codex_command(*, remote_paths: EnvironmentRuntimePaths) -> str:
+def _build_codex_command(
+    *,
+    remote_paths: EnvironmentRuntimePaths,
+    resume_session_id: str | None = None,
+) -> str:
+    if resume_session_id:
+        codex_invocation = (
+            f"cd {shlex.quote(remote_paths.workspace_root)} && "
+            f"codex exec resume {shlex.quote(resume_session_id)} \"$prompt\""
+        )
+    else:
+        codex_invocation = (
+            'codex exec "$prompt" '
+            f"--cd {shlex.quote(remote_paths.workspace_root)}"
+        )
+
     return (
         f"export CODEX_HOME={shlex.quote(remote_paths.codex_home)} && "
         f"export HOME={shlex.quote(remote_paths.codex_home)} && "
         "status=0; "
         f'prompt="$(cat {shlex.quote(remote_paths.prompt_path)})" || status=$?; '
         'if [ "$status" -eq 0 ]; then '
-        f'codex exec "$prompt" --json '
+        f"{codex_invocation} --json "
         "--dangerously-bypass-approvals-and-sandbox "
         "--skip-git-repo-check "
-        f"--cd {shlex.quote(remote_paths.workspace_root)}; "
+        "; "
         'status=$?; '
         "fi; "
         "printf '{\"type\":\"codex.exit\",\"exit_code\":%s}\\n' \"$status\"; "

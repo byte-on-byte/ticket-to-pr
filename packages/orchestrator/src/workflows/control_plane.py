@@ -172,6 +172,12 @@ async def run_phase1_runtime(
         captured_events += 1
         event_name = getattr(event, "name", "unknown")
         event_payload = dict(getattr(event, "payload", {}) or {})
+        candidate_session_id = (
+            event_payload.get("session_id")
+            or event_payload.get("sessionId")
+        )
+        if candidate_session_id and not codex_thread_id:
+            codex_thread_id = str(candidate_session_id)
         if event_name == "thread.started":
             codex_thread_id = (
                 event_payload.get("thread_id")
@@ -211,6 +217,7 @@ async def run_phase1_runtime(
         materialized_runtime=materialized_runtime,
         prompt=prompt,
         api_key=job_data.get("agentCredentials", {}).get("apiKey") or settings.codex_api_key or None,
+        resume_session_id=job_data.get("resumeSessionId"),
         on_event=_handle_event,
     )
     outcome = await _maybe_await(detect_outcome(environment))

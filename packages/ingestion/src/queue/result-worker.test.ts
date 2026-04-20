@@ -16,16 +16,16 @@ vi.mock("bullmq", () => ({
 
 const { createResultWorker } = await import("./result-worker.js");
 
-function makeDbMock() {
+function makeDbMock(options?: {
+  existingRunStartedAt?: Date | null;
+  existingSessionResult?: Record<string, unknown>;
+}) {
+  const existingRunStartedAt = options?.existingRunStartedAt ?? null;
+  const existingSessionResult = options?.existingSessionResult ?? {};
+
   const ticketUpdate = {
     set: vi.fn().mockReturnThis(),
     where: vi.fn().mockResolvedValue(undefined),
-  };
-
-  const ticketSelect = {
-    from: vi.fn().mockReturnThis(),
-    where: vi.fn().mockReturnThis(),
-    limit: vi.fn().mockResolvedValue([{ source: "gchat" }]),
   };
 
   const runUpdate = {
@@ -51,14 +51,40 @@ function makeDbMock() {
   });
 
   const insert = vi.fn(() => runInsert);
-  const select = vi.fn(() => ticketSelect);
+  const select = vi.fn(() => {
+    const builder: {
+      currentTable?: unknown;
+      from: ReturnType<typeof vi.fn>;
+      where: ReturnType<typeof vi.fn>;
+      limit: ReturnType<typeof vi.fn>;
+    } = {
+      from: vi.fn((table) => {
+        builder.currentTable = table;
+        return builder;
+      }),
+      where: vi.fn(() => builder),
+      limit: vi.fn(() => {
+        if (builder.currentTable === tickets) {
+          return Promise.resolve([{ source: "gchat" }]);
+        }
+        if (builder.currentTable === agentRuns) {
+          return Promise.resolve(
+            existingRunStartedAt ? [{ startedAt: existingRunStartedAt }] : [],
+          );
+        }
+        if (builder.currentTable === agentSessions) {
+          return Promise.resolve([{ result: existingSessionResult }]);
+        }
+        throw new Error("Unexpected select table");
+      }),
+    };
+    return builder;
+  });
 
   return {
     update,
     insert,
     select,
-    ticketUpdate,
-    ticketSelect,
     runUpdate,
     runInsert,
     sessionUpdate,
@@ -71,7 +97,9 @@ beforeEach(() => {
 
 describe("createResultWorker", () => {
   it("updates the existing agent run when result payload already has runId", async () => {
-    const db = makeDbMock();
+    const db = makeDbMock({
+      existingRunStartedAt: new Date("2026-04-20T09:58:00.000Z"),
+    });
     const outputRegistry = {
       dispatch: vi.fn().mockResolvedValue(undefined),
     } as any;
@@ -104,6 +132,16 @@ describe("createResultWorker", () => {
 
     expect(db.insert).not.toHaveBeenCalled();
     expect(db.update).toHaveBeenCalledWith(agentRuns);
+    expect(db.runUpdate.set).toHaveBeenCalledWith(
+      expect.objectContaining({
+        durationSeconds: "120",
+      }),
+    );
+    expect(db.runUpdate.set).toHaveBeenCalledWith(
+      expect.not.objectContaining({
+        startedAt: expect.anything(),
+      }),
+    );
     expect(outputRegistry.dispatch).toHaveBeenCalledWith(
       expect.objectContaining({
         type: "resolved",
@@ -114,7 +152,11 @@ describe("createResultWorker", () => {
   });
 
   it("keeps needs_input on the existing run row when runId is present", async () => {
-    const db = makeDbMock();
+    const db = makeDbMock({
+      existingSessionResult: {
+        keepMe: "still-here",
+      },
+    });
     const outputRegistry = {
       dispatch: vi.fn().mockResolvedValue(undefined),
     } as any;
@@ -131,6 +173,10 @@ describe("createResultWorker", () => {
         status: "needs_input",
         classification: "feature",
         classificationConfidence: 0.72,
+        runtimeProfileId: "66666666-6666-6666-6666-666666666666",
+        runtimeSpecId: "77777777-7777-7777-7777-777777777777",
+        artifactKeys: ["prompt", "runtime-spec", "result"],
+        eventStats: { captured: 5, persisted: 5, lastSequence: 5 },
         targetRepos: ["acme/web-app"],
         branchName: "ticket-to-pr/phase-1-question",
         question: "Which config file should I update?",
@@ -143,7 +189,13 @@ describe("createResultWorker", () => {
     expect(db.update).toHaveBeenCalledWith(agentSessions);
     expect(db.sessionUpdate.set).toHaveBeenCalledWith({
       result: {
+        keepMe: "still-here",
+        phase1Runtime: true,
         runId: "33333333-3333-3333-3333-333333333333",
+        runtimeProfileId: "66666666-6666-6666-6666-666666666666",
+        runtimeSpecId: "77777777-7777-7777-7777-777777777777",
+        artifactKeys: ["prompt", "runtime-spec", "result"],
+        eventStats: { captured: 5, persisted: 5, lastSequence: 5 },
         targetRepos: ["acme/web-app"],
         branchName: "ticket-to-pr/phase-1-question",
       },
@@ -155,5 +207,45 @@ describe("createResultWorker", () => {
         sessionId: "44444444-4444-4444-4444-444444444444",
       }),
     );
+  });
+
+  it("preserves repo-selection resume state when needs_input has no runId", async () => {
+    const db = makeDbMock({
+      existingSessionResult: {
+        originalTicket: { id: "ticket-1" },
+        tenantId: "tenant-1",
+        followUpContext: { branchName: "prev-branch" },
+      },
+    });
+    const outputRegistry = {
+      dispatch: vi.fn().mockResolvedValue(undefined),
+    } as any;
+
+    createResultWorker({ REDIS_HOST: "127.0.0.1", REDIS_PORT: 6379 } as any, db as any, outputRegistry);
+
+    await workerState.handler?.({
+      id: "job-3",
+      data: {
+        sessionId: "44444444-4444-4444-4444-444444444444",
+        ticketId: "55555555-5555-5555-5555-555555555555",
+        tenantId: "tenant-1",
+        status: "needs_input",
+        classification: "unknown",
+        classificationConfidence: 0.4,
+        targetRepos: ["acme/web-app"],
+        branchName: "ticket-to-pr/repo-selection",
+        question: "Which repo should I update?",
+      },
+    });
+
+    expect(db.sessionUpdate.set).toHaveBeenCalledWith({
+      result: {
+        originalTicket: { id: "ticket-1" },
+        tenantId: "tenant-1",
+        followUpContext: { branchName: "prev-branch" },
+        targetRepos: ["acme/web-app"],
+        branchName: "ticket-to-pr/repo-selection",
+      },
+    });
   });
 });

@@ -331,12 +331,10 @@ async def process_agent_execute(job, token):
                 await update_agent_run(
                     db_session,
                     run_id=data["runId"],
-                    status=result_payload["status"],
-                    runtime_spec_id=result_payload.get("runtimeSpecId"),
-                    error_message=result_payload.get("failureReason"),
-                    branch_name=result_payload.get("branchName"),
-                    completed_at=datetime.now(timezone.utc),
-                    duration_seconds=result_payload.get("durationSeconds"),
+                    **_build_agent_run_update_kwargs(
+                        result_payload,
+                        completed_at=datetime.now(timezone.utc),
+                    ),
                 )
                 await db_session.commit()
 
@@ -565,6 +563,7 @@ async def process_agent_resume(job, token):
                         "runId": run_id,
                         "lastEventSequence": agent_session.last_event_sequence,
                         "resumeCount": agent_session.resume_count + 1,
+                        "resumeSessionId": claude_session_id,
                         "prompt": resume_prompt,
                     },
                     environment=environment,
@@ -696,12 +695,10 @@ async def process_agent_resume(job, token):
                 await update_agent_run(
                     db_session,
                     run_id=result_payload["runId"],
-                    status=result_payload["status"],
-                    runtime_spec_id=result_payload.get("runtimeSpecId"),
-                    error_message=result_payload.get("failureReason"),
-                    branch_name=result_payload.get("branchName"),
-                    completed_at=datetime.now(timezone.utc),
-                    duration_seconds=result_payload.get("durationSeconds"),
+                    **_build_agent_run_update_kwargs(
+                        result_payload,
+                        completed_at=datetime.now(timezone.utc),
+                    ),
                 )
                 await db_session.commit()
 
@@ -994,6 +991,23 @@ def _build_resume_state(result_payload: dict) -> dict:
         "targetRepos": result_payload.get("targetRepos") or [],
         "branchName": result_payload.get("branchName") or "",
     }
+
+
+def _build_agent_run_update_kwargs(
+    result_payload: dict,
+    *,
+    completed_at: datetime,
+) -> dict:
+    values = {
+        "status": result_payload["status"],
+        "runtime_spec_id": result_payload.get("runtimeSpecId"),
+        "error_message": result_payload.get("failureReason"),
+        "branch_name": result_payload.get("branchName"),
+    }
+    if result_payload["status"] != "needs_input":
+        values["completed_at"] = completed_at
+        values["duration_seconds"] = result_payload.get("durationSeconds")
+    return values
 
 
 def _resolve_phase1_resume_run_id(data: dict, agent_session) -> str | None:

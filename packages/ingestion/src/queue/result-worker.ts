@@ -69,6 +69,29 @@ export function createResultWorker(
 
         // Store target repos as comma-separated string
         const targetRepoStr = (data.targetRepos as string[] | undefined)?.join(",");
+        const payloadStartedAt = data.startedAt
+          ? new Date(data.startedAt)
+          : (data.started_at ? new Date(data.started_at) : null);
+        const payloadCompletedAt = data.completedAt ? new Date(data.completedAt) : new Date();
+        let existingRunStartedAt: Date | null = null;
+
+        if (data.runId) {
+          try {
+            const [existingRun] = await db
+              .select({ startedAt: agentRuns.startedAt })
+              .from(agentRuns)
+              .where(eq(agentRuns.id, data.runId))
+              .limit(1);
+            existingRunStartedAt = existingRun?.startedAt ?? null;
+          } catch (runLookupErr) {
+            log.warn({ error: runLookupErr }, "Failed to load existing agent_run lifecycle");
+          }
+        }
+
+        const effectiveDurationSeconds =
+          data.status !== "needs_input" && existingRunStartedAt
+            ? Math.max(0, (payloadCompletedAt.getTime() - existingRunStartedAt.getTime()) / 1000)
+            : data.durationSeconds;
 
         const agentRunValues = {
           tenantId: data.tenantId,
@@ -80,16 +103,18 @@ export function createResultWorker(
           filesChanged: allFilePaths,
           tokenUsage: data.tokenUsage,
           costUsd: data.costUsd?.toString(),
-          durationSeconds: data.durationSeconds?.toString(),
+          durationSeconds: effectiveDurationSeconds?.toString(),
           errorMessage: data.failureReason,
           prUrl: data.prUrl,
           prNumber: data.prNumbers ? Object.values(data.prNumbers as Record<string, number>)[0] : undefined,
           stagesCompleted: (data.stagesCompleted ?? data.stages_completed ?? []) as string[],
           failedStage: (data.failedStage ?? data.failed_stage ?? null) as string | undefined,
-          startedAt: data.startedAt ? new Date(data.startedAt) : (data.started_at ? new Date(data.started_at) : null),
+          ...(data.runId
+            ? {}
+            : { startedAt: payloadStartedAt }),
           ...(data.status !== "needs_input"
             ? {
-                completedAt: data.completedAt ? new Date(data.completedAt) : new Date(),
+                completedAt: payloadCompletedAt,
               }
             : {}),
         };
@@ -174,14 +199,44 @@ export function createResultWorker(
           // reconstruct the full agent.resume payload when the user replies
           if (data.sessionId) {
             try {
+              const [existingSession] = await db
+                .select({ result: agentSessions.result })
+                .from(agentSessions)
+                .where(eq(agentSessions.id, data.sessionId))
+                .limit(1);
+              const existingResult =
+                existingSession?.result &&
+                typeof existingSession.result === "object" &&
+                !Array.isArray(existingSession.result)
+                  ? existingSession.result
+                  : {};
+              const sessionResult = {
+                ...existingResult,
+                ...(data.runId
+                  ? {
+                      phase1Runtime: true,
+                      runId: data.runId,
+                    }
+                  : {}),
+                ...(data.runtimeProfileId
+                  ? { runtimeProfileId: data.runtimeProfileId }
+                  : {}),
+                ...(data.runtimeSpecId
+                  ? { runtimeSpecId: data.runtimeSpecId }
+                  : {}),
+                ...(data.artifactKeys
+                  ? { artifactKeys: data.artifactKeys }
+                  : {}),
+                ...(data.eventStats
+                  ? { eventStats: data.eventStats }
+                  : {}),
+                targetRepos: data.targetRepos ?? [],
+                branchName: data.branchName ?? "",
+              };
               await db
                 .update(agentSessions)
                 .set({
-                  result: {
-                    ...(data.runId ? { runId: data.runId } : {}),
-                    targetRepos: data.targetRepos ?? [],
-                    branchName: data.branchName ?? "",
-                  },
+                  result: sessionResult,
                 })
                 .where(eq(agentSessions.id, data.sessionId));
             } catch (sessionErr) {

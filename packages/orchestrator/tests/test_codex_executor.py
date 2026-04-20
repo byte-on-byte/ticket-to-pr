@@ -124,8 +124,7 @@ async def test_run_codex_stages_runtime_streams_events_and_captures_artifacts(tm
     assert "--dangerously-bypass-approvals-and-sandbox" in result.command
     assert "--skip-git-repo-check" in result.command
     assert 'prompt="$(cat /remote/workspace/.ttpr/runtime-123/artifacts/prompt.md)"' in result.command
-    assert 'codex exec "$prompt" --json' in result.command
-    assert "--cd /remote/workspace" in result.command
+    assert 'codex exec "$prompt" --cd /remote/workspace --json' in result.command
     assert prompt not in result.command
     assert environment.commands == [result.command]
     assert result.remote_workspace_root == "/remote/workspace"
@@ -162,6 +161,27 @@ async def test_run_codex_reports_nonzero_exit_code_from_synthetic_completion_eve
         '{"type":"turn.started","turn_id":"turn_9"}\n'
         '{"type":"codex.exit","exit_code":23}\n'
     )
+
+
+@pytest.mark.asyncio
+async def test_run_codex_uses_exec_resume_when_resume_session_id_is_provided(tmp_path: Path):
+    materialized_runtime = _build_materialized_runtime(tmp_path)
+    environment = FakeStreamingEnvironment(
+        working_dir="/remote/workspace",
+        chunks=[StreamChunk(text='{"type":"codex.exit","exit_code":0}\n', stream="stdout")],
+    )
+
+    result = await run_codex(
+        environment=environment,
+        materialized_runtime=materialized_runtime,
+        prompt="Continue after user input",
+        resume_session_id="sess-123",
+        on_event=lambda _event: None,
+    )
+
+    assert 'cd /remote/workspace && codex exec resume sess-123 "$prompt" --json' in result.command
+    assert "--cd /remote/workspace" not in result.command
+    assert result.succeeded is True
 
 
 @pytest.mark.asyncio

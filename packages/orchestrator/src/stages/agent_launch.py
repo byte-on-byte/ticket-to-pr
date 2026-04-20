@@ -245,11 +245,7 @@ class AgentLaunchStage(PipelineStage):
                 from src.sessions.manager import SessionManager
                 session_mgr = SessionManager()
                 async with async_session_factory() as db_session:
-                    await session_mgr.update_status(
-                        db_session, ctx.session_id, "setup",
-                        agent_backend=backend_id,
-                        llm_model=credentials.get("model", ""),
-                    )
+                    phase1_result = None
                     if (
                         settings.enable_phase1_runtime_v2
                         and backend_id == "codex"
@@ -262,6 +258,18 @@ class AgentLaunchStage(PipelineStage):
                             session_id=ctx.session_id,
                             target_repos=ctx.target_repos,
                         )
+                        phase1_result = {
+                            "phase1Runtime": True,
+                            "runId": ctx.run_id,
+                            "targetRepos": ctx.target_repos,
+                            "branchName": ctx.branch_name,
+                        }
+                    await session_mgr.update_status(
+                        db_session, ctx.session_id, "setup",
+                        agent_backend=backend_id,
+                        llm_model=credentials.get("model", ""),
+                        **({"result": phase1_result} if phase1_result is not None else {}),
+                    )
                     await db_session.commit()
             except Exception as e:
                 log.warning("Failed to update session agent_backend", error=str(e))
