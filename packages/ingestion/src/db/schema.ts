@@ -328,12 +328,9 @@ export const runtimeSpecs = pgTable(
     runtimeProfileId: uuid("runtime_profile_id").references(
       () => tenantRuntimeProfiles.id,
     ),
-    content: jsonb("content").notNull().default({}),
+    content: jsonb("content").notNull(),
     contentSha256: varchar("content_sha256", { length: 64 }).notNull(),
     createdAt: timestamp("created_at", { withTimezone: true })
-      .notNull()
-      .defaultNow(),
-    updatedAt: timestamp("updated_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
   },
@@ -459,7 +456,7 @@ export const workflowArtifacts = pgTable(
     storageBackend: varchar("storage_backend", { length: 50 })
       .notNull()
       .default("database"),
-    path: varchar("path", { length: 1000 }),
+    path: varchar("path", { length: 1000 }).notNull(),
     contentType: varchar("content_type", { length: 100 }),
     sizeBytes: bigint("size_bytes", { mode: "number" }),
     metadata: jsonb("metadata").notNull().default({}),

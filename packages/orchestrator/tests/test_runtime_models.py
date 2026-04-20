@@ -12,3 +12,8 @@ def test_runtime_models_expose_phase1_runtime_fields():
     assert hasattr(RuntimeSpec, "content")
     assert hasattr(RuntimeSpec, "content_sha256")
     assert hasattr(WorkflowArtifact, "path")
+    assert RuntimeSpec.__table__.c.content.nullable is False
+    assert RuntimeSpec.__table__.c.content.default is None
+    assert RuntimeSpec.__table__.c.content_sha256.nullable is False
+    assert "updated_at" not in RuntimeSpec.__table__.c
+    assert WorkflowArtifact.__table__.c.path.nullable is False

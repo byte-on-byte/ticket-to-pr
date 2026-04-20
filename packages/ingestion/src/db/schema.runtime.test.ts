@@ -23,8 +23,14 @@ describe("phase-1 runtime schema", () => {
     expect(tenantRuntimeProfiles.description.name).toBe("description");
     expect(tenantRuntimeProfiles.isDefault.name).toBe("is_default");
     expect(runtimeSpecs.content.name).toBe("content");
+    expect(runtimeSpecs.content.notNull).toBe(true);
+    expect(runtimeSpecs.content.default).toBeUndefined();
     expect(runtimeSpecs.contentSha256.name).toBe("content_sha256");
+    expect(runtimeSpecs.contentSha256.notNull).toBe(true);
+    expect(runtimeSpecs.updatedAt).toBeUndefined();
     expect(workflowArtifacts.path.name).toBe("path");
+    expect(workflowArtifacts.path.notNull).toBe(true);
+    expect(workflowArtifacts.path.default).toBeUndefined();
   });
 
   it("publishes the phase-1 runtime request and artifact contract fields", () => {
@@ -39,10 +45,11 @@ describe("phase-1 runtime schema", () => {
         new URL("../../../shared/schemas/workflow-artifact.json", import.meta.url),
         "utf8",
       ),
-    ) as { properties: Record<string, unknown> };
+    ) as { properties: Record<string, unknown>; required: string[] };
 
     expect(agentExecute.properties.observabilityPolicy).toBeDefined();
     expect(agentExecute.properties.pluginBundleRefs).toBeDefined();
     expect(workflowArtifact.properties.path).toBeDefined();
+    expect(workflowArtifact.required).toContain("path");
   });
 });

@@ -275,10 +275,9 @@ class RuntimeSpec(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
     tenant_id = Column(String(255), ForeignKey("tenants.tenant_id"), nullable=False)
     runtime_profile_id = Column(UUID(as_uuid=True), ForeignKey("tenant_runtime_profiles.id"), nullable=True)
-    content = Column(JSONB, nullable=False, default=dict)
+    content = Column(JSONB, nullable=False)
     content_sha256 = Column(String(64), nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
-    updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class AgentMemory(Base):
@@ -340,7 +339,7 @@ class WorkflowArtifact(Base):
     artifact_key = Column(String(255), nullable=False)
     artifact_type = Column(String(100), nullable=False)
     storage_backend = Column(String(50), nullable=False, default="database")
-    path = Column(String(1000), nullable=True)
+    path = Column(String(1000), nullable=False)
     content_type = Column(String(100), nullable=True)
     size_bytes = Column(BigInteger, nullable=True)
     artifact_metadata = Column("metadata", JSONB, nullable=False, default=dict)

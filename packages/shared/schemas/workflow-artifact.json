@@ -4,7 +4,7 @@
   "title": "WorkflowArtifact",
   "description": "Durable metadata contract for workflow artifacts produced during agent execution",
   "type": "object",
-  "required": ["id", "tenantId", "runId", "sessionId", "artifactKey", "artifactType", "storageBackend", "metadata", "createdAt"],
+  "required": ["id", "tenantId", "runId", "sessionId", "artifactKey", "artifactType", "storageBackend", "path", "metadata", "createdAt"],
   "properties": {
     "id": {
       "type": "string",

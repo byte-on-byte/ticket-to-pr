@@ -17,10 +17,9 @@ CREATE TABLE "runtime_specs" (
 	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
 	"tenant_id" varchar(255) NOT NULL,
 	"runtime_profile_id" uuid,
-	"content" jsonb DEFAULT '{}'::jsonb NOT NULL,
+	"content" jsonb NOT NULL,
 	"content_sha256" varchar(64) NOT NULL,
-	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
-	"updated_at" timestamp with time zone DEFAULT now() NOT NULL
+	"created_at" timestamp with time zone DEFAULT now() NOT NULL
 );--> statement-breakpoint
 CREATE TABLE "workflow_events" (
 	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
@@ -45,7 +44,7 @@ CREATE TABLE "workflow_artifacts" (
 	"artifact_key" varchar(255) NOT NULL,
 	"artifact_type" varchar(100) NOT NULL,
 	"storage_backend" varchar(50) DEFAULT 'database' NOT NULL,
-	"path" varchar(1000),
+	"path" varchar(1000) NOT NULL,
 	"content_type" varchar(100),
 	"size_bytes" bigint,
 	"metadata" jsonb DEFAULT '{}'::jsonb NOT NULL,
