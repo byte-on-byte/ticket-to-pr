@@ -454,7 +454,7 @@ export function registerAdminRoutes(
 
   // GET /api/admin/runtime/catalog — list runtime bundles available to the admin UI
   app.get("/api/admin/runtime/catalog", async () => {
-    return getRuntimeCatalog();
+    return getRuntimeCatalog(config);
   });
 
   // GET /api/admin/runtime/profiles — list runtime profiles for tenant

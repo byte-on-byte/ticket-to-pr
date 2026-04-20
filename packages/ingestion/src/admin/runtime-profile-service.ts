@@ -1,6 +1,10 @@
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { resolve } from "node:path";
+
 import { and, asc, eq } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 
+import type { Config } from "../config.js";
 import { tenantRuntimeProfiles } from "../db/schema.js";
 
 export type RuntimeFamily = "codex";
@@ -25,16 +29,6 @@ export type RuntimeCatalogEntry = {
   slug: string;
   name: string;
 };
-
-const AVAILABLE_SKILL_BUNDLES: RuntimeCatalogEntry[] = [
-  { slug: "using-superpowers", name: "Using Superpowers" },
-  { slug: "karpathy-guidelines", name: "Karpathy Guidelines" },
-];
-
-const AVAILABLE_PLUGIN_BUNDLES: RuntimeCatalogEntry[] = [
-  { slug: "github", name: "GitHub" },
-  { slug: "playwright", name: "Playwright" },
-];
 
 export function createRuntimeProfileInput(args: CreateRuntimeProfileArgs) {
   return {
@@ -70,19 +64,15 @@ export async function listProfiles(
   }));
 }
 
-export function listAvailableSkills(): RuntimeCatalogEntry[] {
-  return [...AVAILABLE_SKILL_BUNDLES];
-}
+export function getRuntimeCatalog(
+  config: Pick<Config, "CODEX_HOME_TEMPLATE">,
+) {
+  const codexHome = resolveCodexHome(config.CODEX_HOME_TEMPLATE);
 
-export function listAvailablePlugins(): RuntimeCatalogEntry[] {
-  return [...AVAILABLE_PLUGIN_BUNDLES];
-}
-
-export function getRuntimeCatalog() {
   return {
     runtimeFamily: "codex" as const,
-    skills: listAvailableSkills(),
-    plugins: listAvailablePlugins(),
+    skills: discoverSkillBundles(codexHome),
+    plugins: discoverPluginBundles(codexHome),
   };
 }
 
@@ -115,4 +105,77 @@ function normalizeBundleList(values?: string[]): string[] {
   }
 
   return values.map((value) => value.trim()).filter(Boolean);
+}
+
+function resolveCodexHome(codexHomeTemplate: string): string | null {
+  const template = codexHomeTemplate.trim();
+  if (!template) {
+    return null;
+  }
+
+  return resolve(template);
+}
+
+function discoverSkillBundles(codexHome: string | null): RuntimeCatalogEntry[] {
+  return discoverBundles(codexHome, "skills", isValidSkillBundle);
+}
+
+function discoverPluginBundles(codexHome: string | null): RuntimeCatalogEntry[] {
+  return discoverBundles(codexHome, "plugins", isValidPluginBundle);
+}
+
+function discoverBundles(
+  codexHome: string | null,
+  childDir: string,
+  isValidBundle: (bundlePath: string) => boolean,
+): RuntimeCatalogEntry[] {
+  if (!codexHome) {
+    return [];
+  }
+
+  const root = resolve(codexHome, childDir);
+  if (!existsSync(root) || !statSync(root).isDirectory()) {
+    return [];
+  }
+
+  return readdirSync(root, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .filter((entry) => isValidBundle(resolve(root, entry.name)))
+    .sort((left, right) => left.name.localeCompare(right.name))
+    .map((entry) => ({
+      slug: entry.name,
+      name: entry.name,
+    }));
+}
+
+function isValidSkillBundle(bundlePath: string): boolean {
+  const skillFile = resolve(bundlePath, "SKILL.md");
+  if (!existsSync(skillFile)) {
+    return false;
+  }
+
+  const content = readFileSync(skillFile, "utf8");
+  return content.includes("name:") && content.includes("description:");
+}
+
+function isValidPluginBundle(bundlePath: string): boolean {
+  for (const markerName of ["plugin.json", "package.json"]) {
+    const markerFile = resolve(bundlePath, markerName);
+    if (!existsSync(markerFile)) {
+      continue;
+    }
+
+    try {
+      const payload = JSON.parse(readFileSync(markerFile, "utf8")) as {
+        name?: string;
+      };
+      if (payload.name) {
+        return true;
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  return false;
 }

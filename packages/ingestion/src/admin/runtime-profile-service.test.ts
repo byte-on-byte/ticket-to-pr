@@ -1,3 +1,7 @@
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -27,11 +31,27 @@ describe("createRuntimeProfileInput", () => {
 });
 
 describe("getRuntimeCatalog", () => {
-  it("returns the codex runtime family alongside bundle catalogs", () => {
-    expect(getRuntimeCatalog()).toMatchObject({
+  it("discovers runtime bundles from the configured codex home", () => {
+    const codexHome = mkdtempSync(join(tmpdir(), "codex-home-"));
+    const skillDir = join(codexHome, "skills", "using-superpowers");
+    const invalidSkillDir = join(codexHome, "skills", "notes");
+    const pluginDir = join(codexHome, "plugins", "github");
+    mkdirSync(skillDir, { recursive: true });
+    mkdirSync(invalidSkillDir, { recursive: true });
+    mkdirSync(pluginDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      "---\nname: using-superpowers\ndescription: Required skill\n---\n",
+      "utf8",
+    );
+    writeFileSync(join(pluginDir, "plugin.json"), '{"name":"github"}', "utf8");
+
+    expect(
+      getRuntimeCatalog({ CODEX_HOME_TEMPLATE: codexHome } as any),
+    ).toEqual({
       runtimeFamily: "codex",
-      skills: expect.any(Array),
-      plugins: expect.any(Array),
+      skills: [{ slug: "using-superpowers", name: "using-superpowers" }],
+      plugins: [{ slug: "github", name: "github" }],
     });
   });
 });

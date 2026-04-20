@@ -26,9 +26,11 @@ def resolve_runtime_spec(
     return RuntimeSpec(
         id=str(uuid4()),
         tenant_id=tenant_id,
+        runtime_profile_id=profile.get("runtimeProfileId") or profile.get("id"),
         runtime_family="codex",
         environment_backend=environment["backend"],
         model=profile.get("model", DEFAULT_MODEL),
+        runtime_target=deepcopy(environment.get("config", {})),
         skill_bundles=[
             catalog.resolve_skill_bundle(slug)
             for slug in skill_bundle_slugs
@@ -37,6 +39,7 @@ def resolve_runtime_spec(
             catalog.resolve_plugin_bundle(slug)
             for slug in plugin_bundle_slugs
         ],
+        mcp_servers=list(plugin_bundle_slugs),
         observability_policy=deepcopy(
             profile.get("observabilityPolicy", DEFAULT_OBSERVABILITY_POLICY)
         ),
