@@ -64,15 +64,27 @@ export async function listProfiles(
   }));
 }
 
+export function listAvailableSkills(
+  config: Pick<Config, "CODEX_HOME_TEMPLATE">,
+): RuntimeCatalogEntry[] {
+  const codexHome = resolveCodexHome(config.CODEX_HOME_TEMPLATE);
+  return discoverSkillBundles(codexHome);
+}
+
+export function listAvailablePlugins(
+  config: Pick<Config, "CODEX_HOME_TEMPLATE">,
+): RuntimeCatalogEntry[] {
+  const codexHome = resolveCodexHome(config.CODEX_HOME_TEMPLATE);
+  return discoverPluginBundles(codexHome);
+}
+
 export function getRuntimeCatalog(
   config: Pick<Config, "CODEX_HOME_TEMPLATE">,
 ) {
-  const codexHome = resolveCodexHome(config.CODEX_HOME_TEMPLATE);
-
   return {
     runtimeFamily: "codex" as const,
-    skills: discoverSkillBundles(codexHome),
-    plugins: discoverPluginBundles(codexHome),
+    skills: listAvailableSkills(config),
+    plugins: listAvailablePlugins(config),
   };
 }
 
@@ -104,7 +116,7 @@ function normalizeBundleList(values?: string[]): string[] {
     return [];
   }
 
-  return values.map((value) => value.trim()).filter(Boolean);
+  return [...new Set(values.map((value) => value.trim()).filter(Boolean))];
 }
 
 function resolveCodexHome(codexHomeTemplate: string): string | null {

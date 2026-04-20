@@ -39,7 +39,7 @@ def resolve_runtime_spec(
             catalog.resolve_plugin_bundle(slug)
             for slug in plugin_bundle_slugs
         ],
-        mcp_servers=list(plugin_bundle_slugs),
+        mcp_servers=list(profile.get("mcpServers", [])),
         observability_policy=deepcopy(
             profile.get("observabilityPolicy", DEFAULT_OBSERVABILITY_POLICY)
         ),

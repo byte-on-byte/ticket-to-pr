@@ -9,7 +9,8 @@ import type { IntegrationId } from "../integrations/types.js";
 import { tenants, environmentConfigs, agentSessions, tickets, agentRuns, repoProfiles } from "../db/schema.js";
 import { logger } from "../shared/logger.js";
 import {
-  getRuntimeCatalog,
+  listAvailablePlugins,
+  listAvailableSkills,
   listProfiles,
 } from "./runtime-profile-service.js";
 
@@ -454,7 +455,11 @@ export function registerAdminRoutes(
 
   // GET /api/admin/runtime/catalog — list runtime bundles available to the admin UI
   app.get("/api/admin/runtime/catalog", async () => {
-    return getRuntimeCatalog(config);
+    return {
+      runtimeFamily: "codex",
+      skills: listAvailableSkills(config),
+      plugins: listAvailablePlugins(config),
+    };
   });
 
   // GET /api/admin/runtime/profiles — list runtime profiles for tenant
