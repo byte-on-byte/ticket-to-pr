@@ -298,19 +298,9 @@ export const tenantRuntimeProfiles = pgTable(
       .notNull()
       .references(() => tenants.tenantId),
     profileKey: varchar("profile_key", { length: 100 }).notNull(),
-    runtimeFamily: varchar("runtime_family", { length: 50 })
-      .notNull()
-      .default("codex"),
-    environmentBackend: varchar("environment_backend", { length: 50 }).notNull(),
-    skillBundles: text("skill_bundles")
-      .array()
-      .notNull()
-      .default([]),
-    pluginBundles: text("plugin_bundles")
-      .array()
-      .notNull()
-      .default([]),
-    observabilityPolicy: jsonb("observability_policy").notNull().default({}),
+    description: text("description"),
+    isDefault: boolean("is_default").notNull().default(false),
+    content: jsonb("content").notNull().default({}),
     isActive: boolean("is_active").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
@@ -338,19 +328,8 @@ export const runtimeSpecs = pgTable(
     runtimeProfileId: uuid("runtime_profile_id").references(
       () => tenantRuntimeProfiles.id,
     ),
-    runtimeFamily: varchar("runtime_family", { length: 50 })
-      .notNull()
-      .default("codex"),
-    environmentBackend: varchar("environment_backend", { length: 50 }).notNull(),
-    skillBundles: text("skill_bundles")
-      .array()
-      .notNull()
-      .default([]),
-    pluginBundles: text("plugin_bundles")
-      .array()
-      .notNull()
-      .default([]),
-    observabilityPolicy: jsonb("observability_policy").notNull().default({}),
+    content: jsonb("content").notNull().default({}),
+    contentSha256: varchar("content_sha256", { length: 64 }).notNull(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -480,6 +459,7 @@ export const workflowArtifacts = pgTable(
     storageBackend: varchar("storage_backend", { length: 50 })
       .notNull()
       .default("database"),
+    path: varchar("path", { length: 1000 }),
     contentType: varchar("content_type", { length: 100 }),
     sizeBytes: bigint("size_bytes", { mode: "number" }),
     metadata: jsonb("metadata").notNull().default({}),

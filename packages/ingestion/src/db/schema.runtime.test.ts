@@ -1,6 +1,14 @@
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
-import { agentRuns, agentSessions } from "./schema";
+import {
+  agentRuns,
+  agentSessions,
+  runtimeSpecs,
+  tenantRuntimeProfiles,
+  workflowArtifacts,
+} from "./schema";
 
 describe("phase-1 runtime schema", () => {
   it("exposes runtime linkage columns with durable names", () => {
@@ -8,5 +16,33 @@ describe("phase-1 runtime schema", () => {
     expect(agentRuns.sessionId.name).toBe("session_id");
     expect(agentSessions.codexThreadId.name).toBe("codex_thread_id");
     expect(agentSessions.lastEventSequence.name).toBe("last_event_sequence");
+  });
+
+  it("stores runtime profiles and specs as content snapshots", () => {
+    expect(tenantRuntimeProfiles.content.name).toBe("content");
+    expect(tenantRuntimeProfiles.description.name).toBe("description");
+    expect(tenantRuntimeProfiles.isDefault.name).toBe("is_default");
+    expect(runtimeSpecs.content.name).toBe("content");
+    expect(runtimeSpecs.contentSha256.name).toBe("content_sha256");
+    expect(workflowArtifacts.path.name).toBe("path");
+  });
+
+  it("publishes the phase-1 runtime request and artifact contract fields", () => {
+    const agentExecute = JSON.parse(
+      readFileSync(
+        new URL("../../../shared/schemas/agent-execute.json", import.meta.url),
+        "utf8",
+      ),
+    ) as { properties: Record<string, unknown> };
+    const workflowArtifact = JSON.parse(
+      readFileSync(
+        new URL("../../../shared/schemas/workflow-artifact.json", import.meta.url),
+        "utf8",
+      ),
+    ) as { properties: Record<string, unknown> };
+
+    expect(agentExecute.properties.observabilityPolicy).toBeDefined();
+    expect(agentExecute.properties.pluginBundleRefs).toBeDefined();
+    expect(workflowArtifact.properties.path).toBeDefined();
   });
 });

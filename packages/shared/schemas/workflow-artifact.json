@@ -43,6 +43,10 @@
       "enum": ["database", "blob", "filesystem"],
       "description": "Storage backend used for the artifact payload"
     },
+    "path": {
+      "type": "string",
+      "description": "Durable locator showing where the artifact payload lives"
+    },
     "contentType": {
       "type": "string",
       "description": "Media type for the stored artifact payload"

@@ -68,6 +68,16 @@
       "format": "uuid",
       "description": "Resolved runtime spec ID for the execution"
     },
+    "pluginBundleRefs": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Plugin bundle references resolved into the phase-1 runtime request"
+    },
+    "observabilityPolicy": {
+      "type": "object",
+      "description": "Resolved observability policy carried with the phase-1 runtime request",
+      "additionalProperties": true
+    },
     "codexThreadId": {
       "type": "string",
       "description": "Codex thread identifier for durable resume/event journal flows"
