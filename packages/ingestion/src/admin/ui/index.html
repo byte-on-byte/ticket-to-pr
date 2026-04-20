@@ -616,7 +616,7 @@
       <div x-show="!loading && activeTab === 'agents'" class="tab-content">
         <div class="integration-grid">
           <template x-for="integration in codingAgentIntegrations" :key="integration.id">
-            <div class="integration-card">
+            <div class="integration-card" :data-testid="integration.id === 'codex' ? 'agent-card-codex' : null">
               <div class="card-header">
                 <div class="card-icon" :style="iconBgForIntegration(integration.id)" x-html="iconForIntegration(integration.id)"></div>
                 <div>
@@ -841,6 +841,111 @@
             </div>
           </template>
         </div>
+
+        <template x-if="phase1RuntimeV2">
+          <div class="runtime-profiles-panel" data-testid="runtime-profiles-panel" style="margin-top: 1.5rem;">
+            <div class="card-header" style="margin-bottom: 1rem;">
+              <div>
+                <div class="card-title">Runtime Profiles</div>
+                <div class="card-description">Catalog and tenant profiles for the Codex runtime.</div>
+              </div>
+              <div style="display: flex; gap: 0.5rem; align-items: center;">
+                <span class="stat-pill" x-text="runtimeCatalog.skills.length + ' skills'"></span>
+                <span class="stat-pill stat-pill-muted" x-text="runtimeCatalog.plugins.length + ' plugins'"></span>
+              </div>
+            </div>
+
+            <div class="integration-grid" style="margin-bottom: 1rem;">
+              <div class="integration-card">
+                <div class="card-title" style="margin-bottom: 0.5rem;">Available Skills</div>
+                <div style="display: flex; flex-wrap: wrap; gap: 0.5rem;">
+                  <template x-for="skill in runtimeCatalog.skills" :key="skill.slug">
+                    <span class="stat-pill" x-text="skill.name"></span>
+                  </template>
+                </div>
+              </div>
+              <div class="integration-card">
+                <div class="card-title" style="margin-bottom: 0.5rem;">Available Plugins</div>
+                <div style="display: flex; flex-wrap: wrap; gap: 0.5rem;">
+                  <template x-for="plugin in runtimeCatalog.plugins" :key="plugin.slug">
+                    <span class="stat-pill" x-text="plugin.name"></span>
+                  </template>
+                </div>
+              </div>
+            </div>
+
+            <div style="display: grid; gap: 0.75rem; margin-bottom: 1rem;">
+              <template x-for="profile in runtimeProfiles" :key="profile.id">
+                <div class="integration-card" :data-testid="profile.profileKey === 'default' ? 'runtime-profile-row-default' : null" @click="selectRuntimeProfile(profile)" style="cursor: pointer;">
+                  <div class="card-header">
+                    <div>
+                      <div class="card-title">
+                        <span x-text="profile.profileKey"></span>
+                        <span class="badge-active" x-show="profile.isDefault">Default</span>
+                      </div>
+                      <div class="card-description" x-text="profile.description || 'No description'"></div>
+                    </div>
+                    <button class="btn btn-secondary btn-sm" @click.stop="selectRuntimeProfile(profile)">Edit</button>
+                  </div>
+                  <template x-if="profile.content">
+                    <div class="card-description" style="margin-top: 0.5rem;">
+                      <span x-text="profile.content.model || 'No model'"></span>
+                      <template x-if="(profile.content.skillBundles || []).length">
+                        <span x-text="' · Skills: ' + profile.content.skillBundles.join(', ')"></span>
+                      </template>
+                      <template x-if="(profile.content.pluginBundles || []).length">
+                        <span x-text="' · Plugins: ' + profile.content.pluginBundles.join(', ')"></span>
+                      </template>
+                    </div>
+                  </template>
+                </div>
+              </template>
+            </div>
+
+            <form class="integration-card" data-testid="runtime-profile-form" @submit.prevent="saveRuntimeProfile()">
+              <div class="card-title" style="margin-bottom: 1rem;">
+                <span x-text="runtimeProfileForm && runtimeProfileForm.id ? 'Edit Runtime Profile' : 'New Runtime Profile'"></span>
+              </div>
+
+              <div class="form-group">
+                <label>Profile Key</label>
+                <input type="text" x-model="runtimeProfileForm.profileKey" placeholder="default">
+              </div>
+
+              <div class="form-group">
+                <label>Description</label>
+                <input type="text" x-model="runtimeProfileForm.description" placeholder="What this profile is for">
+              </div>
+
+              <div class="form-group">
+                <label>Model</label>
+                <input type="text" x-model="runtimeProfileForm.model" placeholder="gpt-5-codex">
+              </div>
+
+              <div class="form-group">
+                <label>Skill Bundles</label>
+                <input type="text" x-model="runtimeProfileForm.skillBundles" placeholder="using-superpowers, browser-specs">
+              </div>
+
+              <div class="form-group">
+                <label>Plugin Bundles</label>
+                <input type="text" x-model="runtimeProfileForm.pluginBundles" placeholder="github, google-drive">
+              </div>
+
+              <div class="form-group">
+                <label>
+                  <input type="checkbox" x-model="runtimeProfileForm.isDefault">
+                  Set as default
+                </label>
+              </div>
+
+              <div style="display: flex; gap: 0.75rem;">
+                <button class="btn btn-primary" type="submit">Save Profile</button>
+                <button class="btn btn-secondary" type="button" @click="selectRuntimeProfile(null)">New Profile</button>
+              </div>
+            </form>
+          </div>
+        </template>
       </div>
 
       <!-- ── Tab: Environments ────────────────────────── -->

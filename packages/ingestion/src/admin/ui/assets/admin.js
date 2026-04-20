@@ -11,6 +11,25 @@ document.addEventListener("alpine:init", () => {
     activeTab: "github",
     serviceBaseUrl: window.location.origin,
     setupProgress: null,
+    featureFlags: {
+      phase1RuntimeV2: false,
+      codexOnlyOnboardingV1: false,
+    },
+    runtimeCatalog: {
+      runtimeFamily: "codex",
+      skills: [],
+      plugins: [],
+    },
+    runtimeProfiles: [],
+    runtimeProfileForm: {
+      id: null,
+      profileKey: "default",
+      description: "",
+      model: "",
+      skillBundles: "",
+      pluginBundles: "",
+      isDefault: true,
+    },
 
     setTab(tab) {
       this.activeTab = tab;
@@ -28,6 +47,14 @@ document.addEventListener("alpine:init", () => {
       return this.integrations.find((i) => i.id === "github") || null;
     },
 
+    get phase1RuntimeV2() {
+      return !!this.featureFlags.phase1RuntimeV2;
+    },
+
+    get codexOnlyOnboardingV1() {
+      return !!this.featureFlags.codexOnlyOnboardingV1;
+    },
+
     get webhookIntegrations() {
       return this.integrations.filter(
         (i) => (i.manifest.category === "source" || !i.manifest.category) && i.id !== "github"
@@ -36,7 +63,7 @@ document.addEventListener("alpine:init", () => {
 
     get codingAgentIntegrations() {
       return this.integrations.filter(
-        (i) => i.manifest.category === "coding_agent"
+        (i) => i.manifest.category === "coding_agent" && (!this.codexOnlyOnboardingV1 || i.id === "codex")
       );
     },
 
@@ -77,10 +104,17 @@ document.addEventListener("alpine:init", () => {
         if (cfgRes.ok) {
           const cfg = await cfgRes.json();
           if (cfg.serviceBaseUrl) this.serviceBaseUrl = cfg.serviceBaseUrl;
+          this.featureFlags = {
+            phase1RuntimeV2:
+              !!cfg.featureFlags?.phase1RuntimeV2 || !!cfg.enablePhase1RuntimeV2,
+            codexOnlyOnboardingV1:
+              !!cfg.featureFlags?.codexOnlyOnboardingV1 || !!cfg.enableCodexOnlyOnboardingV1,
+          };
         }
       } catch { /* fall back to window.location.origin */ }
 
       await this.loadIntegrations();
+      await this.loadRuntimeAdminData();
       await this.loadActiveCodingAgent();
       await this.loadSetupProgress();
 
@@ -141,6 +175,108 @@ document.addEventListener("alpine:init", () => {
         }
       } catch {
         // Silently ignore
+      }
+    },
+
+    async loadRuntimeAdminData() {
+      if (!this.phase1RuntimeV2) {
+        return;
+      }
+
+      await Promise.all([
+        this.loadRuntimeCatalog(),
+        this.loadRuntimeProfiles(),
+      ]);
+    },
+
+    async loadRuntimeCatalog() {
+      try {
+        const response = await fetch("/api/admin/runtime/catalog");
+        if (response.ok) {
+          this.runtimeCatalog = await response.json();
+        }
+      } catch {
+        // Silently ignore
+      }
+    },
+
+    async loadRuntimeProfiles() {
+      try {
+        const response = await fetch("/api/admin/runtime/profiles");
+        if (!response.ok) return;
+        this.runtimeProfiles = await response.json();
+        if (!this.runtimeProfileForm || !this.runtimeProfileForm.id) {
+          this.selectRuntimeProfile(this.runtimeProfiles[0] || null);
+        }
+      } catch {
+        // Silently ignore
+      }
+    },
+
+    selectRuntimeProfile(profile) {
+      if (!profile) {
+        this.runtimeProfileForm = {
+          id: null,
+          profileKey: "default",
+          description: "",
+          model: "",
+          skillBundles: "",
+          pluginBundles: "",
+          isDefault: true,
+        };
+        return;
+      }
+
+      this.runtimeProfileForm = {
+        id: profile.id,
+        profileKey: profile.profileKey || "",
+        description: profile.description || "",
+        model: profile.content?.model || "",
+        skillBundles: (profile.content?.skillBundles || []).join(", "),
+        pluginBundles: (profile.content?.pluginBundles || []).join(", "),
+        isDefault: !!profile.isDefault,
+      };
+    },
+
+    async saveRuntimeProfile() {
+      if (!this.runtimeProfileForm || !this.runtimeProfileForm.profileKey) {
+        return;
+      }
+
+      const payload = {
+        profileKey: this.runtimeProfileForm.profileKey.trim(),
+        description: this.runtimeProfileForm.description,
+        isDefault: this.runtimeProfileForm.isDefault,
+        content: {
+          model: this.runtimeProfileForm.model.trim() || undefined,
+          skillBundles: this.runtimeProfileForm.skillBundles
+            .split(",")
+            .map((value) => value.trim())
+            .filter(Boolean),
+          pluginBundles: this.runtimeProfileForm.pluginBundles
+            .split(",")
+            .map((value) => value.trim())
+            .filter(Boolean),
+        },
+      };
+
+      const url = this.runtimeProfileForm.id
+        ? `/api/admin/runtime/profiles/${this.runtimeProfileForm.id}`
+        : "/api/admin/runtime/profiles";
+      const method = this.runtimeProfileForm.id ? "PUT" : "POST";
+
+      try {
+        const response = await fetch(url, {
+          method,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        await this.loadRuntimeProfiles();
+        this.selectRuntimeProfile(data);
+      } catch (err) {
+        this.error = `Failed to save runtime profile: ${err.message}`;
       }
     },
 

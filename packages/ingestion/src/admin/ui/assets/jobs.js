@@ -503,6 +503,24 @@ document.addEventListener("alpine:init", () => {
       return this.jobs.find((j) => j.ticketId === this.selectedId) || null;
     },
 
+    get selectedRun() {
+      return this.detail?.runs?.[0] || null;
+    },
+
+    get selectedRunProjection() {
+      const run = this.selectedRun;
+      if (!run) return null;
+      return this.detail?.runProjections?.[run.id] || null;
+    },
+
+    get selectedRunTimeline() {
+      return this.selectedRunProjection?.timeline || [];
+    },
+
+    get selectedRunArtifacts() {
+      return this.selectedRunProjection?.artifacts || [];
+    },
+
     // ---- Pipeline stages ----
 
     allStages: [
@@ -744,6 +762,11 @@ document.addEventListener("alpine:init", () => {
         default:
           return null;
       }
+    },
+
+    runTimelineLabel(event) {
+      if (!event) return "unknown";
+      return event.label || "unknown";
     },
 
     // ---- Source helpers ----

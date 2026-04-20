@@ -1,4 +1,4 @@
-import { eq, desc, sql, inArray } from "drizzle-orm";
+import { eq, desc, sql, inArray, and } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import Redis from "ioredis";
@@ -6,12 +6,14 @@ import type { Config } from "../config.js";
 import type { IntegrationRegistry } from "../integrations/registry.js";
 import type { CredentialResolver } from "../services/credential-resolver.js";
 import type { IntegrationId } from "../integrations/types.js";
-import { tenants, environmentConfigs, agentSessions, tickets, agentRuns, repoProfiles } from "../db/schema.js";
+import { tenants, environmentConfigs, agentSessions, tickets, agentRuns, repoProfiles, tenantRuntimeProfiles } from "../db/schema.js";
 import { logger } from "../shared/logger.js";
 import {
+  createProfile,
   listAvailablePlugins,
   listAvailableSkills,
   listProfiles,
+  updateProfile,
 } from "./runtime-profile-service.js";
 import { projectRunDetail } from "./run-projections.js";
 import { workflowArtifacts, workflowEvents } from "../db/schema.js";
@@ -160,6 +162,10 @@ export function registerAdminRoutes(
   app.get("/api/admin/config", async () => {
     return {
       serviceBaseUrl: config.SERVICE_BASE_URL ?? `http://localhost:${config.PORT}`,
+      featureFlags: {
+        phase1RuntimeV2: config.ENABLE_PHASE1_RUNTIME_V2,
+        codexOnlyOnboardingV1: config.ENABLE_CODEX_ONLY_ONBOARDING_V1,
+      },
     };
   });
 
@@ -573,6 +579,137 @@ export function registerAdminRoutes(
       (request.query as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
 
     return listProfiles(db, tenantId);
+  });
+
+  app.post("/api/admin/runtime/profiles", async (request, reply) => {
+    const body = request.body as {
+      tenantId?: string;
+      profileKey?: string;
+      description?: string | null;
+      isDefault?: boolean;
+      content?: Record<string, unknown>;
+    };
+    const tenantId = body?.tenantId ?? await getDefaultTenantId();
+    const profileKey = body?.profileKey?.trim();
+
+    if (!profileKey) {
+      return reply.status(400).send({ error: "profileKey is required" });
+    }
+    if (body.content === undefined) {
+      return reply.status(400).send({ error: "content is required" });
+    }
+
+    if (body.isDefault) {
+      const existingProfiles = await db
+        .select()
+        .from(tenantRuntimeProfiles)
+        .where(eq(tenantRuntimeProfiles.tenantId, tenantId))
+        .limit(1000);
+
+      for (const profile of existingProfiles) {
+        if (profile.isDefault) {
+          await db
+            .update(tenantRuntimeProfiles)
+            .set({ isDefault: false, updatedAt: new Date() })
+            .where(eq(tenantRuntimeProfiles.id, profile.id));
+        }
+      }
+    }
+
+    const inserted = await createProfile(db, {
+      tenantId,
+      profileKey,
+      description: body.description ?? null,
+      isDefault: body.isDefault ?? false,
+      content: body.content as any,
+    });
+
+    return reply.status(201).send(inserted);
+  });
+
+  app.put("/api/admin/runtime/profiles/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = request.body as {
+      tenantId?: string;
+      profileKey?: string;
+      description?: string | null;
+      isDefault?: boolean;
+      content?: Record<string, unknown>;
+      isActive?: boolean;
+    };
+    const tenantId = body?.tenantId ?? await getDefaultTenantId();
+
+    const [existing] = await db
+      .select()
+      .from(tenantRuntimeProfiles)
+      .where(
+        and(
+          eq(tenantRuntimeProfiles.id, id),
+          eq(tenantRuntimeProfiles.tenantId, tenantId),
+        ),
+      )
+      .limit(1);
+
+    if (!existing) {
+      return reply.status(404).send({ error: "Runtime profile not found" });
+    }
+
+    const nextContent = body.content ?? existing.content ?? {};
+    const nextProfileKey = body.profileKey === undefined
+      ? existing.profileKey
+      : body.profileKey.trim();
+    const nextDescription = body.description !== undefined ? body.description : existing.description;
+    const nextIsDefault = body.isDefault ?? existing.isDefault;
+    const nextIsActive = body.isActive ?? existing.isActive;
+
+    if (!nextProfileKey) {
+      return reply.status(400).send({ error: "profileKey is required" });
+    }
+
+    if (nextIsDefault) {
+      const existingProfiles = await db
+        .select()
+        .from(tenantRuntimeProfiles)
+        .where(eq(tenantRuntimeProfiles.tenantId, tenantId))
+        .limit(1000);
+
+      for (const profile of existingProfiles) {
+        if (profile.id !== id && profile.isDefault) {
+          await db
+            .update(tenantRuntimeProfiles)
+            .set({ isDefault: false, updatedAt: new Date() })
+            .where(eq(tenantRuntimeProfiles.id, profile.id));
+        }
+      }
+    }
+
+    const updated = await updateProfile(db, {
+      id,
+      tenantId,
+      description: nextDescription ?? null,
+      isDefault: nextIsDefault,
+      content: nextContent as any,
+    });
+
+    if (!updated) {
+      return reply.status(404).send({ error: "Runtime profile not found" });
+    }
+
+    if (nextProfileKey !== updated.profileKey || nextIsActive !== updated.isActive) {
+      const [patched] = await db
+        .update(tenantRuntimeProfiles)
+        .set({
+          profileKey: nextProfileKey,
+          isActive: nextIsActive,
+          updatedAt: new Date(),
+        })
+        .where(eq(tenantRuntimeProfiles.id, id))
+        .returning();
+
+      return patched ?? updated;
+    }
+
+    return updated;
   });
 
   // POST /api/admin/environments — create environment config

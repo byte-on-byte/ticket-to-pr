@@ -33,6 +33,33 @@ describe("createRuntimeProfileInput", () => {
   });
 });
 
+describe("runtime profile normalization", () => {
+  it("keeps runtime profile content stable for the admin form", () => {
+    const input = createRuntimeProfileInput({
+      tenantId: "acme",
+      profileKey: " default ",
+      description: "",
+      isDefault: true,
+      content: {
+        runtimeFamily: "codex",
+        model: "gpt-5-codex",
+        skillBundles: ["using-superpowers", " using-superpowers ", ""],
+        pluginBundles: ["github", " github "],
+      },
+    });
+
+    expect(input.description).toBe("");
+    expect(input.isDefault).toBe(true);
+    expect(input.content).toEqual({
+      runtimeFamily: "codex",
+      model: "gpt-5-codex",
+      skillBundles: ["using-superpowers"],
+      pluginBundles: ["github"],
+      mcpServers: [],
+    });
+  });
+});
+
 describe("runtime catalog discovery", () => {
   it("discovers runtime bundles from the configured codex home", () => {
     const codexHome = mkdtempSync(join(tmpdir(), "codex-home-"));

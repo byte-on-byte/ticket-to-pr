@@ -14,6 +14,7 @@ export type RuntimeProfileContent = {
   model?: string;
   skillBundles?: string[];
   pluginBundles?: string[];
+  mcpServers?: string[];
   observabilityPolicy?: Record<string, unknown>;
 };
 
@@ -28,6 +29,18 @@ export type CreateRuntimeProfileArgs = {
 export type RuntimeCatalogEntry = {
   slug: string;
   name: string;
+};
+
+type RuntimeProfileRow = {
+  id: string;
+  tenantId: string;
+  profileKey: string;
+  description: string | null;
+  isDefault: boolean;
+  isActive: boolean;
+  content: RuntimeProfileContent;
+  createdAt?: Date;
+  updatedAt?: Date;
 };
 
 export function createRuntimeProfileInput(args: CreateRuntimeProfileArgs) {
@@ -56,12 +69,65 @@ export async function listProfiles(
     )
     .orderBy(asc(tenantRuntimeProfiles.profileKey));
 
-  return rows.map((row) => ({
-    ...row,
-    content: normalizeRuntimeProfileContent(
-      row.content as RuntimeProfileContent,
-    ),
-  }));
+  return rows.map((row) => normalizeRuntimeProfileRow(row as RuntimeProfileRow));
+}
+
+export async function createProfile(
+  db: NodePgDatabase<any>,
+  args: CreateRuntimeProfileArgs,
+) {
+  const input = createRuntimeProfileInput(args);
+  const [inserted] = await db
+    .insert(tenantRuntimeProfiles)
+    .values(input)
+    .returning();
+
+  return normalizeRuntimeProfileRow(inserted as RuntimeProfileRow);
+}
+
+export async function updateProfile(
+  db: NodePgDatabase<any>,
+  args: {
+    id: string;
+    tenantId: string;
+    description?: string | null;
+    isDefault?: boolean;
+    content?: RuntimeProfileContent;
+  },
+) {
+  const [existing] = await db
+    .select()
+    .from(tenantRuntimeProfiles)
+    .where(
+      and(
+        eq(tenantRuntimeProfiles.id, args.id),
+        eq(tenantRuntimeProfiles.tenantId, args.tenantId),
+      ),
+    )
+    .limit(1);
+
+  if (!existing) {
+    return null;
+  }
+
+  const current = normalizeRuntimeProfileRow(existing as RuntimeProfileRow);
+  const nextContent = normalizeRuntimeProfileContent({
+    ...current.content,
+    ...args.content,
+  });
+
+  const [updated] = await db
+    .update(tenantRuntimeProfiles)
+    .set({
+      description: args.description ?? current.description,
+      isDefault: args.isDefault ?? current.isDefault,
+      content: nextContent,
+      updatedAt: new Date(),
+    })
+    .where(eq(tenantRuntimeProfiles.id, args.id))
+    .returning();
+
+  return normalizeRuntimeProfileRow(updated as RuntimeProfileRow);
 }
 
 export function listAvailableSkills(
@@ -96,6 +162,14 @@ function normalizeRuntimeProfileContent(
     runtimeFamily: inferRuntimeFamily(content),
     skillBundles: normalizeBundleList(content.skillBundles),
     pluginBundles: normalizeBundleList(content.pluginBundles),
+    mcpServers: normalizeBundleList(content.mcpServers),
+  };
+}
+
+function normalizeRuntimeProfileRow(row: RuntimeProfileRow) {
+  return {
+    ...row,
+    content: normalizeRuntimeProfileContent(row.content as RuntimeProfileContent),
   };
 }
 
