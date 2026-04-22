@@ -78,7 +78,7 @@ function createStubDb(profileRows: unknown[] = []) {
           return {
             where(_condition?: unknown) {
               return {
-                limit: async () => [],
+                limit: async () => profileRows,
                 orderBy: async () => profileRows,
               };
             },
@@ -323,13 +323,28 @@ function createRedisPair(config: {
   return { sub, reader };
 }
 
+function createAdminApp() {
+  const app = fastify();
+  app.addHook("onRequest", async (request) => {
+    request.adminActor = {
+      id: "test-admin",
+      email: "admin@example.com",
+      displayName: "Test Admin",
+      isPlatformAdmin: false,
+      tenantRoles: [{ tenantId: "acme", role: "tenant_admin" }],
+      authSource: "session",
+    };
+  });
+  return app;
+}
+
 beforeEach(() => {
   redisFactoryState.queue.length = 0;
 });
 
 describe("registerAdminRoutes runtime endpoints", () => {
   it("publishes explicit feature flags for the admin UI", async () => {
-    const app = fastify();
+    const app = createAdminApp();
     registerAdminRoutes(
       app,
       createConfig({
@@ -347,13 +362,21 @@ describe("registerAdminRoutes runtime endpoints", () => {
     });
 
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({
+    expect(response.json()).toEqual(expect.objectContaining({
       serviceBaseUrl: "http://localhost:3000",
       featureFlags: {
         phase1RuntimeV2: true,
         codexOnlyOnboardingV1: true,
       },
-    });
+      actor: expect.objectContaining({
+        email: "admin@example.com",
+        isPlatformAdmin: false,
+      }),
+      tenantScope: {
+        selectedTenantId: "acme",
+        accessibleTenantIds: ["acme"],
+      },
+    }));
   });
 
   it("serves runtime catalog from the configured codex home template", async () => {
@@ -374,7 +397,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
       "utf8",
     );
 
-    const app = fastify();
+    const app = createAdminApp();
     registerAdminRoutes(
       app,
       createConfig({ CODEX_HOME_TEMPLATE: codexHome, CODEX_BUNDLE_HOME: managedHome }),
@@ -401,7 +424,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
   });
 
   it("serves normalized runtime profiles for the requested tenant", async () => {
-    const app = fastify();
+    const app = createAdminApp();
     registerAdminRoutes(
       app,
       createConfig(),
@@ -472,7 +495,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
         ],
       ],
     ]);
-    const app = fastify();
+    const app = createAdminApp();
     registerAdminRoutes(
       app,
       createConfig({ CODEX_HOME_TEMPLATE: codexHome }),
@@ -551,7 +574,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
       "utf8",
     );
 
-    const app = fastify();
+    const app = createAdminApp();
     registerAdminRoutes(
       app,
       createConfig({ CODEX_HOME_TEMPLATE: codexHome, CODEX_BUNDLE_HOME: managedHome }),
@@ -581,7 +604,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
 
   it("creates a custom skill directly from the admin API", async () => {
     const managedHome = mkdtempSync(join(tmpdir(), "codex-managed-inline-skill-"));
-    const app = fastify();
+    const app = createAdminApp();
     registerAdminRoutes(
       app,
       createConfig({ CODEX_BUNDLE_HOME: managedHome }),
@@ -633,7 +656,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
         ],
       ],
     ]);
-    const app = fastify();
+    const app = createAdminApp();
     registerAdminRoutes(
       app,
       createConfig(),
@@ -675,8 +698,8 @@ describe("registerAdminRoutes runtime endpoints", () => {
         tenantRuntimeProfiles,
         [
           {
-            id: "tenant-a-default",
-            tenantId: "tenant-a",
+            id: "acme-default",
+            tenantId: "acme",
             profileKey: "default",
             description: "Tenant A default",
             isDefault: true,
@@ -695,7 +718,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
         ],
       ],
     ]);
-    const app = fastify();
+    const app = createAdminApp();
     registerAdminRoutes(
       app,
       createConfig(),
@@ -708,7 +731,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
       method: "PUT",
       url: "/api/admin/runtime/profiles/tenant-b-profile",
       payload: {
-        tenantId: "tenant-a",
+        tenantId: "acme",
         isDefault: true,
         content: { model: "gpt-5-codex" },
       },
@@ -717,13 +740,13 @@ describe("registerAdminRoutes runtime endpoints", () => {
     expect(response.statusCode).toBe(404);
     expect(response.json()).toEqual({ error: "Runtime profile not found" });
     expect(rowsByTable.get(tenantRuntimeProfiles)).toEqual([
-      expect.objectContaining({ id: "tenant-a-default", tenantId: "tenant-a", isDefault: true }),
+      expect.objectContaining({ id: "acme-default", tenantId: "acme", isDefault: true }),
       expect.objectContaining({ id: "tenant-b-profile", tenantId: "tenant-b", isDefault: true }),
     ]);
   });
 
   it("includes projected durable run detail on the job detail endpoint", async () => {
-    const app = fastify();
+    const app = createAdminApp();
     registerAdminRoutes(
       app,
       createConfig(),
@@ -889,7 +912,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
         [
           {
             id: "profile-1",
-            tenantId: "default",
+            tenantId: "acme",
             profileKey: "default",
             isDefault: true,
             isActive: true,
@@ -898,7 +921,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
         ],
       ],
     ]);
-    const app = fastify();
+    const app = createAdminApp();
     registerAdminRoutes(
       app,
       createConfig({ ENABLE_PHASE1_RUNTIME_V2: true }),
@@ -940,7 +963,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
         [
           {
             id: "repo-1",
-            tenantId: "default",
+            tenantId: "acme",
             repoFullName: "acme/web",
             defaultBranch: "main",
             isActive: true,
@@ -950,7 +973,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
           },
           {
             id: "repo-2",
-            tenantId: "default",
+            tenantId: "acme",
             repoFullName: "acme/docs",
             defaultBranch: "main",
             isActive: false,
@@ -962,7 +985,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
       ],
     ]);
     const queueCalls: Array<{ name: string; payload: unknown; options: unknown }> = [];
-    const app = fastify();
+    const app = createAdminApp();
     registerAdminRoutes(
       app,
       createConfig(),
@@ -1002,7 +1025,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
       {
         name: "sync",
         payload: {
-          tenantId: "default",
+          tenantId: "acme",
           trigger: "admin.repo_selection",
           repos: [
             {
@@ -1014,7 +1037,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
           enqueuedAt: expect.any(String),
         },
         options: {
-          jobId: "repo-sync:default:acme/web",
+          jobId: "repo-sync:acme:acme/web",
         },
       },
     ]);
@@ -1026,7 +1049,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
   });
 
   it("returns artifact content for durable run artifacts", async () => {
-    const app = fastify();
+    const app = createAdminApp();
     const artifactDir = mkdtempSync(join(tmpdir(), "ttpr-artifact-"));
     const artifactPath = join(artifactDir, "codex-output.jsonl");
     writeFileSync(artifactPath, '{"type":"turn.started"}\n', "utf8");
@@ -1038,6 +1061,16 @@ describe("registerAdminRoutes runtime endpoints", () => {
       {} as any,
       createRouteDb(
         new Map([
+          [
+            agentRuns,
+            [
+              {
+                id: "run-1",
+                ticketId: "ticket-1",
+                tenantId: "acme",
+              },
+            ],
+          ],
           [
             workflowArtifacts,
             [
@@ -1073,7 +1106,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
   });
 
   it("buffers ticket SSE messages that arrive during history replay and flushes them once", async () => {
-    const app = fastify();
+    const app = createAdminApp();
     const { sub, reader } = createRedisPair({
       history: [
         JSON.stringify({ type: "chunk", seq: 1, text: "history" }),
@@ -1111,7 +1144,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
   });
 
   it("buffers session SSE messages that arrive during history replay and preserves synthetic done for terminal sessions", async () => {
-    const app = fastify();
+    const app = createAdminApp();
     const { sub, reader } = createRedisPair({
       history: [
         JSON.stringify({ type: "chunk", seq: 1, text: "history" }),
@@ -1146,7 +1179,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
   });
 
   it("returns a conflict when active coding-agent selection hits unreadable stored credentials", async () => {
-    const app = fastify();
+    const app = createAdminApp();
     registerAdminRoutes(
       app,
       createConfig(),
@@ -1179,7 +1212,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
   });
 
   it("returns service unavailable when the credential store cannot be read", async () => {
-    const app = fastify();
+    const app = createAdminApp();
     registerAdminRoutes(
       app,
       createConfig(),
@@ -1211,7 +1244,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
   });
 
   it("tests local environments without external dependencies", async () => {
-    const app = fastify();
+    const app = createAdminApp();
     registerAdminRoutes(
       app,
       createConfig(),
@@ -1246,7 +1279,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
   });
 
   it("reports missing SSH host configuration in environment tests", async () => {
-    const app = fastify();
+    const app = createAdminApp();
     registerAdminRoutes(
       app,
       createConfig(),
@@ -1284,7 +1317,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200 });
     vi.stubGlobal("fetch", fetchMock);
 
-    const app = fastify();
+    const app = createAdminApp();
     registerAdminRoutes(
       app,
       createConfig(),
@@ -1319,6 +1352,128 @@ describe("registerAdminRoutes runtime endpoints", () => {
     expect(fetchMock).toHaveBeenCalledWith("https://api.e2b.dev/sandboxes", {
       method: "GET",
       headers: { "X-API-Key": "e2b_test_key" },
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it("stores environment secrets separately from public config and redacts them in responses", async () => {
+    const rowsByTable = new Map<object, unknown[]>();
+    const db = createRouteDb(rowsByTable);
+    const app = createAdminApp();
+    registerAdminRoutes(
+      app,
+      createConfig({ ENCRYPTION_KEY: "1".repeat(64) }),
+      {} as any,
+      {} as any,
+      db,
+    );
+
+    const createResponse = await app.inject({
+      method: "POST",
+      url: "/api/admin/environments",
+      payload: {
+        tenantId: "acme",
+        backend: "e2b",
+        name: "Shared sandbox",
+        config: {
+          template_id: "base",
+          api_key: "e2b_secret_key",
+        },
+      },
+    });
+
+    expect(createResponse.statusCode).toBe(200);
+    expect(createResponse.json()).toEqual(expect.objectContaining({
+      backend: "e2b",
+      name: "Shared sandbox",
+      config: {
+        template_id: "base",
+      },
+      hasStoredSecrets: true,
+      secretKeys: ["api_key"],
+    }));
+
+    const [stored] = (rowsByTable.get(environmentConfigs) ?? []) as Array<Record<string, unknown>>;
+    expect(stored).toBeTruthy();
+    expect(stored.config).toEqual({ template_id: "base" });
+    expect(stored.encryptedSecrets).toEqual(expect.any(String));
+    expect(String(stored.encryptedSecrets)).not.toContain("e2b_secret_key");
+
+    const listResponse = await app.inject({
+      method: "GET",
+      url: "/api/admin/environments",
+    });
+
+    expect(listResponse.statusCode).toBe(200);
+    expect(listResponse.json()).toEqual([
+      expect.objectContaining({
+        config: { template_id: "base" },
+        hasStoredSecrets: true,
+        secretKeys: ["api_key"],
+      }),
+    ]);
+  });
+
+  it("preserves stored environment secrets across public config updates and merges them back for runtime tests", async () => {
+    const encryptionKey = "2".repeat(64);
+    const { EnvironmentSecretsService } = await import("../services/environment-secrets.js");
+    const secrets = new EnvironmentSecretsService(createConfig({ ENCRYPTION_KEY: encryptionKey }));
+    const rowsByTable = new Map<object, unknown[]>([
+      [
+        environmentConfigs,
+        [
+          {
+            id: "env-e2b-secure",
+            tenantId: "acme",
+            backend: "e2b",
+            name: "Secure E2B",
+            config: { template_id: "base" },
+            encryptedSecrets: secrets.encryptSecrets({ api_key: "e2b_preserved_key" }),
+            capabilities: [],
+            isDefault: false,
+          },
+        ],
+      ],
+    ]);
+
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const app = createAdminApp();
+    registerAdminRoutes(
+      app,
+      createConfig({ ENCRYPTION_KEY: encryptionKey }),
+      {} as any,
+      {} as any,
+      createRouteDb(rowsByTable),
+    );
+
+    const updateResponse = await app.inject({
+      method: "PUT",
+      url: "/api/admin/environments/env-e2b-secure",
+      payload: {
+        config: {
+          template_id: "hardened",
+        },
+      },
+    });
+
+    expect(updateResponse.statusCode).toBe(200);
+    expect(updateResponse.json()).toEqual(expect.objectContaining({
+      config: { template_id: "hardened" },
+      hasStoredSecrets: true,
+      secretKeys: ["api_key"],
+    }));
+
+    const testResponse = await app.inject({
+      method: "POST",
+      url: "/api/admin/environments/env-e2b-secure/test",
+    });
+
+    expect(testResponse.statusCode).toBe(200);
+    expect(fetchMock).toHaveBeenCalledWith("https://api.e2b.dev/sandboxes", {
+      method: "GET",
+      headers: { "X-API-Key": "e2b_preserved_key" },
     });
     vi.unstubAllGlobals();
   });

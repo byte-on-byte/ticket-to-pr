@@ -20,6 +20,7 @@ from src.db.session import async_session_factory
 from src.environments.factory import get_environment
 from src.environments.types import EnvironmentBackend, EnvironmentConfig
 from src.mcp.lifecycle import MCPLifecycleManager
+from src.services.credential_reader import CredentialReader
 from src.sessions.manager import SessionManager
 from src.stages.result_collection import collect_pr_details, detect_outcome
 from src.shared.logger import logger
@@ -75,6 +76,48 @@ def _resolve_phase1_resume_run_id(data: dict, agent_session) -> str | None:
     return None
 
 
+async def _load_runtime_materials(data: dict, session_id: str):
+    async with async_session_factory() as db_session:
+        persisted_session = await session_mgr.get(db_session, session_id)
+        if not persisted_session:
+            raise RuntimeError(f"Agent session {session_id} was not found")
+
+        if str(persisted_session.ticket_id) != str(data.get("ticketId")):
+            raise RuntimeError("Queue payload ticketId does not match persisted agent session")
+
+        if persisted_session.tenant_id != data.get("tenantId"):
+            raise RuntimeError("Queue payload tenantId does not match persisted agent session")
+
+        agent_credentials = {}
+        agent_backend = data.get("agentBackend")
+        if agent_backend:
+            agent_credentials = (
+                await CredentialReader.get_credentials(
+                    agent_backend,
+                    persisted_session.tenant_id,
+                    db_session,
+                )
+                or data.get("agentCredentials", {})
+            )
+
+        environment_config_id = (
+            data.get("environmentConfigId")
+            or (
+                str(persisted_session.environment_config_id)
+                if persisted_session.environment_config_id
+                else ""
+            )
+        )
+        environment_config = None
+        if environment_config_id:
+            environment_config = await CredentialReader.get_environment_config_by_id(
+                environment_config_id,
+                db_session,
+            )
+
+        return persisted_session, agent_credentials, environment_config
+
+
 async def process_agent_execute(job, token):
     """Process an agent.execute job — run the coding agent in the environment."""
     data = job.data
@@ -92,13 +135,29 @@ async def process_agent_execute(job, token):
         progress_pub = ProgressPublisher(data.get("ticketId", ""))
         await progress_pub.connect()
 
+        persisted_session, agent_credentials, environment_record = await _load_runtime_materials(
+            data,
+            session_id,
+        )
+
         # Reconnect to the provisioned environment
         # Merge metadata (contains sandbox_id, host info, etc.) into config
-        config_with_meta = {**data.get("environmentConfig", {}), **data.get("environmentMetadata", {})}
+        base_environment_config = (
+            environment_record["config"]
+            if environment_record
+            else data.get("environmentConfig", {})
+        )
+        config_with_meta = {**base_environment_config, **data.get("environmentMetadata", {})}
         env_config = EnvironmentConfig(
-            backend=EnvironmentBackend(data["environmentBackend"]),
+            backend=EnvironmentBackend(
+                environment_record["backend"]
+                if environment_record
+                else data["environmentBackend"]
+            ),
             config=config_with_meta,
-            tenant_id=data["tenantId"],
+            tenant_id=persisted_session.tenant_id,
+            name=environment_record["name"] if environment_record else "",
+            config_id=environment_record["id"] if environment_record else data.get("environmentConfigId", ""),
         )
         environment = get_environment(env_config)
         await environment.reconnect(data["environmentId"])
@@ -153,7 +212,7 @@ async def process_agent_execute(job, token):
                     investigation_findings = await run_investigation(
                         environment,
                         backend_id=data["agentBackend"],
-                        credentials=data.get("agentCredentials", {}),
+                        credentials=agent_credentials,
                         title=data.get("ticketTitle", ""),
                         description=data.get("ticketDescription", ""),
                         mcp_config_path=mcp_config_path,
@@ -244,7 +303,7 @@ async def process_agent_execute(job, token):
                 agent = EnvironmentCodingAgent(
                     backend_id=data["agentBackend"],
                     environment=environment,
-                    credentials=data.get("agentCredentials", {}),
+                    credentials=agent_credentials,
                     repo_profiles=data.get("repoProfiles", {}),
                     mcp_config_path=mcp_config_path,
                     tenant_environment_profiles=data.get("tenantEnvironmentProfiles", {}),
@@ -551,13 +610,29 @@ async def process_agent_resume(job, token):
             await session_mgr.increment_resume(db_session, session_id)
             await db_session.commit()
 
+        persisted_session, agent_credentials, environment_record = await _load_runtime_materials(
+            data,
+            session_id,
+        )
+
         # Reconnect to the same environment
         # Merge metadata (contains sandbox_id, host info, etc.) into config
-        config_with_meta = {**data.get("environmentConfig", {}), **data.get("environmentMetadata", {})}
+        base_environment_config = (
+            environment_record["config"]
+            if environment_record
+            else data.get("environmentConfig", {})
+        )
+        config_with_meta = {**base_environment_config, **data.get("environmentMetadata", {})}
         env_config = EnvironmentConfig(
-            backend=EnvironmentBackend(data["environmentBackend"]),
+            backend=EnvironmentBackend(
+                environment_record["backend"]
+                if environment_record
+                else data["environmentBackend"]
+            ),
             config=config_with_meta,
-            tenant_id=data["tenantId"],
+            tenant_id=persisted_session.tenant_id,
+            name=environment_record["name"] if environment_record else "",
+            config_id=environment_record["id"] if environment_record else data.get("environmentConfigId", ""),
         )
         environment = get_environment(env_config)
         await environment.reconnect(data["environmentId"])
@@ -643,7 +718,7 @@ async def process_agent_resume(job, token):
                 agent = EnvironmentCodingAgent(
                     backend_id=data["agentBackend"],
                     environment=environment,
-                    credentials=data.get("agentCredentials", {}),
+                    credentials=agent_credentials,
                     repo_profiles=data.get("repoProfiles", {}),
                     mcp_config_path=mcp_config_path,
                     resume_session_id=claude_session_id,

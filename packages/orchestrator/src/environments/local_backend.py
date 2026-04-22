@@ -91,11 +91,38 @@ class LocalEnvironment(DevEnvironment):
         await self.run_command(f'git config --global user.name "{git_user_name}"')
         await self.run_command(f'git config --global user.email "{git_user_email}"')
 
+        secret_env_path = os.path.join(self._work_dir, ".ttpr-secrets.sh")
+
+        if git_token or env_vars:
+            with open(secret_env_path, "w") as f:
+                lines: list[str] = []
+                if git_token:
+                    lines.append(f"export GITHUB_TOKEN={shlex.quote(git_token)}")
+                    lines.append(f"export GH_TOKEN={shlex.quote(git_token)}")
+                if env_vars:
+                    for key, value in env_vars.items():
+                        lines.append(f"export {key}={shlex.quote(str(value))}")
+                f.write("\n".join(lines) + "\n")
+            os.chmod(secret_env_path, 0o600)
+
         # Set up credential helper if token provided
         if git_token:
             credential_script = os.path.join(self._work_dir, ".git-credential-helper.sh")
             with open(credential_script, "w") as f:
-                f.write(f'#!/bin/sh\necho "protocol=https\\nhost=github.com\\nusername=x-access-token\\npassword={git_token}"')
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    f"test -f {shlex.quote(secret_env_path)} && source {shlex.quote(secret_env_path)}\n"
+                    'token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"\n'
+                    'if [ -z "$token" ]; then\n'
+                    '  echo "Missing GitHub token for credential helper" >&2\n'
+                    "  exit 1\n"
+                    "fi\n"
+                    'echo "protocol=https"\n'
+                    'echo "host=github.com"\n'
+                    'echo "username=x-access-token"\n'
+                    'echo "password=$token"\n'
+                )
             os.chmod(credential_script, 0o700)
             await self.run_command(f"git config --global credential.helper '{credential_script}'")
 
@@ -129,12 +156,8 @@ class LocalEnvironment(DevEnvironment):
             f"export GIT_COMMITTER_NAME={shlex.quote(git_user_name)}",
             f"export GIT_COMMITTER_EMAIL={shlex.quote(git_user_email)}",
         ])
-        if git_token:
-            env_lines.append(f"export GITHUB_TOKEN={shlex.quote(git_token)}")
-            env_lines.append(f"export GH_TOKEN={shlex.quote(git_token)}")
-        if env_vars:
-            for k, v in env_vars.items():
-                env_lines.append(f"export {k}={shlex.quote(str(v))}")
+        if git_token or env_vars:
+            env_lines.append(f"test -f {shlex.quote(secret_env_path)} && source {shlex.quote(secret_env_path)}")
         with open(env_path, "w") as f:
             f.write("\n".join(env_lines) + "\n")
 

@@ -13,7 +13,7 @@ import type { CredentialResolver } from "../../services/credential-resolver.js";
 import { setupSessions, tenants } from "../../db/schema.js";
 import { buildGitHubAppManifest } from "./manifest.js";
 import { logger } from "../../shared/logger.js";
-import { resolveOperationalTenantId } from "../../services/tenant-context.js";
+import { resolveAuthorizedTenantId } from "../../admin/security.js";
 
 export class GitHubProvider implements IntegrationProvider {
   readonly manifest: IntegrationManifest = {
@@ -153,9 +153,11 @@ export class GitHubProvider implements IntegrationProvider {
     app.post("/api/admin/integrations/github/manifest", async (request, reply) => {
       const baseUrl = this.config.SERVICE_BASE_URL ?? `http://localhost:${this.config.PORT}`;
       const body = request.body as {
+        tenantId?: string;
         ownerType?: "user" | "org";
         ownerName?: string;
       } | undefined;
+      const tenantId = await resolveAuthorizedTenantId(request, this.db, body?.tenantId ?? null);
       const ownerType = body?.ownerType ?? "user";
       const ownerName = body?.ownerName;
 
@@ -163,13 +165,11 @@ export class GitHubProvider implements IntegrationProvider {
 
       // Create a setup session to track the flow
       const state = randomBytes(16).toString("hex");
-      // Store ownerName as tentative tenant ID so the callback can find it
-      const tentativeTenantId = ownerName || "default";
 
       try {
         await this.db.insert(setupSessions).values({
           integrationId: "github",
-          tenantId: tentativeTenantId,
+          tenantId,
           state,
           metadata: { ownerType, ownerName },
           redirectUri: `${baseUrl}/api/admin/integrations/github/callback`,
@@ -203,22 +203,27 @@ export class GitHubProvider implements IntegrationProvider {
       const { code, state } = request.query as { code?: string; state?: string };
       const log = logger.child({ integration: "github", flow: "manifest-callback" });
 
-      if (!code) {
-        return reply.status(400).send({ error: "Missing code parameter" });
+      if (!code || !state) {
+        return reply.status(400).send({ error: "Missing code or state parameter" });
       }
 
-      // Look up tenant from state (if present), otherwise use default
-      let tenantId = "default";
-      if (state) {
-        const [session] = await this.db
-          .select()
-          .from(setupSessions)
-          .where(eq(setupSessions.state, state))
-          .limit(1);
-        if (session) {
-          tenantId = session.tenantId;
-        }
+      const [session] = await this.db
+        .select()
+        .from(setupSessions)
+        .where(eq(setupSessions.state, state))
+        .limit(1);
+
+      if (!session || session.integrationId !== "github") {
+        return reply.status(400).send({ error: "Invalid or expired setup state" });
       }
+
+      if (session.expiresAt && session.expiresAt.getTime() < Date.now()) {
+        await this.db.delete(setupSessions).where(eq(setupSessions.state, state));
+        return reply.status(400).send({ error: "Invalid or expired setup state" });
+      }
+
+      const sessionTenantId = await resolveAuthorizedTenantId(request, this.db, session.tenantId);
+      const sessionMetadata = (session.metadata as { ownerType?: string; ownerName?: string } | null) ?? null;
 
       try {
         // Exchange code for app credentials
@@ -260,12 +265,21 @@ export class GitHubProvider implements IntegrationProvider {
           ownerType: appData.owner.type, // "User" or "Organization"
         };
 
-        // Use the GitHub org/user login as the tenant ID
-        const effectiveTenantId = appData.owner.login || tenantId;
+        if (
+          sessionMetadata?.ownerName
+          && appData.owner.login
+          && sessionMetadata.ownerName.toLowerCase() !== appData.owner.login.toLowerCase()
+        ) {
+          log.error(
+            { expectedOwner: sessionMetadata.ownerName, actualOwner: appData.owner.login },
+            "GitHub manifest callback owner mismatch",
+          );
+          return reply.redirect(`/admin/?setup=github&status=error`);
+        }
 
         // Store credentials
         if (this.credentialResolver) {
-          await this.credentialResolver.store("github", effectiveTenantId, credentials);
+          await this.credentialResolver.store("github", sessionTenantId, credentials);
         }
 
         // Create or reactivate tenant
@@ -273,7 +287,7 @@ export class GitHubProvider implements IntegrationProvider {
           const [existing] = await this.db
             .select({ id: tenants.id, status: tenants.status })
             .from(tenants)
-            .where(eq(tenants.tenantId, effectiveTenantId))
+            .where(eq(tenants.tenantId, sessionTenantId))
             .limit(1);
 
           if (existing) {
@@ -285,32 +299,34 @@ export class GitHubProvider implements IntegrationProvider {
                 githubOrg: appData.owner.login,
                 updatedAt: new Date(),
               })
-              .where(eq(tenants.tenantId, effectiveTenantId));
-            log.info({ tenantId: effectiveTenantId }, "Tenant reactivated via GitHub manifest flow");
+              .where(eq(tenants.tenantId, sessionTenantId));
+            log.info({ tenantId: sessionTenantId }, "Tenant reactivated via GitHub manifest flow");
           } else {
             await this.db.insert(tenants).values({
-              tenantId: effectiveTenantId,
+              tenantId: sessionTenantId,
               githubOrg: appData.owner.login,
               status: "active",
             });
-            log.info({ tenantId: effectiveTenantId }, "Tenant created via GitHub manifest flow");
+            log.info({ tenantId: sessionTenantId }, "Tenant created via GitHub manifest flow");
           }
         } catch (tenantErr) {
           // Non-fatal — unique constraint race
-          log.warn({ error: tenantErr, tenantId: effectiveTenantId }, "Tenant upsert failed (may already exist)");
+          log.warn({ error: tenantErr, tenantId: sessionTenantId }, "Tenant upsert failed (may already exist)");
         }
 
         log.info(
-          { appId: appData.id, slug: appData.slug, tenantId: effectiveTenantId },
+          { appId: appData.id, slug: appData.slug, tenantId: sessionTenantId },
           "GitHub App created via manifest flow",
         );
+
+        await this.db.delete(setupSessions).where(eq(setupSessions.state, state));
 
         // Redirect to admin UI with app slug so the UI can show installation step
         const params = new URLSearchParams({
           setup: "github",
           status: "app_created",
           appSlug: appData.slug,
-          tenant: effectiveTenantId,
+          tenant: sessionTenantId,
         });
         return reply.redirect(`/admin/?${params.toString()}`);
       } catch (err) {
@@ -322,9 +338,7 @@ export class GitHubProvider implements IntegrationProvider {
     // GET /api/admin/integrations/github/installation-status — check if app is installed
     app.get("/api/admin/integrations/github/installation-status", async (request, reply) => {
       const query = request.query as Record<string, string>;
-      const tenantId = await resolveOperationalTenantId(this.db, {
-        explicitTenantId: query?.tenantId,
-      });
+      const tenantId = await resolveAuthorizedTenantId(request, this.db, query?.tenantId ?? null);
 
       const [tenant] = await this.db
         .select({

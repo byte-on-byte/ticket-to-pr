@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { Queue } from "bullmq";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { eq, and } from "drizzle-orm";
+import { OAuth2Client } from "google-auth-library";
 import type { TicketSource, ThreadMessage } from "../types.js";
 import type { Config } from "../../config.js";
 import { tickets, agentSessions, environmentConfigs } from "../../db/schema.js";
@@ -25,6 +26,96 @@ import {
   loadLatestStoredThreadSnapshot,
 } from "../shared/thread-snapshot.js";
 
+const GCHAT_ISSUER = "chat@system.gserviceaccount.com";
+const GCHAT_CERTS_URL = "https://www.googleapis.com/service_accounts/v1/metadata/x509/chat@system.gserviceaccount.com";
+const gchatTokenClient = new OAuth2Client();
+let cachedGChatCerts:
+  | {
+      certs: Record<string, string>;
+      expiresAt: number;
+    }
+  | null = null;
+
+function extractBearerToken(header?: string): string | undefined {
+  if (!header?.startsWith("Bearer ")) return undefined;
+  return header.slice(7);
+}
+
+function isProjectNumberAudience(audience: string): boolean {
+  return /^\d+$/.test(audience.trim());
+}
+
+function parseMaxAgeSeconds(cacheControl?: string | null): number | null {
+  if (!cacheControl) {
+    return null;
+  }
+
+  const match = cacheControl.match(/max-age=(\d+)/i);
+  if (!match) {
+    return null;
+  }
+
+  const seconds = Number.parseInt(match[1] ?? "", 10);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : null;
+}
+
+async function loadGChatCerts(fetchImpl: typeof fetch = fetch): Promise<Record<string, string>> {
+  if (cachedGChatCerts && cachedGChatCerts.expiresAt > Date.now()) {
+    return cachedGChatCerts.certs;
+  }
+
+  const response = await fetchImpl(GCHAT_CERTS_URL);
+  if (!response.ok) {
+    throw new Error(`Failed to fetch Google Chat certs: ${response.status}`);
+  }
+
+  const certs = await response.json() as Record<string, string>;
+  const maxAgeSeconds = parseMaxAgeSeconds(response.headers.get("cache-control")) ?? 3600;
+  cachedGChatCerts = {
+    certs,
+    expiresAt: Date.now() + (maxAgeSeconds * 1000),
+  };
+  return certs;
+}
+
+export async function verifyGChatBearerToken(
+  config: Pick<Config, "GCHAT_AUTH_AUDIENCE" | "SERVICE_BASE_URL" | "PORT">,
+  header?: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  const bearer = extractBearerToken(header);
+  if (!bearer) {
+    return false;
+  }
+
+  const audience = config.GCHAT_AUTH_AUDIENCE
+    ?? `${config.SERVICE_BASE_URL ?? `http://localhost:${config.PORT}`}/webhooks/gchat`;
+
+  try {
+    if (isProjectNumberAudience(audience)) {
+      const certs = await loadGChatCerts(fetchImpl);
+      const ticket = await gchatTokenClient.verifySignedJwtWithCertsAsync(
+        bearer,
+        certs,
+        audience,
+        [GCHAT_ISSUER],
+      );
+      const payload = ticket.getPayload();
+      return payload?.iss === GCHAT_ISSUER && payload?.aud === audience;
+    }
+
+    const ticket = await gchatTokenClient.verifyIdToken({
+      idToken: bearer,
+      audience,
+    });
+    const payload = ticket.getPayload();
+    return !!payload?.email_verified && payload.email === GCHAT_ISSUER;
+  } catch (error) {
+    logger.warn({ error, audience }, "Failed to verify Google Chat bearer token");
+    return false;
+  }
+}
+
 export function extractGChatSourceIdentifier(payload: unknown): string | undefined {
   if (!payload || typeof payload !== "object") {
     return undefined;
@@ -42,7 +133,6 @@ export async function resolveGChatWebhookTokenForRequest(
   credentialResolver: CredentialResolver | null,
   options: {
     sourceIdentifier?: string;
-    requestTenantId?: string;
   },
 ): Promise<string | null> {
   if (config.GCHAT_WEBHOOK_TOKEN) {
@@ -54,7 +144,6 @@ export async function resolveGChatWebhookTokenForRequest(
 
   const tenantId = await resolveWebhookTenantId(db, {
     explicitTenantId: config.GCHAT_TENANT_ID,
-    requestTenantId: options.requestTenantId,
     sourceType: "gchat",
     sourceIdentifier: options.sourceIdentifier,
   });
@@ -88,14 +177,17 @@ export class GChatSource implements TicketSource {
    */
   private async resolveWebhookToken(
     sourceIdentifier?: string,
-    requestTenantId?: string,
   ): Promise<string | null> {
     return resolveGChatWebhookTokenForRequest(
       this.config,
       this.db,
       this.credentialResolver,
-      { sourceIdentifier, requestTenantId },
+      { sourceIdentifier },
     );
+  }
+
+  private async verifyGoogleChatAuthorization(header?: string): Promise<boolean> {
+    return verifyGChatBearerToken(this.config, header);
   }
 
   /**
@@ -124,22 +216,24 @@ export class GChatSource implements TicketSource {
 
   registerRoutes(app: FastifyInstance): void {
     app.post("/webhooks/gchat", async (request, reply) => {
-      const requestTenantId = (request.query as Record<string, string>)?.tenantId;
       const sourceIdentifier = extractGChatSourceIdentifier(request.body);
+      const validBearer = await this.verifyGoogleChatAuthorization(request.headers.authorization);
 
-      // Verify bearer token
-      const authToken =
-        (request.query as Record<string, string>)?.token ??
-        this.extractBearerToken(request.headers.authorization);
+      if (!validBearer) {
+        if (!this.config.ALLOW_INSECURE_GCHAT_WEBHOOK_TOKEN) {
+          throw new WebhookVerificationError("Invalid Google Chat bearer token");
+        }
 
-      const expectedToken = await this.resolveWebhookToken(sourceIdentifier, requestTenantId);
-      if (!expectedToken) {
-        logger.error("No GChat webhook token configured (env or DB)");
-        throw new WebhookVerificationError("Webhook token not configured");
-      }
-
-      if (authToken !== expectedToken) {
-        throw new WebhookVerificationError("Invalid GChat webhook token");
+        const authToken = (request.query as Record<string, string>)?.token
+          ?? extractBearerToken(request.headers.authorization);
+        const expectedToken = await this.resolveWebhookToken(sourceIdentifier);
+        if (!expectedToken) {
+          logger.error("No GChat webhook token configured (env or DB)");
+          throw new WebhookVerificationError("Webhook token not configured");
+        }
+        if (authToken !== expectedToken) {
+          throw new WebhookVerificationError("Invalid GChat webhook token");
+        }
       }
 
       // Parse event
@@ -159,15 +253,22 @@ export class GChatSource implements TicketSource {
 
       // Handle ADDED_TO_SPACE — create source connection and acknowledge
       if (isAddedToSpace(event)) {
-        const explicitTenantId = this.config.GCHAT_TENANT_ID ?? requestTenantId;
+        const explicitTenantId = this.config.GCHAT_TENANT_ID;
         if (explicitTenantId) {
-          await this.tenantResolver.resolve("gchat", effectiveSourceIdentifier, {
+          await this.tenantResolver.bindSourceConnection(
+            "gchat",
+            effectiveSourceIdentifier,
             explicitTenantId,
-            metadata: { gchat_space: effectiveSourceIdentifier },
-          });
+            { gchat_space: effectiveSourceIdentifier },
+          );
           logger.info(
             { tenantId: explicitTenantId, space: effectiveSourceIdentifier },
             "GChat source connection created on ADDED_TO_SPACE",
+          );
+        } else {
+          logger.warn(
+            { space: effectiveSourceIdentifier },
+            "GChat app added to space without an explicit tenant binding",
           );
         }
         return reply
@@ -175,11 +276,12 @@ export class GChatSource implements TicketSource {
           .send({ text: "Thanks for adding me! I'll process support tickets posted here." });
       }
 
-      // Resolve tenant via TenantResolver
-      const resolved = await this.tenantResolver.resolve("gchat", effectiveSourceIdentifier, {
-        explicitTenantId: this.config.GCHAT_TENANT_ID ?? requestTenantId,
-        metadata: { gchat_space: effectiveSourceIdentifier },
+      const resolved = await this.tenantResolver.resolveExisting("gchat", effectiveSourceIdentifier, {
+        explicitTenantId: this.config.GCHAT_TENANT_ID,
       });
+      if (!resolved) {
+        throw new WebhookVerificationError("Google Chat space is not linked to a tenant");
+      }
 
       // Skip processing if the tenant has been deactivated
       if (resolved.tenantStatus === "inactive" || resolved.tenantStatus === "suspended") {
@@ -469,9 +571,5 @@ export class GChatSource implements TicketSource {
     }
 
     return enriched;
-  }
-  private extractBearerToken(header?: string): string | undefined {
-    if (!header?.startsWith("Bearer ")) return undefined;
-    return header.slice(7);
   }
 }

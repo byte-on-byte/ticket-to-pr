@@ -97,22 +97,7 @@ describe("resolveGitHubWebhookSecret", () => {
     }, {} as any, credentialResolver, {} as any)).resolves.toBeNull();
   });
 
-  it("falls back to the only configured GitHub tenant when the payload cannot identify one", async () => {
-    tenantContextState.findTenantIdByGitHubInstallationId.mockResolvedValue(null);
-    const credentialResolver = {
-      resolve: vi.fn().mockResolvedValue({ webhookSecret: "solo-secret" }),
-    } as any;
-
-    await expect(resolveGitHubWebhookSecret({
-      installation: {
-        account: {},
-      },
-    }, {} as any, credentialResolver, makeDbMock([{ tenantId: "solo-tenant" }]))).resolves.toBe("solo-secret");
-
-    expect(credentialResolver.resolve).toHaveBeenCalledWith("github", "solo-tenant");
-  });
-
-  it("does not guess when multiple GitHub tenants are configured", async () => {
+  it("does not guess when the payload cannot identify a GitHub tenant", async () => {
     tenantContextState.findTenantIdByGitHubInstallationId.mockResolvedValue(null);
     const credentialResolver = {
       resolve: vi.fn().mockRejectedValue(new Error("not found")),

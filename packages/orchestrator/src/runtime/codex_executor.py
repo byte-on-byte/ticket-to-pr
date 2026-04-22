@@ -5,13 +5,13 @@ import json
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Union
 
 from .codex_events import NormalizedEvent, parse_codex_jsonl_line
 from .materializer import MaterializedRuntime
 
 
-EventHandler = Callable[[NormalizedEvent], object | Awaitable[object]]
+EventHandler = Callable[[NormalizedEvent], Union[object, Awaitable[object]]]
 
 
 @dataclass(frozen=True)
@@ -296,10 +296,19 @@ async def _bootstrap_codex_login(*, environment, remote_paths: EnvironmentRuntim
     if not api_key:
         return
 
+    remote_api_key_path = f"{remote_paths.run_root}/.codex-api-key"
+    await environment.write_file(
+        f"{Path(remote_paths.run_root).relative_to(remote_paths.workspace_root)}/.codex-api-key",
+        api_key,
+    )
     command = (
         f"export CODEX_HOME={shlex.quote(remote_paths.codex_home)} && "
         f"export HOME={shlex.quote(remote_paths.codex_home)} && "
-        f"printf '%s\\n' {shlex.quote(api_key)} | codex login --with-api-key"
+        f"chmod 600 {shlex.quote(remote_api_key_path)} && "
+        f"cat {shlex.quote(remote_api_key_path)} | codex login --with-api-key; "
+        'status=$?; '
+        f"rm -f {shlex.quote(remote_api_key_path)}; "
+        'exit "$status"'
     )
     result = await environment.run_command(command)
     if result.exit_code != 0:

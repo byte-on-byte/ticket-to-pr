@@ -148,16 +148,30 @@ async def test_local_setup_workspace_writes_agent_env(monkeypatch, tmp_path: Pat
     env._work_dir = str(tmp_path)
     monkeypatch.setattr(env, "run_command", AsyncMock(return_value=CommandResult(stdout="", stderr="", exit_code=0)))
 
-    await env.setup_workspace(repos=[], git_token="gh-token")
+    await env.setup_workspace(repos=[], git_token="gh-token", env_vars={"OPENAI_API_KEY": "sk-test"})
 
     env_file = tmp_path / ".env.agent"
+    secret_env = tmp_path / ".ttpr-secrets.sh"
+    helper_script = tmp_path / ".git-credential-helper.sh"
     assert env_file.exists()
+    assert secret_env.exists()
+    assert helper_script.exists()
     content = env_file.read_text()
     assert "export GIT_CONFIG_GLOBAL=" in content
     assert "export GIT_AUTHOR_NAME='ticket-to-pr[bot]'" in content
     assert "export GIT_AUTHOR_EMAIL='ticket-to-pr[bot]@users.noreply.github.com'" in content
-    assert "export GITHUB_TOKEN=gh-token" in content
-    assert "export GH_TOKEN=gh-token" in content
+    assert "export GITHUB_TOKEN=gh-token" not in content
+    assert "export GH_TOKEN=gh-token" not in content
+    assert "source" in content
+
+    secret_content = secret_env.read_text()
+    assert "export GITHUB_TOKEN=gh-token" in secret_content
+    assert "export GH_TOKEN=gh-token" in secret_content
+    assert "export OPENAI_API_KEY=sk-test" in secret_content
+
+    helper_content = helper_script.read_text()
+    assert "gh-token" not in helper_content
+    assert ".ttpr-secrets.sh" in helper_content
 
 
 @pytest.mark.asyncio
@@ -196,8 +210,17 @@ async def test_e2b_setup_workspace_writes_agent_env_and_gh_shim():
     assert 'export PATH="/home/user/.local/bin:/usr/local/bin:$PATH"' in env_file
     assert "export GIT_CONFIG_GLOBAL=/home/user/.gitconfig" in env_file
     assert "export GIT_AUTHOR_NAME='ticket-to-pr[bot]'" in env_file
-    assert "export GITHUB_TOKEN=gh-token" in env_file
-    assert "export GH_TOKEN=gh-token" in env_file
+    assert "export GITHUB_TOKEN=gh-token" not in env_file
+    assert "export GH_TOKEN=gh-token" not in env_file
+    assert "source /home/user/workspace/.ttpr-secrets.sh" in env_file
+
+    secret_env = env._sandbox.files.writes["/home/user/workspace/.ttpr-secrets.sh"]
+    assert "export GITHUB_TOKEN=gh-token" in secret_env
+    assert "export GH_TOKEN=gh-token" in secret_env
+
+    helper_script = env._sandbox.files.writes["/home/user/workspace/.git-credential-helper.sh"]
+    assert "gh-token" not in helper_script
+    assert "source /home/user/workspace/.ttpr-secrets.sh" in helper_script
 
     gh_shim = env._sandbox.files.writes["/home/user/.local/bin/gh"]
     system_gh_shim = env._sandbox.files.writes["/usr/local/bin/gh"]
@@ -206,6 +229,109 @@ async def test_e2b_setup_workspace_writes_agent_env_and_gh_shim():
     assert system_gh_shim == gh_shim
     assert any(cmd == "chmod 755 /home/user/.local/bin/gh" for cmd in env._sandbox.commands.commands)
     assert any(cmd == "chmod 755 /usr/local/bin/gh" for cmd in env._sandbox.commands.commands)
+    assert any(cmd == "chmod 600 /home/user/workspace/.ttpr-secrets.sh" for cmd in env._sandbox.commands.commands)
+    assert any(cmd == "chmod 700 /home/user/workspace/.git-credential-helper.sh" for cmd in env._sandbox.commands.commands)
+    assert all("gh auth login" not in cmd for cmd in env._sandbox.commands.commands)
+
+
+@pytest.mark.asyncio
+async def test_ssh_setup_workspace_writes_secret_env_without_shell_token_leak(monkeypatch):
+    fake_asyncssh = types.SimpleNamespace(
+        SSHClientConnection=object,
+        TimeoutError=type("TimeoutError", (Exception,), {}),
+        BreakReceived=type("BreakReceived", (Exception,), {}),
+        PIPE=object(),
+        connect=AsyncMock(),
+        import_private_key=lambda key: key,
+    )
+    monkeypatch.setitem(sys.modules, "asyncssh", fake_asyncssh)
+
+    ssh_module = importlib.import_module("src.environments.ssh_backend")
+    ssh_module = importlib.reload(ssh_module)
+    SSHEnvironment = ssh_module.SSHEnvironment
+
+    class FakeRemoteFile:
+        def __init__(self, sink: dict[str, str], path: str) -> None:
+            self._sink = sink
+            self._path = path
+            self._chunks: list[str | bytes] = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            if self._chunks and isinstance(self._chunks[0], bytes):
+                self._sink[self._path] = b"".join(self._chunks).decode()
+            else:
+                self._sink[self._path] = "".join(self._chunks)
+
+        async def write(self, content):
+            self._chunks.append(content)
+
+    class FakeSftp:
+        def __init__(self) -> None:
+            self.writes: dict[str, str] = {}
+            self.modes: dict[str, int] = {}
+
+        async def makedirs(self, _path: str, exist_ok: bool = False):
+            return None
+
+        def open(self, path: str, _mode: str):
+            return FakeRemoteFile(self.writes, path)
+
+        async def chmod(self, path: str, mode: int):
+            self.modes[path] = mode
+
+        def exit(self):
+            return None
+
+        def wait_closed(self):
+            return None
+
+    class FakeConn:
+        def __init__(self) -> None:
+            self.commands: list[str] = []
+            self.sftp = FakeSftp()
+
+        async def run(self, cmd: str, timeout=None, check: bool = False):
+            self.commands.append(cmd)
+            if cmd == 'printf %s "$HOME"':
+                return SimpleNamespace(stdout="/home/ubuntu", stderr="", returncode=0)
+            return SimpleNamespace(stdout="", stderr="", returncode=0)
+
+        async def start_sftp_client(self):
+            return self.sftp
+
+    env = SSHEnvironment()
+    env._conn = FakeConn()
+    env._work_dir = "/srv/ticket-workspaces/session-1"
+    env._username = "ubuntu"
+
+    await env.setup_workspace(
+        repos=[],
+        git_token="gh-token",
+        env_vars={"OPENAI_API_KEY": "sk-test"},
+    )
+
+    env_file = env._conn.sftp.writes["/srv/ticket-workspaces/session-1/.env.agent"]
+    assert "export GITHUB_TOKEN=gh-token" not in env_file
+    assert "export GH_TOKEN=gh-token" not in env_file
+    assert "source /srv/ticket-workspaces/session-1/.ttpr-secrets.sh" in env_file
+
+    secret_env = env._conn.sftp.writes["/srv/ticket-workspaces/session-1/.ttpr-secrets.sh"]
+    assert "export GITHUB_TOKEN=gh-token" in secret_env
+    assert "export GH_TOKEN=gh-token" in secret_env
+    assert "export OPENAI_API_KEY=sk-test" in secret_env
+    assert env._conn.sftp.modes["/srv/ticket-workspaces/session-1/.ttpr-secrets.sh"] == 0o600
+
+    helper_script = env._conn.sftp.writes["/srv/ticket-workspaces/session-1/.git-credential-helper.sh"]
+    assert "gh-token" not in helper_script
+    assert "source /srv/ticket-workspaces/session-1/.ttpr-secrets.sh" in helper_script
+    assert env._conn.sftp.modes["/srv/ticket-workspaces/session-1/.git-credential-helper.sh"] == 0o700
+
+    assert any("git config --global credential.helper" in cmd for cmd in env._conn.commands)
+    assert all("gh auth login" not in cmd for cmd in env._conn.commands)
+    assert all("gh-token" not in cmd for cmd in env._conn.commands)
 
 
 @pytest.mark.asyncio

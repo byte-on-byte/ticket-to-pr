@@ -20,6 +20,65 @@ export interface ResolvedTenant {
 export class TenantResolver {
   constructor(private db: NodePgDatabase<any>) {}
 
+  async resolveExisting(
+    sourceType: string,
+    sourceIdentifier: string,
+    opts: ResolveOptions = {},
+  ): Promise<ResolvedTenant | null> {
+    const log = logger.child({ sourceType, sourceIdentifier });
+
+    if (opts.explicitTenantId) {
+      const [tenantRow] = await this.db
+        .select({ status: tenants.status })
+        .from(tenants)
+        .where(eq(tenants.tenantId, opts.explicitTenantId))
+        .limit(1);
+      return {
+        tenantId: opts.explicitTenantId,
+        source: "config_override",
+        tenantStatus: tenantRow?.status ?? null,
+      };
+    }
+
+    const existing = await this.db
+      .select({ tenantId: sourceConnections.tenantId })
+      .from(sourceConnections)
+      .where(
+        and(
+          eq(sourceConnections.sourceType, sourceType),
+          eq(sourceConnections.sourceIdentifier, sourceIdentifier),
+        ),
+      )
+      .limit(1);
+
+    if (existing.length === 0) {
+      log.warn("No existing tenant binding found for source");
+      return null;
+    }
+
+    const [tenantRow] = await this.db
+      .select({ status: tenants.status })
+      .from(tenants)
+      .where(eq(tenants.tenantId, existing[0].tenantId))
+      .limit(1);
+
+    return {
+      tenantId: existing[0].tenantId,
+      source: "connection_lookup",
+      tenantStatus: tenantRow?.status ?? null,
+    };
+  }
+
+  async bindSourceConnection(
+    sourceType: string,
+    sourceIdentifier: string,
+    tenantId: string,
+    metadata?: Record<string, unknown>,
+  ): Promise<void> {
+    await this.upsertTenant(tenantId, {});
+    await this.upsertConnection(sourceType, sourceIdentifier, tenantId, metadata);
+  }
+
   async resolve(
     sourceType: string,
     sourceIdentifier: string,

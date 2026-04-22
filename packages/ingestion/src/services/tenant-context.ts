@@ -88,7 +88,6 @@ export async function resolveWebhookTenantId(
   },
 ): Promise<string | null> {
   return normalizeTenantId(options.explicitTenantId)
-    ?? normalizeTenantId(options.requestTenantId)
     ?? await findTenantIdForSourceConnection(
       db,
       options.sourceType,

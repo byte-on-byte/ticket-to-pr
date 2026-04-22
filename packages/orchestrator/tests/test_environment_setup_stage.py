@@ -156,7 +156,7 @@ async def test_environment_setup_stage_provisions_environment_and_creates_sessio
     assert result.sandbox_session is environment
     assert environment.setup_calls == [
         {
-            "repos": [("https://x-access-token:gh-token@github.com/acme/api.git", "main")],
+            "repos": [("https://github.com/acme/api.git", "main")],
             "git_user_name": "ticket-to-pr[bot]",
             "git_user_email": "ticket-to-pr[bot]@users.noreply.github.com",
             "git_token": "gh-token",

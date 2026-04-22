@@ -1067,7 +1067,7 @@ document.addEventListener("alpine:init", () => {
           throw new Error(data.error || `HTTP ${response.status}`);
         this.success = "Service account uploaded successfully!";
         this.webhookInfo = {
-          token: data.webhookToken,
+          endpoint: data.webhookEndpoint || `${this.webhookBaseUrl}/webhooks/gchat`,
           projectId: data.projectId,
         };
       } catch (err) {
@@ -1501,6 +1501,8 @@ document.addEventListener("alpine:init", () => {
     sshPort: "22",
     sshUsername: "ubuntu",
     sshPrivateKey: "",
+    sshKnownHostsPath: "",
+    sshAllowInsecureHostKey: false,
     dockerImage: "",
     dockerMemory: "",
     e2bApiKey: "",
@@ -1541,6 +1543,8 @@ document.addEventListener("alpine:init", () => {
       this.sshPort = "22";
       this.sshUsername = "ubuntu";
       this.sshPrivateKey = "";
+      this.sshKnownHostsPath = "";
+      this.sshAllowInsecureHostKey = false;
       this.dockerImage = "";
       this.dockerMemory = "";
       this.e2bApiKey = "";
@@ -1556,6 +1560,8 @@ document.addEventListener("alpine:init", () => {
           if (this.sshPort && this.sshPort !== "22") cfg.port = parseInt(this.sshPort, 10);
           if (this.sshUsername) cfg.username = this.sshUsername;
           if (this.sshPrivateKey) cfg.private_key = this.sshPrivateKey;
+          if (this.sshKnownHostsPath) cfg.known_hosts_path = this.sshKnownHostsPath;
+          if (this.sshAllowInsecureHostKey) cfg.allow_insecure_host_key = true;
           return cfg;
         }
         case "docker": {
@@ -1588,7 +1594,11 @@ document.addEventListener("alpine:init", () => {
         case "ssh": {
           const user = cfg.username || "ubuntu";
           const port = cfg.port && cfg.port !== 22 ? `:${cfg.port}` : "";
-          return cfg.host ? `${user}@${cfg.host}${port}` : "";
+          const flags = [];
+          if (cfg.known_hosts_path) flags.push("known hosts");
+          if (cfg.allow_insecure_host_key) flags.push("insecure host key");
+          const suffix = flags.length > 0 ? ` (${flags.join(", ")})` : "";
+          return cfg.host ? `${user}@${cfg.host}${port}${suffix}` : "";
         }
         case "docker":
           return cfg.image || "";

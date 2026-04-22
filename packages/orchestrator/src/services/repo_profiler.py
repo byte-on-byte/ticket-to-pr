@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -14,6 +16,14 @@ from src.shared.logger import logger
 MAX_FILE_BYTES = 3000
 MAX_TREE_LINES = 80
 MAX_TREE_DEPTH = 2
+
+
+def _redact_sensitive_text(text: str, secrets: list[str]) -> str:
+    redacted = text
+    for secret in secrets:
+        if secret:
+            redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted
 
 
 def _read_file_truncated(path: Path, max_bytes: int = MAX_FILE_BYTES) -> str | None:
@@ -101,6 +111,26 @@ Infer lint/test/build commands from package.json scripts, pyproject.toml, Makefi
 If you cannot determine a field, use null or empty array."""
 
 
+OpenAIClient = getattr(openai, "OpenAI", None)
+
+
+def _create_profile_response(*, api_key: str, prompt: str):
+    if OpenAIClient is not None:
+        client = OpenAIClient(api_key=api_key)
+        return client.chat.completions.create(
+            model=settings.openai_model,
+            max_tokens=1024,
+            messages=[{"role": "user", "content": prompt}],
+        )
+
+    openai.api_key = api_key
+    return openai.ChatCompletion.create(
+        model=settings.openai_model,
+        max_tokens=1024,
+        messages=[{"role": "user", "content": prompt}],
+    )
+
+
 async def generate_profile_for_repo(
     repo_name: str,
     clone_url: str,
@@ -114,32 +144,45 @@ async def generate_profile_for_repo(
     with tempfile.TemporaryDirectory() as tmpdir:
         repo_dir = Path(tmpdir) / "repo"
 
-        # Inject auth token for private repos
-        effective_url = clone_url
+        clone_args = [
+            "git",
+            "clone",
+            "--depth",
+            "1",
+            "--branch",
+            branch,
+            "--single-branch",
+        ]
+        redact_candidates = [auth_token or ""]
+        clone_env = None
         if auth_token and clone_url.startswith("https://"):
-            effective_url = clone_url.replace(
-                "https://", f"https://x-access-token:{auth_token}@"
-            )
+            basic_auth = base64.b64encode(
+                f"x-access-token:{auth_token}".encode("utf-8")
+            ).decode("ascii")
+            redact_candidates.append(basic_auth)
+            clone_env = {
+                **os.environ,
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "http.extraHeader",
+                "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic_auth}",
+            }
 
         # Shallow clone
         try:
             subprocess.run(
-                [
-                    "git", "clone",
-                    "--depth", "1",
-                    "--branch", branch,
-                    "--single-branch",
-                    effective_url,
-                    str(repo_dir),
-                ],
+                [*clone_args, clone_url, str(repo_dir)],
                 capture_output=True,
                 text=True,
                 timeout=120,
                 check=True,
+                env=clone_env,
             )
         except subprocess.CalledProcessError as e:
-            log.error("Git clone failed", stderr=e.stderr[:500])
-            raise RuntimeError(f"Failed to clone {repo_name}: {e.stderr[:200]}")
+            safe_stderr = _redact_sensitive_text(e.stderr[:500], redact_candidates)
+            log.error("Git clone failed", stderr=safe_stderr)
+            raise RuntimeError(
+                f"Failed to clone {repo_name}: {_redact_sensitive_text(e.stderr[:200], redact_candidates)}"
+            )
 
         # Read project files
         project_files = _detect_project_files(repo_dir)
@@ -159,11 +202,9 @@ async def generate_profile_for_repo(
     )
 
     effective_key = openai_api_key or settings.openai_api_key
-    client = openai.OpenAI(api_key=effective_key)
-    response = client.chat.completions.create(
-        model=settings.openai_model,
-        max_tokens=1024,
-        messages=[{"role": "user", "content": prompt}],
+    response = _create_profile_response(
+        api_key=effective_key,
+        prompt=prompt,
     )
 
     response_text = response.choices[0].message.content.strip()

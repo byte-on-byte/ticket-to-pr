@@ -185,28 +185,40 @@ def test_build_resume_command_unknown_raises():
 @pytest.mark.asyncio
 async def test_write_agent_credentials_codex():
     env = AsyncMock()
+    env.read_file.return_value = ""
     env.run_command.return_value = MagicMock(exit_code=0)
     agent = EnvironmentCodingAgent("codex", env, {"apiKey": "sk-test"})
     await agent._write_agent_credentials()
     cmd = env.run_command.call_args[0][0]
     assert "codex login --with-api-key" in cmd
-    assert "sk-test" in cmd
+    assert "sk-test" not in cmd
+    env.write_file.assert_any_call(".ttpr-codex-api-key", "sk-test")
 
 
 @pytest.mark.asyncio
 async def test_write_agent_credentials_claude():
     env = AsyncMock()
+    env.read_file.return_value = "export PATH=/usr/local/bin:$PATH\n"
     env.run_command.return_value = MagicMock(exit_code=0)
     agent = EnvironmentCodingAgent("claude_code", env, {"apiKey": "sk-ant-test"})
     await agent._write_agent_credentials()
-    cmd = env.run_command.call_args[0][0]
-    assert "export ANTHROPIC_API_KEY=sk-ant-test" in cmd
+    env.write_file.assert_any_call(
+        ".ttpr-agent-secrets.sh",
+        "export ANTHROPIC_API_KEY=sk-ant-test\n",
+    )
+    env.write_file.assert_any_call(
+        ".env.agent",
+        "export PATH=/usr/local/bin:$PATH\n"
+        "test -f .ttpr-agent-secrets.sh && source .ttpr-agent-secrets.sh\n",
+    )
+    env.run_command.assert_called_once_with("chmod 600 .ttpr-agent-secrets.sh")
 
 
 @pytest.mark.asyncio
 async def test_write_agent_credentials_claude_oauth():
     """OAuth auth: should write CLAUDE_CODE_OAUTH_TOKEN, unset ANTHROPIC_API_KEY, create onboarding file."""
     env = AsyncMock()
+    env.read_file.return_value = ""
     env.run_command.return_value = MagicMock(exit_code=0)
     agent = EnvironmentCodingAgent("claude_code", env, {
         "authMethod": "oauth",
@@ -215,15 +227,17 @@ async def test_write_agent_credentials_claude_oauth():
     })
     await agent._write_agent_credentials()
 
-    # Should have two run_command calls: one for .env.agent, one for onboarding
+    env.write_file.assert_any_call(
+        ".ttpr-agent-secrets.sh",
+        "export CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-test-token\nunset ANTHROPIC_API_KEY\n",
+    )
+    env.write_file.assert_any_call(
+        ".env.agent",
+        "test -f .ttpr-agent-secrets.sh && source .ttpr-agent-secrets.sh\n",
+    )
+
     assert env.run_command.call_count == 2
-
-    # First call: write to .env.agent
-    env_cmd = env.run_command.call_args_list[0][0][0]
-    assert "export CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-test-token" in env_cmd
-    assert "unset ANTHROPIC_API_KEY" in env_cmd
-
-    # Second call: create onboarding file
+    assert env.run_command.call_args_list[0][0][0] == "chmod 600 .ttpr-agent-secrets.sh"
     onboarding_cmd = env.run_command.call_args_list[1][0][0]
     assert "~/.claude.json" in onboarding_cmd
     assert "hasCompletedOnboarding" in onboarding_cmd

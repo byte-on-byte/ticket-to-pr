@@ -15,8 +15,8 @@ import { tenants } from "../../db/schema.js";
 import { logger, type Logger } from "../../shared/logger.js";
 import {
   resolveConfiguredTenantId,
-  resolveOperationalTenantId,
 } from "../../services/tenant-context.js";
+import { resolveAuthorizedTenantId } from "../../admin/security.js";
 
 const GCHAT_DRAFT_KEYS = [
   "draftMode",
@@ -94,6 +94,10 @@ function applyDraft(
   };
 }
 
+function buildGChatWebhookEndpoint(baseUrl: string): string {
+  return `${baseUrl}/webhooks/gchat`;
+}
+
 export class GChatProvider implements IntegrationProvider {
   readonly manifest: IntegrationManifest = {
     id: "gchat",
@@ -106,10 +110,10 @@ export class GChatProvider implements IntegrationProvider {
     configFields: [
       {
         key: "webhookToken",
-        label: "Webhook Verification Token",
+        label: "Legacy Webhook Token",
         type: "password",
-        required: true,
-        helpText: "Token to verify incoming Chat webhook requests",
+        required: false,
+        helpText: "Optional fallback for local testing. Production should rely on Google-signed bearer verification.",
       },
       {
         key: "serviceAccountKey",
@@ -152,7 +156,11 @@ export class GChatProvider implements IntegrationProvider {
   registerRoutes(app: FastifyInstance): void {
     app.get("/api/admin/integrations/gchat/draft", async (request, reply) => {
       const query = request.query as { tenantId?: string } | undefined;
-      const tenantId = query?.tenantId ?? await this.getDefaultTenantId();
+      const tenantId = await resolveAuthorizedTenantId(
+        request,
+        this.db,
+        query?.tenantId ?? resolveConfiguredTenantId(this.config),
+      );
       const stored = await resolveStoredCredentials(this.credentialResolver, tenantId);
 
       return reply.send({
@@ -169,7 +177,11 @@ export class GChatProvider implements IntegrationProvider {
         oauthClientId?: string;
         oauthClientSecret?: string;
       };
-      const tenantId = body?.tenantId ?? await this.getDefaultTenantId();
+      const tenantId = await resolveAuthorizedTenantId(
+        request,
+        this.db,
+        body?.tenantId ?? resolveConfiguredTenantId(this.config),
+      );
       const draft: GChatDraft = {
         mode: body?.mode ?? null,
         step: body?.step ?? 1,
@@ -198,7 +210,11 @@ export class GChatProvider implements IntegrationProvider {
         serviceAccountKey?: string;
       };
 
-      const tenantId = body?.tenantId ?? await this.getDefaultTenantId();
+      const tenantId = await resolveAuthorizedTenantId(
+        request,
+        this.db,
+        body?.tenantId ?? resolveConfiguredTenantId(this.config),
+      );
       const keyJson = body?.serviceAccountKey;
 
       if (!keyJson) {
@@ -214,16 +230,19 @@ export class GChatProvider implements IntegrationProvider {
           });
         }
 
-        // Auto-generate webhook token if not provided
-        const webhookToken = randomBytes(32).toString("hex");
+        const webhookToken = this.config.ALLOW_INSECURE_GCHAT_WEBHOOK_TOKEN
+          ? randomBytes(32).toString("hex")
+          : "";
 
         const stored = await resolveStoredCredentials(this.credentialResolver, tenantId);
         const credentials: Record<string, string> = {
           ...stripDraftCredentials(stored),
           serviceAccountKey: keyJson,
           gcpProjectId: parsed.project_id,
-          webhookToken,
         };
+        if (webhookToken) {
+          credentials.webhookToken = webhookToken;
+        }
 
         if (this.credentialResolver) {
           await this.credentialResolver.store("gchat", tenantId, credentials);
@@ -238,7 +257,9 @@ export class GChatProvider implements IntegrationProvider {
           success: true,
           projectId: parsed.project_id,
           clientEmail: parsed.client_email,
-          webhookToken,
+          webhookEndpoint: buildGChatWebhookEndpoint(
+            this.config.SERVICE_BASE_URL ?? `http://localhost:${this.config.PORT}`,
+          ),
         });
       } catch (err) {
         if (err instanceof SyntaxError) {
@@ -262,7 +283,11 @@ export class GChatProvider implements IntegrationProvider {
       const log = logger.child({ integration: "gchat", flow: "oauth-exchange" });
 
       const code = body?.code;
-      const tenantId = body?.tenantId ?? await this.getDefaultTenantId();
+      const tenantId = await resolveAuthorizedTenantId(
+        request,
+        this.db,
+        body?.tenantId ?? resolveConfiguredTenantId(this.config),
+      );
       const gcpProjectId = body?.gcpProjectId;
       const redirectUri = body?.redirectUri || new URL(this.config.SERVICE_BASE_URL ?? `http://localhost:${this.config.PORT ?? 3000}`).origin;
 
@@ -303,16 +328,18 @@ export class GChatProvider implements IntegrationProvider {
           refresh_token?: string;
         };
 
-        const webhookToken = randomBytes(32).toString("hex");
-
         const stored = await resolveStoredCredentials(this.credentialResolver, tenantId);
         const credentials: Record<string, string> = {
           ...stripDraftCredentials(stored),
           googleAccessToken: tokenData.access_token,
           oauthClientId: clientId,
           oauthClientSecret: clientSecret,
-          webhookToken: stored.webhookToken || webhookToken,
         };
+        if (stored.webhookToken) {
+          credentials.webhookToken = stored.webhookToken;
+        } else if (this.config.ALLOW_INSECURE_GCHAT_WEBHOOK_TOKEN) {
+          credentials.webhookToken = randomBytes(32).toString("hex");
+        }
         const refreshToken = tokenData.refresh_token || stored.oauthRefreshToken || stored.googleRefreshToken;
         if (refreshToken) {
           credentials.oauthRefreshToken = refreshToken;
@@ -342,12 +369,12 @@ export class GChatProvider implements IntegrationProvider {
                   : `OAuth succeeded but GCP setup failed: ${automationResult.message}`,
                 refreshToken ? "offline" : "session",
               ),
-              webhookInfo: automationResult.credentials
-                ? {
-                    token: automationResult.credentials.webhookToken ?? credentials.webhookToken,
-                    projectId: gcpProjectId,
-                  }
-                : { token: credentials.webhookToken, projectId: gcpProjectId },
+              webhookInfo: {
+                endpoint: buildGChatWebhookEndpoint(
+                  this.config.SERVICE_BASE_URL ?? `http://localhost:${this.config.PORT}`,
+                ),
+                projectId: gcpProjectId,
+              },
               threadHistoryMode: refreshToken ? "offline" : "session",
               manualSteps: automationResult.manualSteps,
             });
@@ -359,7 +386,12 @@ export class GChatProvider implements IntegrationProvider {
                 "OAuth succeeded but GCP automation failed. You can retry from the dashboard.",
                 refreshToken ? "offline" : "session",
               ),
-              webhookInfo: { token: credentials.webhookToken, projectId: gcpProjectId },
+              webhookInfo: {
+                endpoint: buildGChatWebhookEndpoint(
+                  this.config.SERVICE_BASE_URL ?? `http://localhost:${this.config.PORT}`,
+                ),
+                projectId: gcpProjectId,
+              },
               threadHistoryMode: refreshToken ? "offline" : "session",
             });
           }
@@ -371,7 +403,11 @@ export class GChatProvider implements IntegrationProvider {
             "Google OAuth connected!",
             refreshToken ? "offline" : "session",
           ),
-          webhookInfo: { token: credentials.webhookToken },
+          webhookInfo: {
+            endpoint: buildGChatWebhookEndpoint(
+              this.config.SERVICE_BASE_URL ?? `http://localhost:${this.config.PORT}`,
+            ),
+          },
           threadHistoryMode: refreshToken ? "offline" : "session",
         });
       } catch (err) {
@@ -383,7 +419,11 @@ export class GChatProvider implements IntegrationProvider {
     // POST /api/admin/integrations/gchat/gcp-setup — automate GCP setup using OAuth token
     app.post("/api/admin/integrations/gchat/gcp-setup", async (request, reply) => {
       const body = request.body as { tenantId?: string; gcpProjectId?: string };
-      const tenantId = body?.tenantId ?? await this.getDefaultTenantId();
+      const tenantId = await resolveAuthorizedTenantId(
+        request,
+        this.db,
+        body?.tenantId ?? resolveConfiguredTenantId(this.config),
+      );
       const gcpProjectId = body?.gcpProjectId;
       const log = logger.child({ integration: "gchat", flow: "gcp-setup" });
 
@@ -511,17 +551,19 @@ export class GChatProvider implements IntegrationProvider {
 
     // privateKeyData is base64-encoded JSON key
     const serviceAccountKey = Buffer.from(keyData.privateKeyData, "base64").toString("utf-8");
-    const webhookToken = randomBytes(32).toString("hex");
-
     // Store credentials
     const stored = await resolveStoredCredentials(this.credentialResolver, tenantId);
     const credentials: Record<string, string> = {
       ...stripDraftCredentials(stored),
       serviceAccountKey,
       gcpProjectId: projectId,
-      webhookToken,
       serviceAccountEmail: saData.email,
     };
+    if (stored.webhookToken) {
+      credentials.webhookToken = stored.webhookToken;
+    } else if (this.config.ALLOW_INSECURE_GCHAT_WEBHOOK_TOKEN) {
+      credentials.webhookToken = randomBytes(32).toString("hex");
+    }
 
     if (this.credentialResolver) {
       await this.credentialResolver.store("gchat", tenantId, credentials);
@@ -535,12 +577,13 @@ export class GChatProvider implements IntegrationProvider {
       success: true,
       message: "Service account created and Chat API enabled",
       credentials: {
-        webhookToken,
+        webhookEndpoint: buildGChatWebhookEndpoint(baseUrl),
         serviceAccountEmail: saData.email,
       },
       manualSteps: [
         `Configure the Chat App in GCP Console: https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=${projectId}`,
-        `Set the webhook URL to: ${baseUrl}/webhooks/gchat?token=${webhookToken}`,
+        `Set the webhook URL to: ${buildGChatWebhookEndpoint(baseUrl)}`,
+        "Use Google Chat bearer authentication instead of a shared query token",
         "Set the app to respond to @mentions and direct messages",
       ],
     };
@@ -595,14 +638,14 @@ export class GChatProvider implements IntegrationProvider {
 
     // Env var fallback — just check file exists
     return {
-      healthy: hasServiceAccount && hasWebhookToken,
-      message: hasServiceAccount && hasWebhookToken
+      healthy: hasServiceAccount,
+      message: hasServiceAccount
         ? hasThreadReadAuth
           ? threadHistoryMode === "offline"
             ? "Google Chat configured via environment variables with durable thread-history access"
             : "Google Chat configured via environment variables with temporary thread-history access"
           : "Google Chat configured via environment variables; thread history reads need additional auth"
-        : "Partial configuration — check service account and webhook token",
+        : "Partial configuration — check service account credentials",
       details: { threadHistoryEnabled: hasThreadReadAuth, threadHistoryMode },
       checkedAt: new Date().toISOString(),
     };
@@ -634,13 +677,6 @@ export class GChatProvider implements IntegrationProvider {
     if (this.credentialResolver) {
       await this.credentialResolver.delete("gchat", tenantId);
     }
-  }
-
-  /** Resolve the current operational tenant for guided setup flows. */
-  private async getDefaultTenantId(): Promise<string> {
-    return resolveOperationalTenantId(this.db, {
-      configuredTenantId: resolveConfiguredTenantId(this.config),
-    });
   }
 
   private getThreadHistoryMode(credentials: Record<string, string>): ThreadHistoryMode {

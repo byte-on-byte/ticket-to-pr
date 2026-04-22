@@ -206,7 +206,8 @@ async def test_run_codex_bootstraps_login_with_isolated_runtime_home(tmp_path: P
     assert "export CODEX_HOME=/remote/workspace/.ttpr/runtime-123/codex-home" in environment.run_commands[0]
     assert "export HOME=/remote/workspace/.ttpr/runtime-123/codex-home" in environment.run_commands[0]
     assert "codex login --with-api-key" in environment.run_commands[0]
-    assert "sk-test-123" in environment.run_commands[0]
+    assert "sk-test-123" not in environment.run_commands[0]
+    assert (".ttpr/runtime-123/.codex-api-key", "sk-test-123") in environment.write_calls
     assert len(environment.commands) == 1
     assert result.succeeded is True
 

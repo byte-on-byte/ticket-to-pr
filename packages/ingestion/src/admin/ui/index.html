@@ -427,11 +427,12 @@
                           <div class="form-group" style="margin-bottom: 0.5rem;">
                             <label>Webhook URL (copy this):</label>
                             <div class="copy-field">
-                              <input type="text" :value="webhookBaseUrl + '/webhooks/gchat?token=' + webhookInfo.token" readonly>
-                              <button class="btn btn-secondary" @click="copyToClipboard(webhookBaseUrl + '/webhooks/gchat?token=' + webhookInfo.token, 'webhook')">
+                              <input type="text" :value="webhookInfo.endpoint || (webhookBaseUrl + '/webhooks/gchat')" readonly>
+                              <button class="btn btn-secondary" @click="copyToClipboard(webhookInfo.endpoint || (webhookBaseUrl + '/webhooks/gchat'), 'webhook')">
                                 <span x-text="copied === 'webhook' ? 'Copied!' : 'Copy'"></span>
                               </button>
                             </div>
+                            <div class="help-text">Google Chat will send a signed bearer token in the Authorization header. Query tokens are no longer required for normal production setup.</div>
                           </div>
                           <a :href="'https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=' + webhookInfo.projectId" target="_blank" class="btn btn-secondary" style="margin-top: 0.5rem;">Open GCP Console</a>
                         </div>
@@ -1251,6 +1252,18 @@
                           <label>Private Key</label>
                           <textarea x-model="editConfig.private_key" rows="3" placeholder="Paste key or leave blank"></textarea>
                         </div>
+                        <div class="form-group">
+                          <label>Known Hosts Path (optional)</label>
+                          <input type="text" x-model="editConfig.known_hosts_path" placeholder="~/.ssh/known_hosts">
+                          <div class="help-text">Use an explicit known_hosts file for strict host verification.</div>
+                        </div>
+                        <div class="form-group">
+                          <label>
+                            <input type="checkbox" x-model="editConfig.allow_insecure_host_key">
+                            Allow insecure host key verification
+                          </label>
+                          <div class="help-text">Only use for temporary testing. Production should leave this unchecked.</div>
+                        </div>
                       </div>
                     </template>
 
@@ -1361,6 +1374,18 @@
                   <div class="form-group">
                     <label>Private Key (optional)</label>
                     <textarea x-model="sshPrivateKey" rows="3" placeholder="Paste RSA/ED25519 key or leave blank for ~/.ssh auto-discovery"></textarea>
+                  </div>
+                  <div class="form-group">
+                    <label>Known Hosts Path (optional)</label>
+                    <input type="text" x-model="sshKnownHostsPath" placeholder="~/.ssh/known_hosts">
+                    <div class="help-text">Use an explicit known_hosts file for strict host verification.</div>
+                  </div>
+                  <div class="form-group">
+                    <label>
+                      <input type="checkbox" x-model="sshAllowInsecureHostKey">
+                      Allow insecure host key verification
+                    </label>
+                    <div class="help-text">Only use for temporary testing. Production should leave this unchecked.</div>
                   </div>
                 </div>
               </template>

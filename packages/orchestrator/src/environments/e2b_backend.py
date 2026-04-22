@@ -38,6 +38,27 @@ class E2BEnvironment(DevEnvironment):
         """Store config for provision/reconnect."""
         self._config = config
 
+    def _secret_env_path(self) -> str:
+        return f"{self._work_dir}/.ttpr-secrets.sh"
+
+    def _credential_helper_path(self) -> str:
+        return f"{self._work_dir}/.git-credential-helper.sh"
+
+    def _render_secret_exports(
+        self,
+        *,
+        git_token: str = "",
+        env_vars: dict[str, str] | None = None,
+    ) -> str:
+        lines: list[str] = []
+        if git_token:
+            lines.append(f"export GITHUB_TOKEN={shlex.quote(git_token)}")
+            lines.append(f"export GH_TOKEN={shlex.quote(git_token)}")
+        if env_vars:
+            for key, value in env_vars.items():
+                lines.append(f"export {key}={shlex.quote(str(value))}")
+        return "\n".join(lines) + ("\n" if lines else "")
+
     # --- Lifecycle ---
 
     async def provision(self, config: EnvironmentConfig) -> EnvironmentInfo:
@@ -151,17 +172,46 @@ class E2BEnvironment(DevEnvironment):
         self._exec(f'git config --global user.email "{git_user_email}"')
         self._exec(f"mkdir -p {self._home_dir}/.local/bin")
 
+        secret_env_file = self._secret_env_path()
+        if git_token or env_vars:
+            self._sandbox.files.write(
+                secret_env_file,
+                self._render_secret_exports(
+                    git_token=git_token,
+                    env_vars=env_vars,
+                ),
+            )
+            self._exec(f"chmod 600 {shlex.quote(secret_env_file)}")
+
         if git_token:
+            helper_path = self._credential_helper_path()
+            helper_script = textwrap.dedent(
+                f"""\
+                #!/usr/bin/env bash
+                set -euo pipefail
+
+                if [ -f {shlex.quote(secret_env_file)} ]; then
+                  source {shlex.quote(secret_env_file)}
+                fi
+
+                token="${{GITHUB_TOKEN:-${{GH_TOKEN:-}}}}"
+                if [ -z "$token" ]; then
+                  echo "Missing GitHub token for credential helper" >&2
+                  exit 1
+                fi
+
+                echo "protocol=https"
+                echo "host=github.com"
+                echo "username=x-access-token"
+                echo "password=$token"
+                """
+            )
+            self._sandbox.files.write(helper_path, helper_script)
+            self._exec(f"chmod 700 {shlex.quote(helper_path)}")
             self._exec(
-                f"git config --global credential.helper "
-                f"'!f() {{ echo \"protocol=https\"; echo \"host=github.com\"; "
-                f"echo \"username=x-access-token\"; echo \"password={git_token}\"; }}; f'"
+                f"git config --global credential.helper {shlex.quote(helper_path)}"
             )
             self._install_github_cli_shim()
-            self._exec(
-                f'PATH="{self._home_dir}/.local/bin:/usr/local/bin:$PATH" '
-                f"echo '{git_token}' | gh auth login --with-token 2>/dev/null || true"
-            )
 
         # Write .env.agent for agent tools (include absolute paths so HOME remapping is safe)
         env_lines = [
@@ -172,12 +222,10 @@ class E2BEnvironment(DevEnvironment):
             f"export GIT_COMMITTER_NAME={shlex.quote(git_user_name)}",
             f"export GIT_COMMITTER_EMAIL={shlex.quote(git_user_email)}",
         ]
-        if git_token:
-            env_lines.append(f"export GITHUB_TOKEN={shlex.quote(git_token)}")
-            env_lines.append(f"export GH_TOKEN={shlex.quote(git_token)}")
-        if env_vars:
-            for k, v in env_vars.items():
-                env_lines.append(f"export {k}={shlex.quote(str(v))}")
+        if git_token or env_vars:
+            env_lines.append(
+                f'test -f {shlex.quote(secret_env_file)} && source {shlex.quote(secret_env_file)}'
+            )
         self._sandbox.files.write(
             f"{self._work_dir}/.env.agent",
             "\n".join(env_lines) + "\n",

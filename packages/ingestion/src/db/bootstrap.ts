@@ -55,6 +55,12 @@ const schemaChecksByFilename: Record<string, readonly SchemaCheck[]> = {
   "0004_ticket_thread_snapshot.sql": [
     columnExistsCheck("tickets", "thread"),
   ],
+  "0005_admin_security_and_environment_secrets.sql": [
+    tableExistsCheck("users"),
+    tableExistsCheck("user_tenant_roles"),
+    tableExistsCheck("audit_events"),
+    columnExistsCheck("environment_configs", "encrypted_secrets"),
+  ],
 };
 
 function tableExistsCheck(tableName: string): SchemaCheck {

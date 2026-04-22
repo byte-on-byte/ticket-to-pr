@@ -64,7 +64,6 @@ describe("resolveGChatWebhookTokenForRequest", () => {
       {},
       {
         explicitTenantId: undefined,
-        requestTenantId: "request-tenant",
         sourceType: "gchat",
         sourceIdentifier: "spaces/AAA",
       },

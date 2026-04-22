@@ -134,15 +134,46 @@ class DockerEnvironment(DevEnvironment):
         await self._exec(f'git config --global user.name "{git_user_name}"')
         await self._exec(f'git config --global user.email "{git_user_email}"')
 
-        # Set up credential helper for pushing
         home_result = await self._exec('printf %s "$HOME"')
         home_dir = home_result.stdout.strip() or "/root"
+        secret_env_file = f"{self._work_dir}/.ttpr-secrets.sh"
+        if git_token or env_vars:
+            secret_lines = []
+            if git_token:
+                secret_lines.append(f"export GITHUB_TOKEN={shlex.quote(git_token)}")
+                secret_lines.append(f"export GH_TOKEN={shlex.quote(git_token)}")
+            if env_vars:
+                for key, value in env_vars.items():
+                    secret_lines.append(f"export {key}={shlex.quote(str(value))}")
+            secret_content = "\n".join(secret_lines) + "\n"
+            import base64
+            encoded_secret = base64.b64encode(secret_content.encode()).decode()
+            await self._exec(f"echo '{encoded_secret}' | base64 -d > {secret_env_file}")
+            await self._exec(f"chmod 600 {secret_env_file}")
+
+        # Set up credential helper for pushing
         if git_token:
-            await self._exec(
-                f"git config --global credential.helper '!f() {{ echo \"protocol=https\"; echo \"host=github.com\"; echo \"username=x-access-token\"; echo \"password={git_token}\"; }}; f'"
-            )
-            # Authenticate gh CLI
-            await self._exec(f"echo '{git_token}' | gh auth login --with-token 2>/dev/null || true")
+            helper_script = "\n".join([
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                f"test -f {shlex.quote(secret_env_file)} && source {shlex.quote(secret_env_file)}",
+                'token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"',
+                'if [ -z "$token" ]; then',
+                '  echo "Missing GitHub token for credential helper" >&2',
+                "  exit 1",
+                "fi",
+                'echo "protocol=https"',
+                'echo "host=github.com"',
+                'echo "username=x-access-token"',
+                'echo "password=$token"',
+                "",
+            ])
+            import base64
+            encoded_helper = base64.b64encode(helper_script.encode()).decode()
+            helper_path = f"{self._work_dir}/.git-credential-helper.sh"
+            await self._exec(f"echo '{encoded_helper}' | base64 -d > {helper_path}")
+            await self._exec(f"chmod 700 {helper_path}")
+            await self._exec(f"git config --global credential.helper '{helper_path}'")
 
         # Write .env.agent for agent tools (sourced by run_command)
         env_lines = [
@@ -153,14 +184,11 @@ class DockerEnvironment(DevEnvironment):
             f"export GIT_COMMITTER_NAME={shlex.quote(git_user_name)}",
             f"export GIT_COMMITTER_EMAIL={shlex.quote(git_user_email)}",
         ]
-        if git_token:
-            env_lines.append(f"export GITHUB_TOKEN={shlex.quote(git_token)}")
-            env_lines.append(f"export GH_TOKEN={shlex.quote(git_token)}")
-        if env_vars:
-            for k, v in env_vars.items():
-                env_lines.append(f"export {k}={shlex.quote(str(v))}")
+        if git_token or env_vars:
+            env_lines.append(
+                f"test -f {shlex.quote(secret_env_file)} && source {shlex.quote(secret_env_file)}"
+            )
         env_content = "\n".join(env_lines) + "\n"
-        import base64
         encoded = base64.b64encode(env_content.encode()).decode()
         await self._exec(f"echo '{encoded}' | base64 -d > {self._work_dir}/.env.agent")
 

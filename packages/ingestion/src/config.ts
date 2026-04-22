@@ -61,7 +61,25 @@ const configSchema = z.object({
   // Admin / Integration Onboarding
   ENCRYPTION_KEY: z.string().optional(), // 64-char hex string for AES-256-GCM
   ADMIN_API_KEY: z.string().optional(),
+  ADMIN_AUTH_MODE: z
+    .enum(["disabled", "api_key", "proxy_header", "hybrid"])
+    .optional(),
+  ADMIN_SESSION_SECRET: z.string().optional(),
+  ADMIN_PROXY_EMAIL_HEADER: z.string().default("x-forwarded-email"),
+  ADMIN_PROXY_NAME_HEADER: z.string().default("x-forwarded-name"),
+  ADMIN_PLATFORM_ADMIN_EMAILS: z.string().optional(),
   SERVICE_BASE_URL: z.string().optional(), // e.g., https://your-domain.com
+
+  // Google Chat webhook verification
+  GCHAT_AUTH_AUDIENCE: z.string().optional(),
+  ALLOW_INSECURE_GCHAT_WEBHOOK_TOKEN: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  ALLOW_INSECURE_ZENDESK_WEBHOOK_TOKEN: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
 
   // Environment backends (non-interactive setup)
   DEFAULT_ENVIRONMENT_BACKEND: z.string().optional(), // local, docker, ssh, e2b

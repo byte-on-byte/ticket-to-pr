@@ -23,7 +23,6 @@ export async function resolveZendeskWebhookCredentialsForRequest(
   credentialResolver: CredentialResolver | null,
   options: {
     subdomain?: string;
-    requestTenantId?: string;
   },
 ): Promise<{
   webhookToken: string | null;
@@ -38,7 +37,6 @@ export async function resolveZendeskWebhookCredentialsForRequest(
 
   const tenantId = await resolveWebhookTenantId(db, {
     explicitTenantId: config.ZENDESK_TENANT_ID,
-    requestTenantId: options.requestTenantId,
     sourceType: "zendesk",
     sourceIdentifier: options.subdomain,
   });
@@ -78,7 +76,6 @@ export class ZendeskSource implements TicketSource {
    */
   private async resolveWebhookCredentials(
     subdomain?: string,
-    requestTenantId?: string,
   ): Promise<{
     webhookToken: string | null;
     webhookSecret: string | null;
@@ -87,7 +84,7 @@ export class ZendeskSource implements TicketSource {
       this.config,
       this.db,
       this.credentialResolver,
-      { subdomain, requestTenantId },
+      { subdomain },
     );
   }
 
@@ -111,21 +108,27 @@ export class ZendeskSource implements TicketSource {
 
   registerRoutes(app: FastifyInstance): void {
     app.post("/webhooks/zendesk", async (request, reply) => {
-      const requestTenantId = (request.query as Record<string, string>)?.tenantId;
       const subdomain =
         typeof request.body === "object" && request.body
           ? (request.body as { account?: { subdomain?: string } }).account?.subdomain
           : undefined;
       const { webhookToken, webhookSecret } = await this.resolveWebhookCredentials(
         subdomain,
-        requestTenantId,
       );
 
       // Auth strategy 1: URL-based token (works on all Zendesk plans)
       const queryToken = (request.query as Record<string, string>)?.token;
       let authenticated = false;
 
-      if (queryToken && webhookToken) {
+      if (queryToken) {
+        if (!this.config.ALLOW_INSECURE_ZENDESK_WEBHOOK_TOKEN) {
+          logger.warn("Zendesk query-token webhook authentication is disabled");
+          throw new WebhookVerificationError("Zendesk query-token authentication is disabled");
+        }
+        if (!webhookToken) {
+          logger.error("No Zendesk webhook token configured");
+          throw new WebhookVerificationError("Webhook token not configured");
+        }
         if (queryToken === webhookToken) {
           authenticated = true;
         } else {
@@ -183,10 +186,12 @@ export class ZendeskSource implements TicketSource {
 
       const sourceIdentifier =
         parsed.data.account?.subdomain ?? this.config.ZENDESK_SUBDOMAIN ?? "default";
-      const resolved = await this.tenantResolver.resolve("zendesk", sourceIdentifier, {
-        explicitTenantId: this.config.ZENDESK_TENANT_ID ?? requestTenantId,
-        metadata: { zendesk_subdomain: sourceIdentifier },
+      const resolved = await this.tenantResolver.resolveExisting("zendesk", sourceIdentifier, {
+        explicitTenantId: this.config.ZENDESK_TENANT_ID,
       });
+      if (!resolved) {
+        throw new WebhookVerificationError("Zendesk source is not linked to a tenant");
+      }
 
       // Skip processing if the tenant has been deactivated
       if (resolved.tenantStatus === "inactive" || resolved.tenantStatus === "suspended") {
@@ -356,6 +361,11 @@ export class ZendeskSource implements TicketSource {
     body: string,
     secret: string,
   ): boolean {
+    const parsedTimestamp = Number.parseInt(timestamp, 10);
+    if (!Number.isFinite(parsedTimestamp) || Math.abs(Date.now() / 1000 - parsedTimestamp) > 300) {
+      return false;
+    }
+
     const signBody = timestamp + body;
     const hmac = createHmac("sha256", secret).update(signBody).digest("base64");
 
@@ -373,6 +383,11 @@ export function verifyZendeskSignature(
   body: string,
   secret: string,
 ): boolean {
+  const parsedTimestamp = Number.parseInt(timestamp, 10);
+  if (!Number.isFinite(parsedTimestamp) || Math.abs(Date.now() / 1000 - parsedTimestamp) > 300) {
+    return false;
+  }
+
   const signBody = timestamp + body;
   const hmac = createHmac("sha256", secret).update(signBody).digest("base64");
 

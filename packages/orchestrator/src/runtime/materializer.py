@@ -3,12 +3,16 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import tomllib
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 compatibility for local test envs
+    import toml as tomllib
 
 from .spec import BundleRef, RuntimeSpec
 
@@ -325,7 +329,7 @@ def _format_toml_value(value: Any) -> str:
         return json.dumps(value)
     if isinstance(value, bool):
         return "true" if value else "false"
-    if isinstance(value, int | float):
+    if isinstance(value, (int, float)):
         return str(value)
     if isinstance(value, list):
         return "[" + ", ".join(_format_toml_value(item) for item in value) + "]"

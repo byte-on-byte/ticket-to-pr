@@ -95,7 +95,7 @@ class TestGenerateProfileForRepo:
         mock_response.choices[0].message.content = json.dumps(expected_profile)
 
         with patch("src.services.repo_profiler.subprocess.run") as mock_run, \
-             patch("src.services.repo_profiler.openai.OpenAI") as MockOpenAI, \
+             patch("src.services.repo_profiler.OpenAIClient") as MockOpenAI, \
              patch("src.services.repo_profiler._detect_project_files") as mock_detect, \
              patch("src.services.repo_profiler._get_directory_tree") as mock_tree:
 
@@ -117,6 +117,9 @@ class TestGenerateProfileForRepo:
         assert profile["purpose"] == "A test web application"
         assert "TypeScript" in profile["tech_stack"]
         assert profile["lint_command"] == "npm run lint"
+        clone_env = mock_run.call_args.kwargs["env"]
+        assert clone_env["GIT_CONFIG_KEY_0"] == "http.extraHeader"
+        assert "test-token" not in " ".join(mock_run.call_args.args[0])
 
     @pytest.mark.asyncio
     async def test_clone_failure_raises(self):

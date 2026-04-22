@@ -1,6 +1,8 @@
 import "dotenv/config";
 import Fastify from "fastify";
 import { eq } from "drizzle-orm";
+import fastifyHelmet from "@fastify/helmet";
+import fastifyRateLimit from "@fastify/rate-limit";
 import { loadConfig } from "./config.js";
 import { logger } from "./shared/logger.js";
 import { AppError } from "./shared/errors.js";
@@ -34,6 +36,16 @@ import { ensureDatabaseSchema } from "./db/bootstrap.js";
 async function main() {
   const config = loadConfig();
   const app = Fastify({ logger: false });
+  await app.register(fastifyHelmet, {
+    contentSecurityPolicy: false,
+    crossOriginEmbedderPolicy: false,
+  });
+  await app.register(fastifyRateLimit, {
+    global: true,
+    max: config.NODE_ENV === "test" ? 1000 : 300,
+    timeWindow: 60 * 1000,
+    skipOnError: true,
+  });
 
   // Global error handler — ensures AppError subclasses return the correct HTTP status
   app.setErrorHandler((error, request, reply) => {

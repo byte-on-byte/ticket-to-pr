@@ -1,11 +1,15 @@
 import json
-import tomllib
 from pathlib import Path
 
 import pytest
 
 from src.runtime.materializer import materialize_runtime
 from src.runtime.spec import BundleRef, RuntimeSpec
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 compatibility for local test envs
+    import toml as tomllib
 
 
 def test_materialize_runtime_merges_config_and_mounts_bundles(tmp_path: Path):

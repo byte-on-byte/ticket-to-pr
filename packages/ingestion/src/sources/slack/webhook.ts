@@ -43,7 +43,8 @@ export function verifySlackSignature(
 ): boolean {
   // Reject requests older than 5 minutes to prevent replay attacks
   const now = Math.floor(Date.now() / 1000);
-  if (Math.abs(now - parseInt(timestamp, 10)) > 300) {
+  const parsedTimestamp = Number.parseInt(timestamp, 10);
+  if (!Number.isFinite(parsedTimestamp) || Math.abs(now - parsedTimestamp) > 300) {
     return false;
   }
 
@@ -66,7 +67,6 @@ export async function resolveSlackSigningSecretForRequest(
   credentialResolver: CredentialResolver | null,
   options: {
     teamId?: string;
-    requestTenantId?: string;
   },
 ): Promise<string | null> {
   if (config.SLACK_SIGNING_SECRET) {
@@ -78,7 +78,6 @@ export async function resolveSlackSigningSecretForRequest(
 
   const tenantId = await resolveWebhookTenantId(db, {
     explicitTenantId: config.SLACK_TENANT_ID,
-    requestTenantId: options.requestTenantId,
     sourceType: "slack",
     sourceIdentifier: options.teamId,
   });
@@ -114,13 +113,12 @@ export class SlackSource implements TicketSource {
    */
   private async resolveSigningSecret(
     teamId?: string,
-    requestTenantId?: string,
   ): Promise<string | null> {
     return resolveSlackSigningSecretForRequest(
       this.config,
       this.db,
       this.credentialResolver,
-      { teamId, requestTenantId },
+      { teamId },
     );
   }
 
@@ -156,8 +154,7 @@ export class SlackSource implements TicketSource {
         typeof request.body === "object" && request.body
           ? (request.body as { team_id?: string }).team_id
           : undefined;
-      const requestTenantId = (request.query as Record<string, string>)?.tenantId;
-      const signingSecret = await this.resolveSigningSecret(teamId, requestTenantId);
+      const signingSecret = await this.resolveSigningSecret(teamId);
       if (!signingSecret) {
         throw new WebhookVerificationError("Slack signing secret not configured");
       }
@@ -186,10 +183,12 @@ export class SlackSource implements TicketSource {
       const envelope = parsed.data;
 
       // Resolve tenant via TenantResolver using team_id
-      const resolved = await this.tenantResolver.resolve("slack", envelope.team_id, {
-        explicitTenantId: this.config.SLACK_TENANT_ID ?? requestTenantId,
-        metadata: { slack_team: envelope.team_id },
+      const resolved = await this.tenantResolver.resolveExisting("slack", envelope.team_id, {
+        explicitTenantId: this.config.SLACK_TENANT_ID,
       });
+      if (!resolved) {
+        throw new WebhookVerificationError("Slack workspace is not linked to a tenant");
+      }
 
       // Skip processing if the tenant has been deactivated
       if (resolved.tenantStatus === "inactive" || resolved.tenantStatus === "suspended") {

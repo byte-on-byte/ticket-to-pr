@@ -182,6 +182,7 @@ class EnvironmentConfig(Base):
     backend = Column(String(50), nullable=False)  # local, docker, ssh, e2b
     name = Column(String(255), nullable=False)
     config = Column(JSONB, nullable=False, default=dict)
+    encrypted_secrets = Column(Text, nullable=True)
     capabilities = Column(ARRAY(Text), nullable=False, default=list)
     is_default = Column(Boolean, nullable=False, default=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)

@@ -10,7 +10,7 @@ import type { Config } from "../../config.js";
 import type { CredentialResolver } from "../../services/credential-resolver.js";
 import { setupSessions } from "../../db/schema.js";
 import { logger } from "../../shared/logger.js";
-import { resolveOperationalTenantId } from "../../services/tenant-context.js";
+import { resolveAuthorizedTenantId } from "../../admin/security.js";
 
 export class CodexProvider implements IntegrationProvider {
   readonly manifest: IntegrationManifest = {
@@ -64,9 +64,7 @@ export class CodexProvider implements IntegrationProvider {
     // POST /api/admin/integrations/codex/device-code/start
     app.post("/api/admin/integrations/codex/device-code/start", async (request, reply) => {
       const body = request.body as { tenantId?: string };
-      const tenantId = await resolveOperationalTenantId(this.db, {
-        explicitTenantId: body?.tenantId,
-      });
+      const tenantId = await resolveAuthorizedTenantId(request, this.db, body?.tenantId ?? null);
       const log = logger.child({ integration: "codex", flow: "device-code" });
 
       try {
@@ -123,9 +121,6 @@ export class CodexProvider implements IntegrationProvider {
     app.post("/api/admin/integrations/codex/device-code/poll", async (request, reply) => {
       const body = request.body as { sessionId?: string; tenantId?: string };
       const sessionId = body?.sessionId;
-      const tenantId = await resolveOperationalTenantId(this.db, {
-        explicitTenantId: body?.tenantId,
-      });
       const log = logger.child({ integration: "codex", flow: "device-code-poll" });
 
       if (!sessionId) {
@@ -142,6 +137,13 @@ export class CodexProvider implements IntegrationProvider {
       if (!session) {
         return reply.status(404).send({ error: "Session not found or expired" });
       }
+
+      if (session.expiresAt && session.expiresAt.getTime() < Date.now()) {
+        await this.db.delete(setupSessions).where(eq(setupSessions.state, sessionId));
+        return reply.status(404).send({ error: "Session not found or expired" });
+      }
+
+      const tenantId = await resolveAuthorizedTenantId(request, this.db, session.tenantId);
 
       const metadata = session.metadata as {
         deviceAuthId?: string;
@@ -227,6 +229,8 @@ export class CodexProvider implements IntegrationProvider {
         if (this.credentialResolver) {
           await this.credentialResolver.store("codex", tenantId, credentials);
         }
+
+        await this.db.delete(setupSessions).where(eq(setupSessions.state, sessionId));
 
         log.info({ tenantId }, "Codex device code flow completed");
         return reply.send({ status: "complete" });

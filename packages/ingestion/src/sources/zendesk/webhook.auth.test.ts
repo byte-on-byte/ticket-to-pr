@@ -51,7 +51,6 @@ describe("resolveZendeskWebhookCredentialsForRequest", () => {
       {},
       {
         explicitTenantId: undefined,
-        requestTenantId: "request-tenant",
         sourceType: "zendesk",
         sourceIdentifier: "acme",
       },

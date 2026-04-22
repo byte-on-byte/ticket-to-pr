@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
-from src.db.models import IntegrationConfig, Tenant
+from src.db.models import EnvironmentConfig, IntegrationConfig, Tenant
 from src.shared.logger import logger
 
 
@@ -38,6 +38,23 @@ def _decrypt(encrypted_b64: str, key_hex: str) -> str:
 
 class CredentialReader:
     """Reads per-tenant credentials from the shared PostgreSQL database."""
+
+    @staticmethod
+    def _hydrate_environment_config_row(row) -> dict:
+        secrets = {}
+        if getattr(row, "encrypted_secrets", None) and settings.encryption_key:
+            secrets = json.loads(
+                _decrypt(row.encrypted_secrets, settings.encryption_key)
+            )
+
+        return {
+            "id": str(getattr(row, "id", "")),
+            "tenant_id": getattr(row, "tenant_id", ""),
+            "backend": row.backend,
+            "name": row.name,
+            "config": {**(row.config or {}), **secrets},
+            "is_default": getattr(row, "is_default", False),
+        }
 
     @staticmethod
     async def get_active_agent(tenant_id: str, session: AsyncSession) -> str:
@@ -107,3 +124,56 @@ class CredentialReader:
                 return creds["apiKey"]
 
         return settings.openai_api_key or settings.codex_api_key or ""
+
+    @staticmethod
+    async def get_environment_config_by_id(
+        environment_config_id: str,
+        session: AsyncSession,
+    ) -> Optional[dict]:
+        try:
+            result = await session.execute(
+                select(EnvironmentConfig).where(
+                    EnvironmentConfig.id == environment_config_id
+                )
+            )
+            row = result.scalar_one_or_none()
+            if not row:
+                return None
+
+            return CredentialReader._hydrate_environment_config_row(row)
+        except Exception as e:
+            logger.warning(
+                "Failed to read environment config from DB",
+                environment_config_id=environment_config_id,
+                error=str(e),
+            )
+            return None
+
+    @staticmethod
+    async def get_default_environment_config(
+        tenant_id: str,
+        session: AsyncSession,
+    ) -> Optional[dict]:
+        try:
+            result = await session.execute(
+                select(EnvironmentConfig)
+                .where(EnvironmentConfig.tenant_id == tenant_id)
+                .where(EnvironmentConfig.is_default.is_(True))
+            )
+            row = result.scalar_one_or_none()
+            if not row:
+                return None
+
+            if getattr(row, "id", None):
+                return await CredentialReader.get_environment_config_by_id(
+                    str(row.id), session
+                )
+
+            return CredentialReader._hydrate_environment_config_row(row)
+        except Exception as e:
+            logger.warning(
+                "Failed to read default environment config from DB",
+                tenant_id=tenant_id,
+                error=str(e),
+            )
+            return None

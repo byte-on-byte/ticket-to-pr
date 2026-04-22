@@ -3,12 +3,17 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { FastifyInstance } from "fastify";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
+import fastifyCookie from "@fastify/cookie";
 import fastifyStatic from "@fastify/static";
 import type { Config } from "../config.js";
 import type { IntegrationRegistry } from "../integrations/registry.js";
 import type { CredentialResolver } from "../services/credential-resolver.js";
 import { registerAdminRoutes } from "./routes.js";
 import { logger } from "../shared/logger.js";
+import {
+  AdminAuthenticationError,
+  authenticateAdminRequest,
+} from "./security.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -20,18 +25,31 @@ export async function registerAdminPlugin(
   db: NodePgDatabase<any>,
   repoSyncQueue?: { add: (...args: any[]) => Promise<any> },
 ): Promise<void> {
-  // API key authentication hook for /api/admin/* routes
+  await app.register(fastifyCookie);
+
+  // Admin authentication hook for /admin/* and /api/admin/* routes.
   app.addHook("onRequest", async (request, reply) => {
-    if (!request.url.startsWith("/api/admin/")) return;
+    try {
+      await authenticateAdminRequest(request, reply, config, db);
+    } catch (error) {
+      const statusCode = (
+        error instanceof AdminAuthenticationError
+        || (typeof error === "object" && error !== null && typeof (error as { statusCode?: unknown }).statusCode === "number")
+      )
+        ? Number((error as { statusCode: number }).statusCode)
+        : null;
 
-    // Skip auth if no ADMIN_API_KEY is configured (development mode)
-    if (!config.ADMIN_API_KEY) return;
+      if (!statusCode) {
+        throw error;
+      }
 
-    const apiKey =
-      request.headers["x-api-key"] as string | undefined;
+      if (request.url.startsWith("/api/admin/")) {
+        return reply.status(statusCode).send({ error: (error as Error).message });
+      }
 
-    if (apiKey !== config.ADMIN_API_KEY) {
-      return reply.status(401).send({ error: "Invalid or missing API key" });
+      return reply.status(statusCode).type("text/html").send(
+        "<!DOCTYPE html><html><body><h1>Authentication required</h1><p>Sign in through the configured admin access gateway and try again.</p></body></html>",
+      );
     }
   });
 

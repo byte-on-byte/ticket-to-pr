@@ -3,9 +3,9 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import AsyncIterator
+from typing import AsyncIterator, Union
 
-FileContent = str | bytes
+FileContent = Union[str, bytes]
 
 
 class EnvironmentBackend(str, Enum):
@@ -23,6 +23,7 @@ class EnvironmentConfig:
     config: dict = field(default_factory=dict)  # backend-specific config (from JSONB)
     tenant_id: str = ""
     name: str = ""
+    config_id: str = ""
 
 
 @dataclass

@@ -12,9 +12,8 @@ import {
 } from "../services/credential-resolver.js";
 import type { IntegrationId } from "../integrations/types.js";
 import { enqueueRepoSync } from "../queue/repo-sync-producer.js";
-import { tenants, environmentConfigs, agentSessions, tickets, agentRuns, repoProfiles, tenantRuntimeProfiles } from "../db/schema.js";
+import { tenants, environmentConfigs, agentSessions, tickets, agentRuns, repoProfiles, tenantRuntimeProfiles, auditEvents } from "../db/schema.js";
 import { logger } from "../shared/logger.js";
-import { resolveOperationalTenantId } from "../services/tenant-context.js";
 import {
   createProfile,
   listProfiles,
@@ -30,6 +29,17 @@ import {
 import { installRuntimeMcpServer, searchRuntimeMcpRegistry } from "./runtime-mcp-service.js";
 import { projectRunDetail } from "./run-projections.js";
 import { workflowArtifacts, workflowEvents } from "../db/schema.js";
+import {
+  EnvironmentSecretsService,
+  mergeEnvironmentConfig,
+  redactEnvironmentConfigRecord,
+  splitEnvironmentConfig,
+} from "../services/environment-secrets.js";
+import {
+  listAccessibleTenantIds,
+  requireAdminActor,
+  resolveAuthorizedTenantId,
+} from "./security.js";
 
 type RedisLike = {
   lrange?: (key: string, start: number, stop: number) => Promise<string[]>;
@@ -162,35 +172,112 @@ export function registerAdminRoutes(
   db: NodePgDatabase<any>,
   repoSyncQueue?: { add: (...args: any[]) => Promise<any> },
 ): void {
-  // Resolve the default tenant dynamically and cache it briefly for the UI.
-  let cachedDefaultTenantId: string | null = null;
-  let cachedDefaultTenantIdAt = 0;
-  const DEFAULT_TENANT_CACHE_TTL_MS = 30_000; // 30 seconds
+  const environmentSecrets = new EnvironmentSecretsService(config);
 
-  async function getDefaultTenantId(): Promise<string> {
-    if (cachedDefaultTenantId && Date.now() - cachedDefaultTenantIdAt < DEFAULT_TENANT_CACHE_TTL_MS) {
-      return cachedDefaultTenantId;
+  function getRequestedTenantIdFromQuery(request: { query?: unknown }): string | null {
+    return ((request.query as Record<string, string> | undefined)?.tenantId ?? "").trim() || null;
+  }
+
+  function getRequestedTenantIdFromBody(body?: { tenantId?: string } | Record<string, unknown>): string | null {
+    return (typeof body?.tenantId === "string" ? body.tenantId.trim() : "") || null;
+  }
+
+  async function resolveTenantIdFromQuery(request: { query?: unknown; adminActor?: unknown }): Promise<string> {
+    return resolveAuthorizedTenantId(request as any, db, getRequestedTenantIdFromQuery(request));
+  }
+
+  async function resolveTenantIdFromBody(
+    request: { adminActor?: unknown },
+    body?: { tenantId?: string } | Record<string, unknown>,
+  ): Promise<string> {
+    return resolveAuthorizedTenantId(request as any, db, getRequestedTenantIdFromBody(body));
+  }
+
+  async function assertTenantAccess(
+    request: { adminActor?: unknown },
+    tenantId: string,
+  ): Promise<string> {
+    return resolveAuthorizedTenantId(request as any, db, tenantId);
+  }
+
+  async function getAccessibleTenantIdsForRequest(request: { adminActor?: unknown }): Promise<string[]> {
+    return listAccessibleTenantIds(db, requireAdminActor(request as any));
+  }
+
+  function normalizeAuditActorUserId(actorId: string): string | null {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(actorId)
+      ? actorId
+      : null;
+  }
+
+  async function recordAuditEvent(
+    request: { adminActor?: unknown },
+    event: {
+      tenantId?: string | null;
+      action: string;
+      resourceType: string;
+      resourceId?: string | null;
+      outcome?: "success" | "failure";
+      metadata?: Record<string, unknown>;
+    },
+  ) {
+    const actor = requireAdminActor(request as any);
+    try {
+      await db.insert(auditEvents).values({
+        actorUserId: normalizeAuditActorUserId(actor.id),
+        actorEmail: actor.email,
+        tenantId: event.tenantId ?? null,
+        action: event.action,
+        resourceType: event.resourceType,
+        resourceId: event.resourceId ?? null,
+        outcome: event.outcome ?? "success",
+        metadata: event.metadata ?? {},
+      });
+    } catch (error) {
+      logger.warn({ error, action: event.action, resourceType: event.resourceType }, "Failed to record admin audit event");
     }
-    const tenantId = await resolveOperationalTenantId(db);
-    cachedDefaultTenantId = tenantId;
-    cachedDefaultTenantIdAt = Date.now();
-    return tenantId;
+  }
+
+  function sanitizeEnvironmentRecord(row: typeof environmentConfigs.$inferSelect) {
+    let secrets: Record<string, unknown> = {};
+    try {
+      secrets = environmentSecrets.decryptSecrets(row.encryptedSecrets ?? null);
+    } catch (error) {
+      logger.warn({ environmentConfigId: row.id, error }, "Failed to decrypt environment secrets for admin response");
+    }
+
+    return redactEnvironmentConfigRecord({
+      ...row,
+      config: (row.config ?? {}) as Record<string, unknown>,
+    }, secrets);
   }
 
   // GET /api/admin/config — public config for the admin UI
-  app.get("/api/admin/config", async () => {
+  app.get("/api/admin/config", async (request) => {
+    const actor = requireAdminActor(request);
+    const accessibleTenantIds = await getAccessibleTenantIdsForRequest(request);
+    const selectedTenantId = await resolveTenantIdFromQuery(request);
     return {
       serviceBaseUrl: config.SERVICE_BASE_URL ?? `http://localhost:${config.PORT}`,
       featureFlags: {
         phase1RuntimeV2: config.ENABLE_PHASE1_RUNTIME_V2,
         codexOnlyOnboardingV1: config.ENABLE_CODEX_ONLY_ONBOARDING_V1,
       },
+      actor: {
+        email: actor.email,
+        displayName: actor.displayName,
+        isPlatformAdmin: actor.isPlatformAdmin,
+      },
+      tenantScope: {
+        selectedTenantId,
+        accessibleTenantIds,
+      },
     };
   });
 
   // GET /api/admin/setup-progress — tracks onboarding completion
-  app.get("/api/admin/setup-progress", async () => {
-    const tenantId = await getDefaultTenantId();
+  app.get("/api/admin/setup-progress", async (request) => {
+    const tenantId = await resolveTenantIdFromQuery(request);
     const statuses = await registry.getAllStatuses(tenantId, credentialResolver);
     const runtimeProfiles = config.ENABLE_PHASE1_RUNTIME_V2
       ? await db
@@ -237,16 +324,14 @@ export function registerAdminRoutes(
 
   // GET /api/admin/integrations — list all integrations with status
   app.get("/api/admin/integrations", async (request) => {
-    const tenantId =
-      (request.query as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromQuery(request);
     return registry.getAllStatuses(tenantId, credentialResolver);
   });
 
   // GET /api/admin/integrations/:id — single integration status
   app.get("/api/admin/integrations/:id", async (request, reply) => {
     const { id } = request.params as { id: IntegrationId };
-    const tenantId =
-      (request.query as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromQuery(request);
 
     const status = await registry.getStatus(id, tenantId, credentialResolver);
     if (!status) {
@@ -262,7 +347,7 @@ export function registerAdminRoutes(
       tenantId?: string;
       credentials: Record<string, string>;
     };
-    const tenantId = body?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromBody(request, body);
     const credentials = body?.credentials;
 
     if (!credentials || Object.keys(credentials).length === 0) {
@@ -346,7 +431,7 @@ export function registerAdminRoutes(
   app.post("/api/admin/integrations/:id/oauth/start", async (request, reply) => {
     const { id } = request.params as { id: IntegrationId };
     const body = request.body as { tenantId?: string } | undefined;
-    const tenantId = body?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromBody(request, body);
 
     const provider = registry.get(id);
     if (!provider) {
@@ -390,7 +475,7 @@ export function registerAdminRoutes(
     }
 
     try {
-      const tenantId = await getDefaultTenantId();
+      const tenantId = await resolveTenantIdFromQuery(request);
       const credentials = await provider.handleOAuthCallback(
         tenantId,
         code,
@@ -412,8 +497,7 @@ export function registerAdminRoutes(
   // POST /api/admin/integrations/:id/health — run health check
   app.post("/api/admin/integrations/:id/health", async (request, reply) => {
     const { id } = request.params as { id: IntegrationId };
-    const tenantId =
-      (request.body as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromBody(request, request.body as Record<string, string> | undefined);
 
     const result = await registry.runHealthCheck(id, tenantId);
     return result;
@@ -423,7 +507,7 @@ export function registerAdminRoutes(
   app.post("/api/admin/integrations/:id/refresh-token", async (request, reply) => {
     const { id } = request.params as { id: IntegrationId };
     const body = request.body as { tenantId?: string } | undefined;
-    const tenantId = body?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromBody(request, body);
 
     // Load current credentials
     let creds: Record<string, string>;
@@ -496,8 +580,7 @@ export function registerAdminRoutes(
   // POST /api/admin/integrations/:id/disconnect — tear down integration
   app.post("/api/admin/integrations/:id/disconnect", async (request, reply) => {
     const { id } = request.params as { id: IntegrationId };
-    const tenantId =
-      (request.body as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromBody(request, request.body as Record<string, string> | undefined);
 
     const provider = registry.get(id);
     if (!provider) {
@@ -519,8 +602,7 @@ export function registerAdminRoutes(
   // POST /api/admin/integrations/:id/reconnect — reactivate integration (credentials preserved)
   app.post("/api/admin/integrations/:id/reconnect", async (request, reply) => {
     const { id } = request.params as { id: IntegrationId };
-    const tenantId =
-      (request.body as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromBody(request, request.body as Record<string, string> | undefined);
 
     const provider = registry.get(id);
     if (!provider) {
@@ -551,8 +633,7 @@ export function registerAdminRoutes(
 
   // GET /api/admin/coding-agent — get active coding agent for tenant
   app.get("/api/admin/coding-agent", async (request) => {
-    const tenantId =
-      (request.query as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromQuery(request);
 
     const [tenant] = await db
       .select({ activeCodingAgent: tenants.activeCodingAgent })
@@ -566,7 +647,7 @@ export function registerAdminRoutes(
   // POST /api/admin/coding-agent — set active coding agent for tenant
   app.post("/api/admin/coding-agent", async (request, reply) => {
     const body = request.body as { tenantId?: string; agentId?: string };
-    const tenantId = body?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromBody(request, body);
     const agentId = body?.agentId;
 
     if (!agentId) {
@@ -592,10 +673,18 @@ export function registerAdminRoutes(
     }
 
     // Update the tenant row
-    const result = await db
+    await db
       .update(tenants)
       .set({ activeCodingAgent: agentId, updatedAt: new Date() })
       .where(eq(tenants.tenantId, tenantId));
+
+    await recordAuditEvent(request, {
+      tenantId,
+      action: "coding_agent.updated",
+      resourceType: "tenant",
+      resourceId: tenantId,
+      metadata: { agentId },
+    });
 
     return { success: true, activeCodingAgent: agentId };
   });
@@ -604,21 +693,19 @@ export function registerAdminRoutes(
 
   // GET /api/admin/environments — list environment configs for tenant
   app.get("/api/admin/environments", async (request) => {
-    const tenantId =
-      (request.query as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromQuery(request);
 
     const configs = await db
       .select()
       .from(environmentConfigs)
       .where(eq(environmentConfigs.tenantId, tenantId));
 
-    return configs;
+    return configs.map((row) => sanitizeEnvironmentRecord(row));
   });
 
   // GET /api/admin/runtime/catalog — list runtime bundles available to the admin UI
   app.get("/api/admin/runtime/catalog", async (request) => {
-    const tenantId =
-      (request.query as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromQuery(request);
     return getRuntimeCatalog(db, config, tenantId);
   });
 
@@ -629,7 +716,7 @@ export function registerAdminRoutes(
       sourceType?: "openai_curated" | "local_path" | "github_url";
       sourceRef?: string;
     };
-    const tenantId = body?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromBody(request, body);
 
     if (body?.kind !== "skill") {
       return reply.status(400).send({ error: "kind must be skill" });
@@ -644,6 +731,16 @@ export function registerAdminRoutes(
         kind: body.kind,
         sourceType: body.sourceType,
         sourceRef: body.sourceRef,
+      });
+      await recordAuditEvent(request, {
+        tenantId,
+        action: "runtime_skill.installed",
+        resourceType: "runtime_bundle",
+        resourceId: installed.slug ?? null,
+        metadata: {
+          sourceType: body.sourceType ?? "openai_curated",
+          sourceRef: body.sourceRef,
+        },
       });
       return reply.status(201).send(installed);
     } catch (error) {
@@ -660,7 +757,7 @@ export function registerAdminRoutes(
       description?: string;
       instructions?: string;
     };
-    const tenantId = body?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromBody(request, body);
 
     try {
       const created = await createRuntimeSkill(db, config, {
@@ -669,6 +766,15 @@ export function registerAdminRoutes(
         displayName: body?.displayName,
         description: body?.description ?? "",
         instructions: body?.instructions ?? "",
+      });
+      await recordAuditEvent(request, {
+        tenantId,
+        action: "runtime_skill.created",
+        resourceType: "runtime_skill",
+        resourceId: created.slug ?? null,
+        metadata: {
+          displayName: created.name ?? body?.displayName ?? null,
+        },
       });
       return reply.status(201).send(created);
     } catch (error) {
@@ -692,7 +798,7 @@ export function registerAdminRoutes(
         metadata?: Record<string, unknown>;
       };
     };
-    const tenantId = body?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromBody(request, body);
 
     try {
       const installed = await installRuntimeMcpServer(db, config, {
@@ -700,6 +806,16 @@ export function registerAdminRoutes(
         sourceType: body?.sourceType ?? "custom",
         presetSlug: body?.presetSlug,
         definition: body?.definition as any,
+      });
+      await recordAuditEvent(request, {
+        tenantId,
+        action: "runtime_mcp.installed",
+        resourceType: "runtime_mcp",
+        resourceId: installed.slug ?? null,
+        metadata: {
+          sourceType: body?.sourceType ?? "custom",
+          presetSlug: body?.presetSlug ?? null,
+        },
       });
       return reply.status(201).send(installed);
     } catch (error) {
@@ -715,8 +831,7 @@ export function registerAdminRoutes(
 
   // GET /api/admin/runtime/profiles — list runtime profiles for tenant
   app.get("/api/admin/runtime/profiles", async (request) => {
-    const tenantId =
-      (request.query as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromQuery(request);
 
     return listProfiles(db, tenantId);
   });
@@ -729,7 +844,7 @@ export function registerAdminRoutes(
       isDefault?: boolean;
       content?: Record<string, unknown>;
     };
-    const tenantId = body?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromBody(request, body);
     const profileKey = body?.profileKey?.trim();
 
     if (!profileKey) {
@@ -776,6 +891,17 @@ export function registerAdminRoutes(
       content: body.content as any,
     });
 
+    await recordAuditEvent(request, {
+      tenantId,
+      action: "runtime_profile.created",
+      resourceType: "runtime_profile",
+      resourceId: inserted.id,
+      metadata: {
+        profileKey,
+        isDefault: body.isDefault ?? false,
+      },
+    });
+
     return reply.status(201).send(inserted);
   });
 
@@ -789,7 +915,7 @@ export function registerAdminRoutes(
       content?: Record<string, unknown>;
       isActive?: boolean;
     };
-    const tenantId = body?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromBody(request, body);
 
     const [existing] = await db
       .select()
@@ -870,9 +996,32 @@ export function registerAdminRoutes(
         .where(eq(tenantRuntimeProfiles.id, id))
         .returning();
 
-      return patched ?? updated;
+      const result = patched ?? updated;
+      await recordAuditEvent(request, {
+        tenantId,
+        action: "runtime_profile.updated",
+        resourceType: "runtime_profile",
+        resourceId: id,
+        metadata: {
+          profileKey: result.profileKey,
+          isDefault: result.isDefault,
+          isActive: result.isActive,
+        },
+      });
+      return result;
     }
 
+    await recordAuditEvent(request, {
+      tenantId,
+      action: "runtime_profile.updated",
+      resourceType: "runtime_profile",
+      resourceId: id,
+      metadata: {
+        profileKey: updated.profileKey,
+        isDefault: updated.isDefault,
+        isActive: updated.isActive,
+      },
+    });
     return updated;
   });
 
@@ -886,7 +1035,7 @@ export function registerAdminRoutes(
       capabilities?: string[];
       isDefault?: boolean;
     };
-    const tenantId = body?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromBody(request, body);
 
     if (!body?.backend || !body?.name) {
       return reply.status(400).send({ error: "backend and name are required" });
@@ -907,6 +1056,8 @@ export function registerAdminRoutes(
     if (body.backend === "e2b" && !cfg.api_key) {
       return reply.status(400).send({ error: "E2B backend requires config.api_key" });
     }
+
+    const { publicConfig, secrets } = splitEnvironmentConfig(body.backend, cfg);
 
     // If this is marked as default, unset previous default
     if (body.isDefault) {
@@ -929,12 +1080,25 @@ export function registerAdminRoutes(
       tenantId,
       backend: body.backend,
       name: body.name,
-      config: body.config ?? {},
+      config: publicConfig,
+      encryptedSecrets: environmentSecrets.encryptSecrets(secrets),
       capabilities: body.capabilities ?? [],
       isDefault: body.isDefault ?? false,
     }).returning();
 
-    return inserted;
+    await recordAuditEvent(request, {
+      tenantId,
+      action: "environment.created",
+      resourceType: "environment",
+      resourceId: inserted.id,
+      metadata: {
+        backend: body.backend,
+        name: body.name,
+        isDefault: body.isDefault ?? false,
+      },
+    });
+
+    return sanitizeEnvironmentRecord(inserted);
   });
 
   // PUT /api/admin/environments/:id — update environment config
@@ -947,11 +1111,47 @@ export function registerAdminRoutes(
       isDefault?: boolean;
     };
 
+    const [existingEnv] = await db
+      .select()
+      .from(environmentConfigs)
+      .where(eq(environmentConfigs.id, id))
+      .limit(1);
+
+    if (!existingEnv) {
+      return reply.status(404).send({ error: "Environment config not found" });
+    }
+
+    await assertTenantAccess(request, existingEnv.tenantId);
+
     const updates: Record<string, unknown> = { updatedAt: new Date() };
     if (body?.name !== undefined) updates.name = body.name;
-    if (body?.config !== undefined) updates.config = body.config;
     if (body?.capabilities !== undefined) updates.capabilities = body.capabilities;
     if (body?.isDefault !== undefined) updates.isDefault = body.isDefault;
+
+    if (body?.config !== undefined) {
+      const existingSecrets = environmentSecrets.decryptSecrets(existingEnv.encryptedSecrets ?? null);
+      const mergedInput = body.config ?? {};
+      const { publicConfig: nextPublicConfig, secrets: nextSecrets } = splitEnvironmentConfig(
+        existingEnv.backend,
+        mergedInput,
+      );
+
+      const secretKeys = new Set(Object.keys(existingSecrets));
+      for (const key of Object.keys(mergedInput)) {
+        if (secretKeys.has(key) && (mergedInput[key] === "" || mergedInput[key] === null)) {
+          delete existingSecrets[key];
+        }
+      }
+
+      updates.config = {
+        ...(existingEnv.config ?? {}),
+        ...nextPublicConfig,
+      };
+      updates.encryptedSecrets = environmentSecrets.encryptSecrets({
+        ...existingSecrets,
+        ...nextSecrets,
+      });
+    }
 
     const [updated] = await db
       .update(environmentConfigs)
@@ -963,12 +1163,36 @@ export function registerAdminRoutes(
       return reply.status(404).send({ error: "Environment config not found" });
     }
 
-    return updated;
+    await recordAuditEvent(request, {
+      tenantId: existingEnv.tenantId,
+      action: "environment.updated",
+      resourceType: "environment",
+      resourceId: updated.id,
+      metadata: {
+        backend: updated.backend,
+        name: updated.name,
+        isDefault: updated.isDefault,
+      },
+    });
+
+    return sanitizeEnvironmentRecord(updated);
   });
 
   // DELETE /api/admin/environments/:id — delete environment config
   app.delete("/api/admin/environments/:id", async (request, reply) => {
     const { id } = request.params as { id: string };
+
+    const [existingEnv] = await db
+      .select()
+      .from(environmentConfigs)
+      .where(eq(environmentConfigs.id, id))
+      .limit(1);
+
+    if (!existingEnv) {
+      return reply.status(404).send({ error: "Environment config not found" });
+    }
+
+    await assertTenantAccess(request, existingEnv.tenantId);
 
     const [deleted] = await db
       .delete(environmentConfigs)
@@ -978,6 +1202,17 @@ export function registerAdminRoutes(
     if (!deleted) {
       return reply.status(404).send({ error: "Environment config not found" });
     }
+
+    await recordAuditEvent(request, {
+      tenantId: existingEnv.tenantId,
+      action: "environment.deleted",
+      resourceType: "environment",
+      resourceId: deleted.id,
+      metadata: {
+        backend: deleted.backend,
+        name: deleted.name,
+      },
+    });
 
     return { success: true };
   });
@@ -996,7 +1231,12 @@ export function registerAdminRoutes(
       return reply.status(404).send({ error: "Environment config not found" });
     }
 
-    const cfg = (env.config ?? {}) as Record<string, unknown>;
+    await assertTenantAccess(request, env.tenantId);
+
+    const cfg = mergeEnvironmentConfig(
+      (env.config ?? {}) as Record<string, unknown>,
+      environmentSecrets.decryptSecrets(env.encryptedSecrets ?? null),
+    );
 
     switch (env.backend) {
       case "local":
@@ -1026,12 +1266,16 @@ export function registerAdminRoutes(
           const user = String(cfg.username || "ubuntu");
           const args = [
             "-o", "ConnectTimeout=5",
-            "-o", "StrictHostKeyChecking=no",
             "-o", "BatchMode=yes",
             "-p", port,
-            `${user}@${cfg.host}`,
-            "echo ok",
           ];
+          if (cfg.allow_insecure_host_key) {
+            args.push("-o", "StrictHostKeyChecking=no");
+            args.push("-o", "UserKnownHostsFile=/dev/null");
+          } else if (cfg.known_hosts_path) {
+            args.push("-o", `UserKnownHostsFile=${String(cfg.known_hosts_path)}`);
+          }
+          args.push(`${user}@${cfg.host}`, "echo ok");
           if (cfg.private_key) {
             // Write temporary key file
             const { writeFile, unlink } = await import("node:fs/promises");
@@ -1082,7 +1326,7 @@ export function registerAdminRoutes(
   // GET /api/admin/repos — paginated repo profiles for the default tenant
   app.get("/api/admin/repos", async (request) => {
     const query = request.query as Record<string, string>;
-    const tenantId = query?.tenantId ?? await getDefaultTenantId();
+    const tenantId = await resolveTenantIdFromQuery(request);
     const limit = Math.min(parseInt(query?.limit ?? "20", 10), 100);
     const offset = parseInt(query?.offset ?? "0", 10);
     const search = query?.search?.trim() ?? "";
@@ -1152,12 +1396,13 @@ export function registerAdminRoutes(
   });
 
   app.post("/api/admin/repos/selection", async (request, reply) => {
-    const tenantId = await getDefaultTenantId();
     const body = request.body as {
+      tenantId?: string;
       repoIds?: string[];
       isSelected?: boolean;
       profileSelected?: boolean;
     };
+    const tenantId = await resolveTenantIdFromBody(request, body);
     const repoIds = Array.isArray(body?.repoIds) ? body.repoIds.filter(Boolean) : [];
     const isSelected = body?.isSelected !== false;
     const profileSelected = body?.profileSelected !== false;
@@ -1210,6 +1455,17 @@ export function registerAdminRoutes(
       profileQueued = true;
     }
 
+    await recordAuditEvent(request, {
+      tenantId,
+      action: "repo_selection.updated",
+      resourceType: "repo_profile",
+      metadata: {
+        repoIds,
+        isSelected,
+        profileQueued,
+      },
+    });
+
     return {
       updatedCount: repos.length,
       isSelected,
@@ -1223,8 +1479,8 @@ export function registerAdminRoutes(
   });
 
   // GET /api/admin/repos/github-manage-url — get the GitHub App installation management URL
-  app.get("/api/admin/repos/github-manage-url", async () => {
-    const tenantId = await getDefaultTenantId();
+  app.get("/api/admin/repos/github-manage-url", async (request) => {
+    const tenantId = await resolveTenantIdFromQuery(request);
     try {
       const creds = await credentialResolver.resolve("github" as IntegrationId, tenantId);
       if (creds?.appSlug) {
@@ -1242,21 +1498,35 @@ export function registerAdminRoutes(
   // When tenantId is provided, filter by tenant; otherwise show all tenants.
   app.get("/api/admin/sessions", async (request) => {
     const query = request.query as Record<string, string>;
-    const tenantId = query?.tenantId;
+    const requestedTenantId = getRequestedTenantIdFromQuery(request);
     const limit = Math.min(parseInt(query?.limit ?? "50", 10), 100);
     const offset = parseInt(query?.offset ?? "0", 10);
+    const actor = requireAdminActor(request);
+    const accessibleTenantIds = actor.isPlatformAdmin
+      ? null
+      : await getAccessibleTenantIdsForRequest(request);
+
+    if (!requestedTenantId && accessibleTenantIds && accessibleTenantIds.length === 0) {
+      return [];
+    }
 
     const baseQuery = db
       .select()
       .from(agentSessions);
 
-    const sessions = tenantId
+    const sessions = requestedTenantId
       ? await baseQuery
-          .where(eq(agentSessions.tenantId, tenantId))
+          .where(eq(agentSessions.tenantId, await resolveAuthorizedTenantId(request, db, requestedTenantId)))
+          .orderBy(desc(agentSessions.createdAt))
+          .limit(limit)
+          .offset(offset)
+      : actor.isPlatformAdmin
+      ? await baseQuery
           .orderBy(desc(agentSessions.createdAt))
           .limit(limit)
           .offset(offset)
       : await baseQuery
+          .where(inArray(agentSessions.tenantId, accessibleTenantIds ?? []))
           .orderBy(desc(agentSessions.createdAt))
           .limit(limit)
           .offset(offset);
@@ -1278,6 +1548,8 @@ export function registerAdminRoutes(
       return reply.status(404).send({ error: "Session not found" });
     }
 
+    await assertTenantAccess(request, session.tenantId);
+
     return session;
   });
 
@@ -1294,6 +1566,8 @@ export function registerAdminRoutes(
     if (!session) {
       return reply.status(404).send({ error: "Session not found" });
     }
+
+    await assertTenantAccess(request, session.tenantId);
 
     if (session.status === "completed" || session.status === "failed") {
       return reply.status(400).send({ error: "Session already finished" });
@@ -1335,19 +1609,44 @@ export function registerAdminRoutes(
     const query = request.query as Record<string, string>;
     const limit = Math.min(parseInt(query?.limit ?? "20", 10), 100);
     const offset = parseInt(query?.offset ?? "0", 10);
+    const requestedTenantId = getRequestedTenantIdFromQuery(request);
+    const actor = requireAdminActor(request);
+    const tenantScope = requestedTenantId
+      ? [await resolveAuthorizedTenantId(request, db, requestedTenantId)]
+      : actor.isPlatformAdmin
+      ? null
+      : await getAccessibleTenantIdsForRequest(request);
+
+    if (tenantScope && tenantScope.length === 0) {
+      return {
+        jobs: [],
+        totalCount: 0,
+        stats: { total: 0, running: 0, completed: 0, failed: 0 },
+      };
+    }
 
     // 1. Count total tickets
-    const [{ count: totalCount }] = await db
+    const totalCountQuery = db
       .select({ count: sql<number>`count(*)::int` })
       .from(tickets);
+    const [{ count: totalCount }] = tenantScope
+      ? await totalCountQuery.where(inArray(tickets.tenantId, tenantScope))
+      : await totalCountQuery;
 
     // 2. Paginated tickets (most recent first)
-    const ticketRows = await db
+    const ticketsBaseQuery = db
       .select()
-      .from(tickets)
-      .orderBy(desc(tickets.createdAt))
-      .limit(limit)
-      .offset(offset);
+      .from(tickets);
+    const ticketRows = tenantScope
+      ? await ticketsBaseQuery
+          .where(inArray(tickets.tenantId, tenantScope))
+          .orderBy(desc(tickets.createdAt))
+          .limit(limit)
+          .offset(offset)
+      : await ticketsBaseQuery
+          .orderBy(desc(tickets.createdAt))
+          .limit(limit)
+          .offset(offset);
 
     if (ticketRows.length === 0) {
       return {
@@ -1385,21 +1684,34 @@ export function registerAdminRoutes(
     }
 
     // 6. Compute stats
-    const runStatsRows = await db
+    const runStatsBaseQuery = db
       .select({
         status: agentRuns.status,
         count: sql<number>`count(*)::int`,
       })
-      .from(agentRuns)
-      .groupBy(agentRuns.status);
+      .from(agentRuns);
+    const runStatsRows = tenantScope
+      ? await runStatsBaseQuery
+          .where(inArray(agentRuns.tenantId, tenantScope))
+          .groupBy(agentRuns.status)
+      : await runStatsBaseQuery.groupBy(agentRuns.status);
     const statMap = Object.fromEntries(
       runStatsRows.map((r) => [r.status, r.count]),
     );
     // Count active sessions (running jobs that don't have an agent_run yet)
-    const [{ count: activeSessions }] = await db
+    const activeSessionsQuery = db
       .select({ count: sql<number>`count(*)::int` })
-      .from(agentSessions)
-      .where(inArray(agentSessions.status, ["provisioning", "setup", "running", "awaiting_input"]));
+      .from(agentSessions);
+    const [{ count: activeSessions }] = tenantScope
+      ? await activeSessionsQuery.where(
+          and(
+            inArray(agentSessions.status, ["provisioning", "setup", "running", "awaiting_input"]),
+            inArray(agentSessions.tenantId, tenantScope),
+          ),
+        )
+      : await activeSessionsQuery.where(
+          inArray(agentSessions.status, ["provisioning", "setup", "running", "awaiting_input"]),
+        );
 
     // 7. Assemble response
     const jobs = ticketRows.map((t) => {
@@ -1460,6 +1772,8 @@ export function registerAdminRoutes(
     if (!ticket) {
       return reply.status(404).send({ error: "Ticket not found" });
     }
+
+    await assertTenantAccess(request, ticket.tenantId);
 
     const ticketRuns = await db
       .select()
@@ -1541,6 +1855,18 @@ export function registerAdminRoutes(
       return reply.status(404).send({ error: "Artifact not found" });
     }
 
+    const [run] = await db
+      .select()
+      .from(agentRuns)
+      .where(eq(agentRuns.id, runId))
+      .limit(1);
+
+    if (!run) {
+      return reply.status(404).send({ error: "Run not found" });
+    }
+
+    await assertTenantAccess(request, run.tenantId);
+
     try {
       const raw = await readFile(artifact.path);
       const text = raw.toString("utf-8");
@@ -1575,6 +1901,7 @@ export function registerAdminRoutes(
     if (!ticket) {
       return reply.status(404).send({ error: "Ticket not found" });
     }
+    await assertTenantAccess(request, ticket.tenantId);
 
     const listKey = `ticket:log:${id}`;
     const channel = `ticket:progress:${id}`;
@@ -1666,6 +1993,8 @@ export function registerAdminRoutes(
     if (!session) {
       return reply.status(404).send({ error: "Session not found" });
     }
+
+    await assertTenantAccess(request, session.tenantId);
 
     const listKey = `session:log:${id}`;
     const channel = `session:progress:${id}`;

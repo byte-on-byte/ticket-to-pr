@@ -61,12 +61,9 @@ async function runUploadFlow(
 
   const keyContent = await readFile(keyPath, "utf-8");
   const parsed = JSON.parse(keyContent);
-  const webhookToken = randomBytes(32).toString("hex");
-
   const credentials: Record<string, string> = {
     serviceAccountKey: keyContent,
     gcpProjectId: parsed.project_id,
-    webhookToken,
   };
 
   // Validate
@@ -89,7 +86,8 @@ async function runUploadFlow(
   console.log(`    https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=${parsed.project_id}`);
   console.log();
   info("Set the webhook URL to:");
-  console.log(`    ${baseUrl}/webhooks/gchat?token=${webhookToken}`);
+  console.log(`    ${baseUrl}/webhooks/gchat`);
+  info("Google Chat will verify requests with a signed bearer token in the Authorization header.");
   console.log();
 
   success(`Google Chat configured (project: ${parsed.project_id})`);
@@ -185,8 +183,10 @@ async function runOAuthFlow(
       googleAccessToken: tokenData.access_token,
       oauthClientId: clientId,
       oauthClientSecret: clientSecret,
-      webhookToken: randomBytes(32).toString("hex"),
     };
+    if (config.ALLOW_INSECURE_GCHAT_WEBHOOK_TOKEN) {
+      tempCreds.webhookToken = randomBytes(32).toString("hex");
+    }
     if (tokenData.refresh_token) {
       tempCreds.oauthRefreshToken = tokenData.refresh_token;
     }
@@ -314,19 +314,18 @@ async function automateGcpSetupDirect(
 
   const keyData = (await keyResponse.json()) as { privateKeyData: string };
   const serviceAccountKey = Buffer.from(keyData.privateKeyData, "base64").toString("utf-8");
-  const webhookToken = randomBytes(32).toString("hex");
-
   return {
     success: true,
     message: "Service account created and Chat API enabled",
     credentials: {
-      webhookToken,
+      webhookEndpoint: `${baseUrl}/webhooks/gchat`,
       serviceAccountEmail: saData.email,
     },
     serviceAccountKey,
     manualSteps: [
       `Configure the Chat App in GCP Console: https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=${projectId}`,
-      `Set the webhook URL to: ${baseUrl}/webhooks/gchat?token=${webhookToken}`,
+      `Set the webhook URL to: ${baseUrl}/webhooks/gchat`,
+      "Use Google Chat bearer authentication instead of a shared query token",
       "Set the app to respond to @mentions and direct messages",
     ],
   };

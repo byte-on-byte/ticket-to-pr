@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import os
 
 from sqlalchemy import select
 
 from src.config import settings
-from src.db.models import EnvironmentConfig as EnvironmentConfigModel, Tenant
+from src.db.models import Tenant
 from src.db.session import async_session_factory
 from src.environments.factory import get_environment
 from src.environments.types import EnvironmentBackend, EnvironmentConfig
@@ -67,10 +69,7 @@ class EnvironmentSetupStage(PipelineStage):
             repo_config = registry.get_repo_config(repo_name) or {}
             default_branch = repo_config.get("default_branch", "main")
 
-            if auth_token:
-                repo_url = f"https://x-access-token:{auth_token}@github.com/{repo_name}.git"
-            else:
-                repo_url = f"https://github.com/{repo_name}.git"
+            repo_url = f"https://github.com/{repo_name}.git"
 
             # For follow-ups, clone existing PR branch if it still exists
             branch = default_branch
@@ -81,10 +80,22 @@ class EnvironmentSetupStage(PipelineStage):
                 and repo_name in ctx.previous_target_repo.split(",")
             ):
                 try:
+                    git_env = None
+                    if auth_token:
+                        basic_auth = base64.b64encode(
+                            f"x-access-token:{auth_token}".encode("utf-8")
+                        ).decode("ascii")
+                        git_env = {
+                            **os.environ,
+                            "GIT_CONFIG_COUNT": "1",
+                            "GIT_CONFIG_KEY_0": "http.extraHeader",
+                            "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic_auth}",
+                        }
                     check = await asyncio.create_subprocess_exec(
                         "git", "ls-remote", "--heads", repo_url, ctx.previous_branch_name,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
+                        env=git_env,
                     )
                     stdout, _ = await check.communicate()
                     if stdout.strip():
@@ -123,6 +134,7 @@ class EnvironmentSetupStage(PipelineStage):
                 session=db_session,
                 ticket_id=ctx.ticket_id,
                 tenant_id=ctx.tenant_id,
+                environment_config_id=env_config.config_id or None,
                 environment_id=info.environment_id,
                 timeout_seconds=ctx.timeout_seconds or settings.agent_timeout_seconds,
             )
@@ -143,19 +155,18 @@ class EnvironmentSetupStage(PipelineStage):
         """Resolve environment config from DB or fall back to defaults."""
         try:
             async with async_session_factory() as session:
-                result = await session.execute(
-                    select(EnvironmentConfigModel)
-                    .where(EnvironmentConfigModel.tenant_id == tenant_id)
-                    .where(EnvironmentConfigModel.is_default.is_(True))
+                db_config = await CredentialReader.get_default_environment_config(
+                    tenant_id,
+                    session,
                 )
-                db_config = result.scalar_one_or_none()
 
                 if db_config:
                     return EnvironmentConfig(
-                        backend=EnvironmentBackend(db_config.backend),
-                        config=db_config.config or {},
+                        backend=EnvironmentBackend(db_config["backend"]),
+                        config=db_config["config"] or {},
                         tenant_id=tenant_id,
-                        name=db_config.name,
+                        name=db_config["name"],
+                        config_id=db_config["id"],
                     )
         except Exception as e:
             logger.warning("Failed to load environment config from DB", error=str(e))

@@ -1,6 +1,14 @@
 import fastify from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const securityState = vi.hoisted(() => ({
+  resolveAuthorizedTenantId: vi.fn(async (_request, _db, tenantId) => tenantId ?? "tenant-1"),
+}));
+
+vi.mock("../../admin/security.js", () => ({
+  resolveAuthorizedTenantId: securityState.resolveAuthorizedTenantId,
+}));
+
 import { GChatProvider } from "./provider.js";
 
 describe("GChatProvider draft routes", () => {
@@ -137,7 +145,6 @@ describe("GChatProvider draft routes", () => {
       oauthRefreshToken: "refresh-token",
       oauthClientId: "client-id",
       oauthClientSecret: "client-secret",
-      webhookToken: expect.any(String),
     });
   });
 

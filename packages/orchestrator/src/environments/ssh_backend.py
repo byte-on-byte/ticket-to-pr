@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import posixpath
 import shlex
 import time
 import uuid
@@ -37,6 +38,8 @@ class SSHEnvironment(DevEnvironment):
         self._key_data: str = ""
         self._key_path: str = ""
         self._workspace_base: str = ""
+        self._known_hosts_path: str = ""
+        self._allow_insecure_host_key: bool = False
 
     def configure(self, config: dict) -> None:
         """Store connection config for provision/reconnect."""
@@ -45,10 +48,35 @@ class SSHEnvironment(DevEnvironment):
         self._username = config.get("username", "ubuntu")
         self._key_data = config.get("private_key", "")
         self._key_path = config.get("private_key_path", "")
+        self._known_hosts_path = config.get("known_hosts_path", "")
+        self._allow_insecure_host_key = bool(config.get("allow_insecure_host_key", False))
         self._workspace_base = config.get(
             "workspace_base",
             f"/home/{self._username}/ticket-to-pr-workspaces",
         )
+
+    def _secret_env_path(self) -> str:
+        return f"{self._work_dir}/.ttpr-secrets.sh"
+
+    def _credential_helper_path(self) -> str:
+        return f"{self._work_dir}/.git-credential-helper.sh"
+
+    def _render_secret_exports(
+        self,
+        *,
+        git_token: str = "",
+        env_vars: dict[str, str] | None = None,
+    ) -> str:
+        lines: list[str] = []
+        if git_token:
+            lines.append(f"export GITHUB_TOKEN={shlex.quote(git_token)}")
+            lines.append(f"export GH_TOKEN={shlex.quote(git_token)}")
+        if env_vars:
+            lines.extend(
+                f"export {key}={shlex.quote(str(value))}"
+                for key, value in env_vars.items()
+            )
+        return "\n".join(lines) + ("\n" if lines else "")
 
     # --- Lifecycle ---
 
@@ -163,14 +191,43 @@ class SSHEnvironment(DevEnvironment):
         await self._run(f'git config --global user.name "{git_user_name}"')
         await self._run(f'git config --global user.email "{git_user_email}"')
 
+        secret_env_file = self._secret_env_path()
+        if git_token or env_vars:
+            await self._write_remote_file(
+                secret_env_file,
+                self._render_secret_exports(
+                    git_token=git_token,
+                    env_vars=env_vars,
+                ),
+                mode=0o600,
+            )
+
         # Set up credential helper
         if git_token:
-            cred_script = f"{self._work_dir}/.git-credential-helper.sh"
-            await self._run(
-                f'echo \'#!/bin/sh\\necho "protocol=https\\nhost=github.com\\nusername=x-access-token\\npassword={git_token}"\' > {cred_script} && chmod 700 {cred_script}'
+            cred_script = self._credential_helper_path()
+            helper_script = "\n".join([
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                f"if [ -f {shlex.quote(secret_env_file)} ]; then",
+                f"  source {shlex.quote(secret_env_file)}",
+                "fi",
+                'token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"',
+                'if [ -z "$token" ]; then',
+                '  echo "Missing GitHub token for credential helper" >&2',
+                "  exit 1",
+                "fi",
+                'echo "protocol=https"',
+                'echo "host=github.com"',
+                'echo "username=x-access-token"',
+                'echo "password=$token"',
+                "",
+            ])
+            await self._write_remote_file(
+                cred_script,
+                helper_script,
+                mode=0o700,
             )
             await self._run(f"git config --global credential.helper '{cred_script}'")
-            await self._run(f"echo '{git_token}' | gh auth login --with-token 2>/dev/null || true")
 
         # Set env vars so git identity and auth survive HOME remapping during agent runs.
         home_result = await self._run('printf %s "$HOME"')
@@ -183,12 +240,11 @@ class SSHEnvironment(DevEnvironment):
             f"export GIT_COMMITTER_NAME={shlex.quote(git_user_name)}",
             f"export GIT_COMMITTER_EMAIL={shlex.quote(git_user_email)}",
         ]
-        if git_token:
-            env_lines.append(f"export GITHUB_TOKEN={shlex.quote(git_token)}")
-            env_lines.append(f"export GH_TOKEN={shlex.quote(git_token)}")
-        if env_vars:
-            env_lines.extend(f"export {k}={shlex.quote(str(v))}" for k, v in env_vars.items())
-        await self._run(f"cat <<'EOF' > {env_file}\n" + "\n".join(env_lines) + "\nEOF")
+        if git_token or env_vars:
+            env_lines.append(
+                f'test -f {shlex.quote(secret_env_file)} && source {shlex.quote(secret_env_file)}'
+            )
+        await self._write_remote_file(env_file, "\n".join(env_lines) + "\n", mode=0o600)
 
         # Clone repos
         for repo_url, branch in repos:
@@ -271,12 +327,8 @@ class SSHEnvironment(DevEnvironment):
         return result.stdout
 
     async def write_file(self, path: str, content: str | bytes) -> None:
-        import base64
-        raw = content if isinstance(content, bytes) else content.encode()
-        encoded = base64.b64encode(raw).decode()
         full_path = f"{self._work_dir}/{path}"
-        await self._run(f"mkdir -p $(dirname {full_path})")
-        await self._run(f"echo '{encoded}' | base64 -d > {full_path}")
+        await self._write_remote_file(full_path, content)
 
     # --- Health ---
 
@@ -301,8 +353,12 @@ class SSHEnvironment(DevEnvironment):
             "host": self._host,
             "port": self._port,
             "username": self._username,
-            "known_hosts": None,
         }
+
+        if self._allow_insecure_host_key:
+            connect_kwargs["known_hosts"] = None
+        elif self._known_hosts_path:
+            connect_kwargs["known_hosts"] = self._known_hosts_path
 
         if self._key_data:
             # Raw key content provided (e.g. from encrypted DB credential)
@@ -332,3 +388,29 @@ class SSHEnvironment(DevEnvironment):
             )
         except asyncssh.TimeoutError:
             return CommandResult(stdout="", stderr="Command timed out", exit_code=124)
+
+    async def _write_remote_file(
+        self,
+        path: str,
+        content: str | bytes,
+        *,
+        mode: int | None = None,
+    ) -> None:
+        if not self._conn:
+            raise RuntimeError("SSH not connected")
+
+        sftp = await self._conn.start_sftp_client()
+        try:
+            parent_dir = posixpath.dirname(path)
+            if parent_dir:
+                await sftp.makedirs(parent_dir, exist_ok=True)
+
+            file_mode = "wb" if isinstance(content, bytes) else "w"
+            async with sftp.open(path, file_mode) as remote_file:
+                await remote_file.write(content)
+
+            if mode is not None:
+                await sftp.chmod(path, mode)
+        finally:
+            sftp.exit()
+            sftp.wait_closed()

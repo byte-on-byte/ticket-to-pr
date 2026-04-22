@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 from collections.abc import Callable
 from typing import Any
 
@@ -284,10 +285,7 @@ class EnvironmentCodingAgent(CodingAgent):
             return
 
         if self._backend_id in ("codex",):
-            # Codex CLI requires explicit login; it does not read OPENAI_API_KEY directly
-            result = await self._env.run_command(
-                f'echo "{api_key}" | codex login --with-api-key 2>&1'
-            )
+            result = await self._login_codex_with_api_key(api_key)
             if result.exit_code != 0:
                 logger.warning("Codex login failed", stderr=result.stderr[:200])
 
@@ -421,9 +419,7 @@ class EnvironmentCodingAgent(CodingAgent):
 
         # Codex v0.106+ requires `codex login` — env var is ignored
         if self._backend_id in ("codex",) and api_key:
-            await self._env.run_command(
-                f"echo '{api_key}' | codex login --with-api-key"
-            )
+            await self._login_codex_with_api_key(api_key)
             return
 
         lines: list[str] = []
@@ -448,15 +444,41 @@ class EnvironmentCodingAgent(CodingAgent):
         if not lines:
             return
 
-        # Append to .env.agent (don't overwrite — workspace setup may have
-        # already written PATH/fnm entries there)
-        content = "\n".join(lines) + "\n"
-        await self._env.run_command(
-            f"cat >> .env.agent << 'AGENT_CREDS_EOF'\n{content}AGENT_CREDS_EOF"
-        )
+        await self._write_secret_env(lines)
 
         # For OAuth: create onboarding file so Claude Code skips interactive setup
         if self._backend_id in ("claude", "claude_code") and auth_method == "oauth":
             await self._env.run_command(
                 'mkdir -p ~/.claude && echo \'{"hasCompletedOnboarding": true}\' > ~/.claude.json'
             )
+
+    async def _login_codex_with_api_key(self, api_key: str):
+        secret_path = ".ttpr-codex-api-key"
+        await self._env.write_file(secret_path, api_key)
+        return await self._env.run_command(
+            "chmod 600 .ttpr-codex-api-key && "
+            "cat .ttpr-codex-api-key | codex login --with-api-key; "
+            'status=$?; rm -f .ttpr-codex-api-key; exit "$status"'
+        )
+
+    async def _write_secret_env(self, lines: list[str]) -> None:
+        secret_path = ".ttpr-agent-secrets.sh"
+        source_line = (
+            f"test -f {shlex.quote(secret_path)} && source {shlex.quote(secret_path)}"
+        )
+        await self._env.write_file(secret_path, "\n".join(lines) + "\n")
+        await self._env.run_command(f"chmod 600 {shlex.quote(secret_path)}")
+
+        try:
+            existing_env = await self._env.read_file(".env.agent")
+        except Exception:
+            existing_env = ""
+
+        if source_line in existing_env:
+            return
+
+        next_env = existing_env.rstrip("\n")
+        if next_env:
+            next_env += "\n"
+        next_env += source_line + "\n"
+        await self._env.write_file(".env.agent", next_env)

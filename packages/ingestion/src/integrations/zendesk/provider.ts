@@ -16,6 +16,7 @@ import {
   resolveConfiguredTenantId,
   resolveOperationalTenantId,
 } from "../../services/tenant-context.js";
+import { resolveAuthorizedTenantId } from "../../admin/security.js";
 
 export class ZendeskProvider implements IntegrationProvider {
   readonly manifest: IntegrationManifest = {
@@ -92,10 +93,11 @@ export class ZendeskProvider implements IntegrationProvider {
     app.post("/api/admin/integrations/zendesk/oauth/start", async (request, reply) => {
       const body = request.body as { subdomain?: string; tenantId?: string };
       const subdomain = body?.subdomain;
-      const tenantId = await resolveOperationalTenantId(this.db, {
-        explicitTenantId: body?.tenantId,
-        configuredTenantId: resolveConfiguredTenantId(this.config),
-      });
+      const tenantId = await resolveAuthorizedTenantId(
+        request,
+        this.db,
+        body?.tenantId ?? resolveConfiguredTenantId(this.config),
+      );
 
       if (!subdomain) {
         return reply.status(400).send({ error: "subdomain is required" });
@@ -160,6 +162,13 @@ export class ZendeskProvider implements IntegrationProvider {
         return reply.status(400).send({ error: "Invalid or expired state" });
       }
 
+      if (session.expiresAt && session.expiresAt.getTime() < Date.now()) {
+        await this.db.delete(setupSessions).where(eq(setupSessions.state, state));
+        return reply.status(400).send({ error: "Invalid or expired state" });
+      }
+
+      await resolveAuthorizedTenantId(request, this.db, session.tenantId);
+
       const metadata = session.metadata as { subdomain?: string } | null;
       const subdomain = metadata?.subdomain;
       if (!subdomain) {
@@ -216,6 +225,7 @@ export class ZendeskProvider implements IntegrationProvider {
         }
 
         log.info({ tenantId: session.tenantId, subdomain }, "Zendesk OAuth completed");
+        await this.db.delete(setupSessions).where(eq(setupSessions.state, state));
         return reply.redirect(`/admin/?setup=zendesk&status=success`);
       } catch (err) {
         log.error({ error: err }, "Zendesk OAuth callback error");
@@ -289,9 +299,12 @@ export class ZendeskProvider implements IntegrationProvider {
       return { success: false, message: "Missing authentication credentials" };
     }
 
-    // Generate a URL-based auth token (works on all Zendesk plans, unlike HMAC signing)
-    const webhookToken = randomBytes(32).toString("hex");
-    const webhookUrl = `${baseUrl}/webhooks/zendesk?token=${webhookToken}`;
+    const webhookToken = this.config.ALLOW_INSECURE_ZENDESK_WEBHOOK_TOKEN
+      ? randomBytes(32).toString("hex")
+      : "";
+    const webhookUrl = webhookToken
+      ? `${baseUrl}/webhooks/zendesk?token=${webhookToken}`
+      : `${baseUrl}/webhooks/zendesk`;
 
     try {
       // Create webhook (request signing too — may be ignored on non-Enterprise plans)
@@ -327,7 +340,7 @@ export class ZendeskProvider implements IntegrationProvider {
       };
       const webhookId = webhookData.webhook.id;
 
-      // Try to fetch the HMAC signing key (only works on plans that support signing)
+      // Try to fetch the HMAC signing key (preferred for production security)
       let webhookSecret: string | undefined;
       const signingKeyResponse = await fetch(
         `https://${subdomain}.zendesk.com/api/v2/webhooks/${webhookId}/signing_key`,
@@ -341,10 +354,14 @@ export class ZendeskProvider implements IntegrationProvider {
         webhookSecret = signingKeyData.signing_key.secret;
         log.info({ webhookId }, "Retrieved HMAC signing key from Zendesk");
       } else {
-        log.info(
-          { status: signingKeyResponse.status },
-          "Zendesk HMAC signing not available (plan-dependent). Using URL-based token auth.",
-        );
+        log.info({ status: signingKeyResponse.status }, "Zendesk HMAC signing not available");
+      }
+
+      if (!webhookSecret && !webhookToken) {
+        return {
+          success: false,
+          message: "Zendesk signing secret is unavailable. Secure webhook signing is required unless insecure query-token fallback is explicitly enabled.",
+        };
       }
 
       // Create trigger that sends ticket data to webhook.
@@ -418,7 +435,7 @@ export class ZendeskProvider implements IntegrationProvider {
           success: true,
           message: "Webhook created but trigger creation failed. Create trigger manually.",
           credentials: {
-            webhookToken,
+            ...(webhookToken ? { webhookToken } : {}),
             ...(webhookSecret ? { webhookSecret } : {}),
             webhookId,
           },
@@ -444,7 +461,7 @@ export class ZendeskProvider implements IntegrationProvider {
         success: true,
         message: "Webhook and trigger created successfully",
         credentials: {
-          webhookToken,
+          ...(webhookToken ? { webhookToken } : {}),
           ...(webhookSecret ? { webhookSecret } : {}),
           webhookId,
         },

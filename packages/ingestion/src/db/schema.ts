@@ -66,6 +66,77 @@ export const tenants = pgTable("tenants", {
     .defaultNow(),
 });
 
+export const users = pgTable(
+  "users",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    email: varchar("email", { length: 320 }).notNull().unique(),
+    displayName: varchar("display_name", { length: 255 }),
+    isPlatformAdmin: boolean("is_platform_admin").notNull().default(false),
+    status: varchar("status", { length: 50 }).notNull().default("active"),
+    lastAuthenticatedAt: timestamp("last_authenticated_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("users_status_idx").on(table.status),
+  ],
+);
+
+export const userTenantRoles = pgTable(
+  "user_tenant_roles",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id),
+    tenantId: varchar("tenant_id", { length: 255 })
+      .notNull()
+      .references(() => tenants.tenantId),
+    role: varchar("role", { length: 50 }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("user_tenant_roles_user_tenant_idx").on(table.userId, table.tenantId),
+    index("user_tenant_roles_tenant_idx").on(table.tenantId),
+    index("user_tenant_roles_role_idx").on(table.role),
+  ],
+);
+
+export const auditEvents = pgTable(
+  "audit_events",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    actorUserId: uuid("actor_user_id").references(() => users.id),
+    actorEmail: varchar("actor_email", { length: 320 }),
+    tenantId: varchar("tenant_id", { length: 255 })
+      .references(() => tenants.tenantId),
+    action: varchar("action", { length: 100 }).notNull(),
+    resourceType: varchar("resource_type", { length: 100 }).notNull(),
+    resourceId: varchar("resource_id", { length: 255 }),
+    outcome: varchar("outcome", { length: 50 }).notNull(),
+    metadata: jsonb("metadata").notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("audit_events_actor_idx").on(table.actorUserId),
+    index("audit_events_tenant_idx").on(table.tenantId),
+    index("audit_events_action_idx").on(table.action),
+    index("audit_events_created_idx").on(table.createdAt),
+  ],
+);
+
 export const repoProfiles = pgTable(
   "repo_profiles",
   {
@@ -184,6 +255,7 @@ export const environmentConfigs = pgTable(
     backend: varchar("backend", { length: 50 }).notNull(),
     name: varchar("name", { length: 255 }).notNull(),
     config: jsonb("config").notNull().default({}),
+    encryptedSecrets: text("encrypted_secrets"),
     capabilities: text("capabilities")
       .array()
       .notNull()

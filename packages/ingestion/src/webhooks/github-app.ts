@@ -69,43 +69,8 @@ export async function resolveGitHubWebhookSecret(
     }
   }
 
-  const singleTenantId = await findSingleConfiguredGitHubTenantId(db);
-  if (singleTenantId) {
-    try {
-      const creds = await credentialResolver.resolve("github", singleTenantId);
-      if (creds.webhookSecret) return creds.webhookSecret;
-    } catch {
-      // Fall through
-    }
-  }
-
   // Fall back to env var (legacy/global config)
   return config.GITHUB_APP_WEBHOOK_SECRET ?? null;
-}
-
-async function findSingleConfiguredGitHubTenantId(
-  db: NodePgDatabase<typeof schema>,
-): Promise<string | null> {
-  if (!("select" in db) || typeof db.select !== "function") {
-    return null;
-  }
-
-  let rows: Array<{ tenantId: string }> = [];
-  try {
-    rows = await db
-      .select({ tenantId: schema.integrationConfigs.tenantId })
-      .from(schema.integrationConfigs)
-      .where(eq(schema.integrationConfigs.integrationId, "github"))
-      .limit(2);
-  } catch {
-    return null;
-  }
-
-  if (rows.length !== 1) {
-    return null;
-  }
-
-  return rows[0]?.tenantId ?? null;
 }
 
 export function registerGitHubAppWebhook(
