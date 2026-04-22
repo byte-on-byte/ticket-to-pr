@@ -19,9 +19,11 @@ const { createResultWorker } = await import("./result-worker.js");
 function makeDbMock(options?: {
   existingRunStartedAt?: Date | null;
   existingSessionResult?: Record<string, unknown>;
+  existingTicketThread?: Array<Record<string, unknown>>;
 }) {
   const existingRunStartedAt = options?.existingRunStartedAt ?? null;
   const existingSessionResult = options?.existingSessionResult ?? {};
+  const existingTicketThread = options?.existingTicketThread ?? [];
 
   const ticketUpdate = {
     set: vi.fn().mockReturnThis(),
@@ -65,7 +67,7 @@ function makeDbMock(options?: {
       where: vi.fn(() => builder),
       limit: vi.fn(() => {
         if (builder.currentTable === tickets) {
-          return Promise.resolve([{ source: "gchat" }]);
+          return Promise.resolve([{ source: "gchat", thread: existingTicketThread }]);
         }
         if (builder.currentTable === agentRuns) {
           return Promise.resolve(
@@ -85,6 +87,7 @@ function makeDbMock(options?: {
     update,
     insert,
     select,
+    ticketUpdate,
     runUpdate,
     runInsert,
     sessionUpdate,
@@ -101,7 +104,11 @@ describe("createResultWorker", () => {
       existingRunStartedAt: new Date("2026-04-20T09:58:00.000Z"),
     });
     const outputRegistry = {
-      dispatch: vi.fn().mockResolvedValue(undefined),
+      dispatch: vi.fn().mockResolvedValue({
+        attemptedChannels: ["gchat-notifier"],
+        successfulChannels: ["gchat-notifier"],
+        failures: [],
+      }),
     } as any;
 
     createResultWorker({ REDIS_HOST: "127.0.0.1", REDIS_PORT: 6379 } as any, db as any, outputRegistry);
@@ -158,7 +165,11 @@ describe("createResultWorker", () => {
       },
     });
     const outputRegistry = {
-      dispatch: vi.fn().mockResolvedValue(undefined),
+      dispatch: vi.fn().mockResolvedValue({
+        attemptedChannels: ["gchat-notifier"],
+        successfulChannels: ["gchat-notifier"],
+        failures: [],
+      }),
     } as any;
 
     createResultWorker({ REDIS_HOST: "127.0.0.1", REDIS_PORT: 6379 } as any, db as any, outputRegistry);
@@ -218,7 +229,11 @@ describe("createResultWorker", () => {
       },
     });
     const outputRegistry = {
-      dispatch: vi.fn().mockResolvedValue(undefined),
+      dispatch: vi.fn().mockResolvedValue({
+        attemptedChannels: ["gchat-notifier"],
+        successfulChannels: ["gchat-notifier"],
+        failures: [],
+      }),
     } as any;
 
     createResultWorker({ REDIS_HOST: "127.0.0.1", REDIS_PORT: 6379 } as any, db as any, outputRegistry);
@@ -246,6 +261,112 @@ describe("createResultWorker", () => {
         targetRepos: ["acme/web-app"],
         branchName: "ticket-to-pr/repo-selection",
       },
+    });
+  });
+
+  it("persists delivery failures on the session result for terminal outcomes", async () => {
+    const db = makeDbMock({
+      existingSessionResult: {
+        response: "Existing response",
+      },
+    });
+    const outputRegistry = {
+      dispatch: vi.fn().mockResolvedValue({
+        attemptedChannels: ["slack-notifier"],
+        successfulChannels: [],
+        failures: [
+          {
+            channelId: "slack-notifier",
+            error: "Slack bot is not a member of channel C12345. Invite the app to the channel and retry.",
+          },
+        ],
+      }),
+    } as any;
+
+    createResultWorker({ REDIS_HOST: "127.0.0.1", REDIS_PORT: 6379 } as any, db as any, outputRegistry);
+
+    await workerState.handler?.({
+      id: "job-4",
+      data: {
+        runId: "88888888-8888-8888-8888-888888888888",
+        sessionId: "99999999-9999-9999-9999-999999999999",
+        ticketId: "10101010-1010-1010-1010-101010101010",
+        tenantId: "tenant-1",
+        status: "answered",
+        classification: "unknown",
+        classificationConfidence: 0.88,
+        response: "Here is how the current behavior works.",
+      },
+    });
+
+    expect(db.update).toHaveBeenCalledWith(agentSessions);
+    expect(db.sessionUpdate.set).toHaveBeenLastCalledWith({
+      result: {
+        response: "Existing response",
+        deliveryAttemptedChannels: ["slack-notifier"],
+        deliverySuccessfulChannels: [],
+        deliveryFailures: [
+          {
+            channelId: "slack-notifier",
+            error: "Slack bot is not a member of channel C12345. Invite the app to the channel and retry.",
+          },
+        ],
+      },
+    });
+  });
+
+  it("appends successful outbound agent replies to the stored ticket thread snapshot", async () => {
+    const db = makeDbMock({
+      existingTicketThread: [
+        {
+          author: "Karan",
+          body: "How does the deploy fallback work?",
+          timestamp: "2026-04-21T10:00:00.000Z",
+        },
+      ],
+    });
+    const outputRegistry = {
+      dispatch: vi.fn().mockResolvedValue({
+        attemptedChannels: ["gchat-notifier"],
+        successfulChannels: ["gchat-notifier"],
+        failures: [],
+      }),
+    } as any;
+
+    createResultWorker({ REDIS_HOST: "127.0.0.1", REDIS_PORT: 6379 } as any, db as any, outputRegistry);
+
+    await workerState.handler?.({
+      id: "job-5",
+      data: {
+        runId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        sessionId: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        ticketId: "cccccccc-cccc-cccc-cccc-cccccccccccc",
+        tenantId: "tenant-1",
+        status: "answered",
+        classification: "unknown",
+        classificationConfidence: 0.93,
+        agentBackend: "codex",
+        completedAt: "2026-04-21T10:05:00.000Z",
+        response: "The fallback uses the last successful artifact when the health check fails.",
+      },
+    });
+
+    expect(db.update).toHaveBeenCalledWith(tickets);
+    expect(db.ticketUpdate.set).toHaveBeenLastCalledWith({
+      thread: [
+        {
+          author: "Karan",
+          body: "How does the deploy fallback work?",
+          timestamp: "2026-04-21T10:00:00.000Z",
+        },
+        {
+          author: "codex",
+          body: "The fallback uses the last successful artifact when the health check fails.",
+          timestamp: "2026-04-21T10:05:00.000Z",
+          isAgent: true,
+        },
+      ],
+      updatedAt: expect.any(Date),
     });
   });
 });

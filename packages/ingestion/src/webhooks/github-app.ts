@@ -9,6 +9,7 @@ import * as schema from "../db/schema.js";
 import { logger, type Logger } from "../shared/logger.js";
 import { WebhookVerificationError } from "../shared/errors.js";
 import type { TenantResolver } from "../services/tenant-resolver.js";
+import { findTenantIdByGitHubInstallationId } from "../services/tenant-context.js";
 import { enqueueRepoSync } from "../queue/repo-sync-producer.js";
 
 function verifyWebhookSignature(
@@ -28,7 +29,7 @@ function verifyWebhookSignature(
  * Resolves the webhook secret for a given GitHub App webhook.
  * Tries DB-stored credentials first (per-tenant), then falls back to env var.
  */
-async function resolveWebhookSecret(
+export async function resolveGitHubWebhookSecret(
   payload: any,
   config: Config,
   credentialResolver: CredentialResolver,
@@ -57,25 +58,54 @@ async function resolveWebhookSecret(
     }
   }
 
-  // Try the first active tenant as a fallback (covers ping events and
-  // cases where the payload login doesn't match the stored tenant ID)
-  try {
-    const [firstTenant] = await db
-      .select({ tenantId: schema.tenants.tenantId })
-      .from(schema.tenants)
-      .where(eq(schema.tenants.status, "active"))
-      .limit(1);
-
-    if (firstTenant) {
-      const creds = await credentialResolver.resolve("github", firstTenant.tenantId);
+  const installationId = payload?.installation?.id as number | undefined;
+  const installationTenantId = await findTenantIdByGitHubInstallationId(db, installationId);
+  if (installationTenantId) {
+    try {
+      const creds = await credentialResolver.resolve("github", installationTenantId);
       if (creds.webhookSecret) return creds.webhookSecret;
+    } catch {
+      // Fall through
     }
-  } catch {
-    // Fall through
+  }
+
+  const singleTenantId = await findSingleConfiguredGitHubTenantId(db);
+  if (singleTenantId) {
+    try {
+      const creds = await credentialResolver.resolve("github", singleTenantId);
+      if (creds.webhookSecret) return creds.webhookSecret;
+    } catch {
+      // Fall through
+    }
   }
 
   // Fall back to env var (legacy/global config)
   return config.GITHUB_APP_WEBHOOK_SECRET ?? null;
+}
+
+async function findSingleConfiguredGitHubTenantId(
+  db: NodePgDatabase<typeof schema>,
+): Promise<string | null> {
+  if (!("select" in db) || typeof db.select !== "function") {
+    return null;
+  }
+
+  let rows: Array<{ tenantId: string }> = [];
+  try {
+    rows = await db
+      .select({ tenantId: schema.integrationConfigs.tenantId })
+      .from(schema.integrationConfigs)
+      .where(eq(schema.integrationConfigs.integrationId, "github"))
+      .limit(2);
+  } catch {
+    return null;
+  }
+
+  if (rows.length !== 1) {
+    return null;
+  }
+
+  return rows[0]?.tenantId ?? null;
 }
 
 export function registerGitHubAppWebhook(
@@ -104,7 +134,7 @@ export function registerGitHubAppWebhook(
     // Parse payload first to determine which tenant's secret to use
     const payload = typeof request.body === "string" ? JSON.parse(request.body) : request.body;
 
-    const secret = await resolveWebhookSecret(payload, config, credentialResolver, db);
+    const secret = await resolveGitHubWebhookSecret(payload, config, credentialResolver, db);
     if (!secret) {
       log.warn("No webhook secret found — cannot verify signature");
       throw new WebhookVerificationError("No webhook secret configured");
@@ -212,6 +242,7 @@ async function handleInstallation(
             repoFullName: repo.full_name,
             defaultBranch: repo.default_branch ?? "main",
             isActive: true,
+            isSelected: false,
             lastSyncedAt: new Date(),
           })
           .onConflictDoNothing();
@@ -255,6 +286,7 @@ async function handleInstallationRepositories(
           repoFullName: repo.full_name,
           defaultBranch: repo.default_branch ?? "main",
           isActive: true,
+          isSelected: false,
           lastSyncedAt: new Date(),
         })
         .onConflictDoUpdate({

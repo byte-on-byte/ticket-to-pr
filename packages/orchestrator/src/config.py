@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     enable_run_explorer_v2: bool = False
     enable_codex_only_onboarding_v1: bool = False
     codex_home_template: str = ""  # Template copied into isolated per-run Codex homes
+    codex_bundle_home: str = ""    # Shared managed bundle catalog for skills and MCP descriptors
 
     # Pipeline
     agent_timeout_seconds: int = 1800  # 30 min default for agent execution

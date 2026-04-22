@@ -135,6 +135,7 @@ async function main() {
         repoFullName: repo.full_name,
         defaultBranch: repo.default_branch ?? "main",
         isActive: true,
+        isSelected: true,
         lastSyncedAt: new Date(),
       })
       .onConflictDoNothing();

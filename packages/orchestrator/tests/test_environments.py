@@ -1,4 +1,10 @@
 import os
+import sys
+import types
+import importlib
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 import pytest
 
 from src.environments.types import (
@@ -137,6 +143,72 @@ async def test_local_heartbeat():
 
 
 @pytest.mark.asyncio
+async def test_local_setup_workspace_writes_agent_env(monkeypatch, tmp_path: Path):
+    env = LocalEnvironment()
+    env._work_dir = str(tmp_path)
+    monkeypatch.setattr(env, "run_command", AsyncMock(return_value=CommandResult(stdout="", stderr="", exit_code=0)))
+
+    await env.setup_workspace(repos=[], git_token="gh-token")
+
+    env_file = tmp_path / ".env.agent"
+    assert env_file.exists()
+    content = env_file.read_text()
+    assert "export GIT_CONFIG_GLOBAL=" in content
+    assert "export GIT_AUTHOR_NAME='ticket-to-pr[bot]'" in content
+    assert "export GIT_AUTHOR_EMAIL='ticket-to-pr[bot]@users.noreply.github.com'" in content
+    assert "export GITHUB_TOKEN=gh-token" in content
+    assert "export GH_TOKEN=gh-token" in content
+
+
+@pytest.mark.asyncio
+async def test_e2b_setup_workspace_writes_agent_env_and_gh_shim():
+    pytest.importorskip("e2b_code_interpreter", reason="e2b SDK is required for E2B environment tests")
+    from src.environments.e2b_backend import E2BEnvironment
+
+    class FakeFiles:
+        def __init__(self) -> None:
+            self.writes: dict[str, str] = {}
+
+        def write(self, path: str, content) -> None:
+            self.writes[path] = content.decode() if isinstance(content, bytes) else str(content)
+
+    class FakeCommands:
+        def __init__(self) -> None:
+            self.commands: list[str] = []
+
+        def run(self, cmd: str, timeout=None):
+            self.commands.append(cmd)
+            if cmd == "command -v gh >/dev/null 2>&1":
+                return SimpleNamespace(stdout="", stderr="", exit_code=1)
+            return SimpleNamespace(stdout="", stderr="", exit_code=0)
+
+    class FakeSandbox:
+        def __init__(self) -> None:
+            self.files = FakeFiles()
+            self.commands = FakeCommands()
+
+    env = E2BEnvironment()
+    env._sandbox = FakeSandbox()
+
+    await env.setup_workspace(repos=[], git_token="gh-token")
+
+    env_file = env._sandbox.files.writes["/home/user/workspace/.env.agent"]
+    assert 'export PATH="/home/user/.local/bin:/usr/local/bin:$PATH"' in env_file
+    assert "export GIT_CONFIG_GLOBAL=/home/user/.gitconfig" in env_file
+    assert "export GIT_AUTHOR_NAME='ticket-to-pr[bot]'" in env_file
+    assert "export GITHUB_TOKEN=gh-token" in env_file
+    assert "export GH_TOKEN=gh-token" in env_file
+
+    gh_shim = env._sandbox.files.writes["/home/user/.local/bin/gh"]
+    system_gh_shim = env._sandbox.files.writes["/usr/local/bin/gh"]
+    assert "gh shim does not support" in gh_shim
+    assert "github_api() {" in gh_shim
+    assert system_gh_shim == gh_shim
+    assert any(cmd == "chmod 755 /home/user/.local/bin/gh" for cmd in env._sandbox.commands.commands)
+    assert any(cmd == "chmod 755 /usr/local/bin/gh" for cmd in env._sandbox.commands.commands)
+
+
+@pytest.mark.asyncio
 async def test_local_reconnect():
     env1 = LocalEnvironment()
     config = EnvironmentConfig(backend=EnvironmentBackend.LOCAL)
@@ -153,3 +225,36 @@ async def test_local_reconnect():
     assert content == "reconnect-test"
 
     await env1.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_ssh_reconnect_uses_configured_workspace_base(monkeypatch):
+    fake_asyncssh = types.SimpleNamespace(
+        SSHClientConnection=object,
+        TimeoutError=type("TimeoutError", (Exception,), {}),
+        BreakReceived=type("BreakReceived", (Exception,), {}),
+        PIPE=object(),
+        connect=AsyncMock(),
+        import_private_key=lambda key: key,
+    )
+    monkeypatch.setitem(sys.modules, "asyncssh", fake_asyncssh)
+
+    ssh_module = importlib.import_module("src.environments.ssh_backend")
+    ssh_module = importlib.reload(ssh_module)
+    SSHEnvironment = ssh_module.SSHEnvironment
+
+    env = SSHEnvironment()
+    env.configure({
+        "host": "builder.internal",
+        "username": "ubuntu",
+        "workspace_base": "/srv/ticket-workspaces",
+    })
+
+    fake_conn = AsyncMock()
+    fake_conn.run = AsyncMock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(env, "_ssh_connect", AsyncMock(return_value=fake_conn))
+
+    await env.reconnect("ssh-abc123")
+
+    assert env.working_dir == "/srv/ticket-workspaces/abc123"
+    fake_conn.run.assert_awaited_once_with("test -d /srv/ticket-workspaces/abc123")

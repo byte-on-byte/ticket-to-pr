@@ -91,7 +91,7 @@ class TestSyncTenantRepos:
 
             await sync_tenant_repos(mock_session, mock_tenant)
 
-        mock_token.assert_called_once_with(12345)
+        mock_token.assert_called_once_with(12345, app_id=None, private_key=None)
         mock_list.assert_called_once_with("fake-installation-token")
         # Verify DB operations happened
         assert mock_session.execute.call_count >= 1

@@ -29,6 +29,7 @@ class RepoRegistry:
                 select(RepoProfile).where(
                     RepoProfile.tenant_id == self._tenant_id,
                     RepoProfile.is_active.is_(True),
+                    RepoProfile.is_selected.is_(True),
                 )
             )
             profiles = result.scalars().all()
@@ -104,13 +105,13 @@ class RepoRegistry:
         user_hint_section = ""
         if user_hint:
             user_hint_section = (
-                f"\n\nUser guidance (the user was asked which repo to use and replied):\n"
+                f"\n\nUser guidance (the user was asked which repo(s) to inspect and replied):\n"
                 f'"{user_hint}"\n'
                 f"Use this to strongly inform your selection. The user knows their codebase."
             )
 
-        prompt = f"""Given this support ticket, which repositories are relevant for making changes?
-A ticket may involve multiple repos (e.g., frontend + backend).
+        prompt = f"""Given this support ticket, which repositories are relevant to investigate, answer, configure, or change?
+A ticket may involve multiple repos (e.g., frontend + backend), and some tickets only require explanation or configuration guidance rather than code changes.
 
 Ticket:
 - Title: {ticket_data.get('title', '')}

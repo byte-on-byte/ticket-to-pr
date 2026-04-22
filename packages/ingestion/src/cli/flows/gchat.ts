@@ -183,10 +183,12 @@ async function runOAuthFlow(
     // Store the OAuth tokens temporarily so the provider can use them
     const tempCreds: Record<string, string> = {
       googleAccessToken: tokenData.access_token,
+      oauthClientId: clientId,
+      oauthClientSecret: clientSecret,
       webhookToken: randomBytes(32).toString("hex"),
     };
     if (tokenData.refresh_token) {
-      tempCreds.googleRefreshToken = tokenData.refresh_token;
+      tempCreds.oauthRefreshToken = tokenData.refresh_token;
     }
     await credentialResolver.store("gchat", tenantId, tempCreds);
 

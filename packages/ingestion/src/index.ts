@@ -29,6 +29,7 @@ import { CodexProvider } from "./integrations/codex/provider.js";
 import { ClaudeCodeProvider } from "./integrations/claude-code/provider.js";
 import { OpenCodeProvider } from "./integrations/opencode/provider.js";
 import { registerAdminPlugin } from "./admin/index.js";
+import { ensureDatabaseSchema } from "./db/bootstrap.js";
 
 async function main() {
   const config = loadConfig();
@@ -80,6 +81,7 @@ async function main() {
   if (!config.DATABASE_URL) {
     throw new Error("DATABASE_URL is required. Run 'ttpr setup' to configure.");
   }
+  await ensureDatabaseSchema(config.DATABASE_URL);
   const db = getDb(config.DATABASE_URL);
   const queue = getTicketQueue(config.REDIS_HOST, config.REDIS_PORT);
   const repoSyncQueue = getRepoSyncQueue(config.REDIS_HOST, config.REDIS_PORT);
@@ -144,9 +146,9 @@ async function main() {
   }
 
   // Register admin API + UI
-  await registerAdminPlugin(app, config, integrationRegistry, credentialResolver, db);
+  await registerAdminPlugin(app, config, integrationRegistry, credentialResolver, db, repoSyncQueue);
 
-  // Register source plugins
+  // Register source integrations
   const sourceRegistry = new SourceRegistry();
 
   // Always register Zendesk source — credentials may come from env vars or DB.

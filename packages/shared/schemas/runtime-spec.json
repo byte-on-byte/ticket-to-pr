@@ -4,7 +4,7 @@
   "title": "RuntimeSpec",
   "description": "Durable runtime configuration resolved for a phase-1 Codex execution",
   "type": "object",
-  "required": ["id", "tenantId", "runtimeFamily", "environmentBackend", "model", "runtimeTarget", "skillBundles", "pluginBundles", "mcpServers", "observabilityPolicy"],
+  "required": ["id", "tenantId", "runtimeFamily", "environmentBackend", "model", "runtimeTarget", "skillBundles", "mcpServers", "observabilityPolicy"],
   "properties": {
     "id": {
       "type": "string",
@@ -43,11 +43,6 @@
       "type": "array",
       "items": { "type": "string" },
       "description": "Named skill bundles attached to the runtime"
-    },
-    "pluginBundles": {
-      "type": "array",
-      "items": { "type": "string" },
-      "description": "Named plugin bundles attached to the runtime"
     },
     "mcpServers": {
       "type": "array",

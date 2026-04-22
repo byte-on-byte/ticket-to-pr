@@ -13,6 +13,7 @@ import { runOpenCodeFlow } from "../flows/opencode.js";
 import { heading, success, error, info } from "../ui.js";
 import { tenants } from "../../db/schema.js";
 import type { OnboardingState } from "../onboarding-state.js";
+import { resolveOperationalTenantId } from "../../services/tenant-context.js";
 
 export async function runCodingAgentStep(
   state: OnboardingState,
@@ -22,7 +23,9 @@ export async function runCodingAgentStep(
 ): Promise<void> {
   heading("Step 6 · Coding Agent");
 
-  const tenantId = state.metadata.tenantId || "default";
+  const tenantId = await resolveOperationalTenantId(db, {
+    explicitTenantId: state.metadata.tenantId,
+  });
 
   const agentChoice = await select<"codex" | "claude_code" | "opencode">({
     message: "Which coding agent?",

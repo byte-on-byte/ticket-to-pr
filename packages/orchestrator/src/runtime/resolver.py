@@ -21,7 +21,6 @@ def resolve_runtime_spec(
     environment: dict,
 ) -> RuntimeSpec:
     skill_bundle_slugs = profile.get("skillBundles", [])
-    plugin_bundle_slugs = profile.get("pluginBundles", [])
 
     return RuntimeSpec(
         id=str(uuid4()),
@@ -34,10 +33,6 @@ def resolve_runtime_spec(
         skill_bundles=[
             catalog.resolve_skill_bundle(slug)
             for slug in skill_bundle_slugs
-        ],
-        plugin_bundles=[
-            catalog.resolve_plugin_bundle(slug)
-            for slug in plugin_bundle_slugs
         ],
         mcp_servers=list(profile.get("mcpServers", [])),
         observability_policy=deepcopy(

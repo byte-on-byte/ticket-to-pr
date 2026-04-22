@@ -1,5 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { CredentialResolver } from "./credential-resolver.js";
+import { EncryptionService } from "./encryption.js";
+import {
+  CredentialResolver,
+  CredentialStoreUnavailableError,
+  StoredCredentialsError,
+} from "./credential-resolver.js";
 
 // Mock the DB and schema
 const mockSelect = vi.fn();
@@ -32,6 +37,8 @@ vi.mock("drizzle-orm", () => ({
 }));
 
 describe("CredentialResolver", () => {
+  const TEST_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
   beforeEach(() => {
     vi.clearAllMocks();
 
@@ -126,5 +133,96 @@ describe("CredentialResolver", () => {
     const has = await resolver.hasCredentials("github", "t1");
 
     expect(has).toBe(false);
+  });
+
+  it("prefers stored DB credentials over env vars", async () => {
+    const encryption = new EncryptionService(TEST_KEY);
+    mockLimit.mockResolvedValue([
+      {
+        encryptedCredentials: encryption.encrypt(JSON.stringify({ apiKey: "db-key" })),
+      },
+    ]);
+
+    const config = {
+      ENCRYPTION_KEY: TEST_KEY,
+      CODEX_API_KEY: "env-key",
+    } as any;
+
+    const resolver = new CredentialResolver(mockDb, config);
+    const creds = await resolver.resolve("codex", "tenant-1");
+
+    expect(creds).toEqual({ apiKey: "db-key" });
+  });
+
+  it("throws when stored credentials exist but ENCRYPTION_KEY is missing", async () => {
+    mockLimit.mockResolvedValue([{ encryptedCredentials: "opaque" }]);
+
+    const resolver = new CredentialResolver(mockDb, {} as any);
+    const promise = resolver.resolve("codex", "tenant-1");
+
+    await expect(promise).rejects.toBeInstanceOf(StoredCredentialsError);
+    await expect(promise).rejects.toThrow(
+      "Stored credentials exist but ENCRYPTION_KEY is not configured.",
+    );
+  });
+
+  it("throws when stored credentials cannot be decrypted", async () => {
+    const otherEncryption = new EncryptionService(
+      "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+    );
+    mockLimit.mockResolvedValue([
+      {
+        encryptedCredentials: otherEncryption.encrypt(JSON.stringify({ apiKey: "db-key" })),
+      },
+    ]);
+
+    const resolver = new CredentialResolver(mockDb, { ENCRYPTION_KEY: TEST_KEY } as any);
+    const promise = resolver.resolve("codex", "tenant-1");
+
+    await expect(promise).rejects.toBeInstanceOf(StoredCredentialsError);
+    await expect(promise).rejects.toThrow(
+      "Stored credentials are unreadable. Reconfigure the integration.",
+    );
+  });
+
+  it("throws when stored credentials are malformed", async () => {
+    mockLimit.mockResolvedValue([{ encryptedCredentials: "not-base64" }]);
+
+    const resolver = new CredentialResolver(mockDb, { ENCRYPTION_KEY: TEST_KEY } as any);
+    const promise = resolver.resolve("codex", "tenant-1");
+
+    await expect(promise).rejects.toBeInstanceOf(StoredCredentialsError);
+    await expect(promise).rejects.toThrow(
+      "Stored credentials are unreadable. Reconfigure the integration.",
+    );
+  });
+
+  it("throws when decrypted credentials are not a string map", async () => {
+    const encryption = new EncryptionService(TEST_KEY);
+    mockLimit.mockResolvedValue([
+      {
+        encryptedCredentials: encryption.encrypt(JSON.stringify({ apiKey: 123 })),
+      },
+    ]);
+
+    const resolver = new CredentialResolver(mockDb, { ENCRYPTION_KEY: TEST_KEY } as any);
+    const promise = resolver.resolve("codex", "tenant-1");
+
+    await expect(promise).rejects.toBeInstanceOf(StoredCredentialsError);
+    await expect(promise).rejects.toThrow(
+      "Stored credentials are unreadable. Reconfigure the integration.",
+    );
+  });
+
+  it("throws a store-unavailable error when the DB lookup fails", async () => {
+    mockLimit.mockRejectedValue(new Error("database offline"));
+
+    const resolver = new CredentialResolver(mockDb, { ENCRYPTION_KEY: TEST_KEY } as any);
+    const promise = resolver.resolve("codex", "tenant-1");
+
+    await expect(promise).rejects.toBeInstanceOf(CredentialStoreUnavailableError);
+    await expect(promise).rejects.toThrow(
+      "Stored credentials could not be loaded. Check database connectivity.",
+    );
   });
 });

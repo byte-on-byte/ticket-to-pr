@@ -42,8 +42,12 @@ export class GChatClient {
   // Service account auth — used for posting replies (chat.bot scope)
   private botAuth: GoogleAuth | null = null;
 
+  // Service account auth for thread reads when app auth has been approved.
+  private appReadAuth: GoogleAuth | null = null;
+
   // OAuth2 user auth — used for reading messages (chat.messages.readonly scope)
   private userAuth: OAuth2Client | null = null;
+  private directUserAccessToken: string | null = null;
 
   constructor(private config: Config) {
     if (config.GCHAT_SERVICE_ACCOUNT_KEY_PATH) {
@@ -51,20 +55,30 @@ export class GChatClient {
         keyFile: config.GCHAT_SERVICE_ACCOUNT_KEY_PATH,
         scopes: ["https://www.googleapis.com/auth/chat.bot"],
       });
+      this.appReadAuth = new GoogleAuth({
+        keyFile: config.GCHAT_SERVICE_ACCOUNT_KEY_PATH,
+        scopes: ["https://www.googleapis.com/auth/chat.app.messages.readonly"],
+      });
     }
 
     if (
       config.GCHAT_OAUTH_CLIENT_ID &&
       config.GCHAT_OAUTH_CLIENT_SECRET &&
-      config.GCHAT_OAUTH_REFRESH_TOKEN
+      (config.GCHAT_OAUTH_REFRESH_TOKEN || config.GCHAT_OAUTH_ACCESS_TOKEN)
     ) {
       this.userAuth = new OAuth2Client(
         config.GCHAT_OAUTH_CLIENT_ID,
         config.GCHAT_OAUTH_CLIENT_SECRET,
       );
       this.userAuth.setCredentials({
-        refresh_token: config.GCHAT_OAUTH_REFRESH_TOKEN,
+        ...(config.GCHAT_OAUTH_REFRESH_TOKEN
+          ? { refresh_token: config.GCHAT_OAUTH_REFRESH_TOKEN }
+          : {}),
+        ...(config.GCHAT_OAUTH_ACCESS_TOKEN
+          ? { access_token: config.GCHAT_OAUTH_ACCESS_TOKEN }
+          : {}),
       });
+      this.directUserAccessToken = config.GCHAT_OAUTH_ACCESS_TOKEN ?? null;
     }
   }
 
@@ -78,10 +92,13 @@ export class GChatClient {
     oauthClientId?: string;
     oauthClientSecret?: string;
     oauthRefreshToken?: string;
+    oauthAccessToken?: string;
   }): GChatClient {
     const client = Object.create(GChatClient.prototype) as GChatClient;
     client.botAuth = null;
+    client.appReadAuth = null;
     client.userAuth = null;
+    client.directUserAccessToken = null;
 
     if (creds.serviceAccountKey) {
       try {
@@ -90,23 +107,41 @@ export class GChatClient {
           credentials: keyData,
           scopes: ["https://www.googleapis.com/auth/chat.bot"],
         });
+        client.appReadAuth = new GoogleAuth({
+          credentials: keyData,
+          scopes: ["https://www.googleapis.com/auth/chat.app.messages.readonly"],
+        });
       } catch {
         // If it's a file path rather than JSON content, use keyFile
         client.botAuth = new GoogleAuth({
           keyFile: creds.serviceAccountKey,
           scopes: ["https://www.googleapis.com/auth/chat.bot"],
         });
+        client.appReadAuth = new GoogleAuth({
+          keyFile: creds.serviceAccountKey,
+          scopes: ["https://www.googleapis.com/auth/chat.app.messages.readonly"],
+        });
       }
     }
 
-    if (creds.oauthClientId && creds.oauthClientSecret && creds.oauthRefreshToken) {
+    if (
+      creds.oauthClientId &&
+      creds.oauthClientSecret &&
+      (creds.oauthRefreshToken || creds.oauthAccessToken)
+    ) {
       client.userAuth = new OAuth2Client(
         creds.oauthClientId,
         creds.oauthClientSecret,
       );
       client.userAuth.setCredentials({
-        refresh_token: creds.oauthRefreshToken,
+        ...(creds.oauthRefreshToken
+          ? { refresh_token: creds.oauthRefreshToken }
+          : {}),
+        ...(creds.oauthAccessToken
+          ? { access_token: creds.oauthAccessToken }
+          : {}),
       });
+      client.directUserAccessToken = creds.oauthAccessToken ?? null;
     }
 
     return client;
@@ -137,12 +172,13 @@ export class GChatClient {
     });
 
     if (!response.ok) {
+      const errorBody = await response.text();
       logger.error(
-        { spaceName, threadName, status: response.status },
+        { spaceName, threadName, status: response.status, body: errorBody },
         "Failed to post GChat reply",
       );
       throw new Error(
-        `GChat API error: ${response.status} ${response.statusText}`,
+        `GChat API error: ${response.status} ${response.statusText}${errorBody ? ` — ${errorBody}` : ""}`,
       );
     }
   }
@@ -151,39 +187,46 @@ export class GChatClient {
     spaceName: string,
     threadName: string,
   ): Promise<GChatThreadMessage[]> {
-    // Prefer user OAuth (doesn't require Developer Preview), fall back to bot auth
-    const token = await this.getUserToken() ?? await this.getBotToken();
+    // Prefer user OAuth. If the tenant has enabled admin-approved app reads,
+    // fall back to service-account app auth. Plain chat.bot tokens cannot list
+    // arbitrary thread history.
+    const token = await this.getUserToken() ?? await this.getAppReadToken();
     if (!token) {
-      logger.warn("No GChat auth configured, skipping thread fetch");
+      logger.warn("No GChat thread-read auth configured, skipping thread fetch");
       return [];
     }
 
     const filter = `thread.name="${threadName}"`;
-    const url = `${CHAT_API_BASE}/${spaceName}/messages?filter=${encodeURIComponent(filter)}`;
+    const messages: GChatApiMessage[] = [];
+    let pageToken: string | undefined;
 
-    const response = await fetch(url, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-    });
+    do {
+      const params = new URLSearchParams({
+        filter,
+        pageSize: "100",
+      });
+      if (pageToken) {
+        params.set("pageToken", pageToken);
+      }
 
-    if (!response.ok) {
-      throw new Error(
-        `GChat API error: ${response.status} ${response.statusText}`,
-      );
-    }
+      const response = await fetch(`${CHAT_API_BASE}/${spaceName}/messages?${params.toString()}`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+      });
 
-    const data = (await response.json()) as GChatListMessagesResponse;
+      if (!response.ok) {
+        const errorBody = await response.text();
+        throw new Error(
+          `GChat API error: ${response.status} ${response.statusText}${errorBody ? ` — ${errorBody}` : ""}`,
+        );
+      }
 
-    if (data.nextPageToken) {
-      logger.warn(
-        { spaceName, threadName },
-        "Thread has more messages than returned — pagination not yet implemented",
-      );
-    }
-
-    const messages = data.messages ?? [];
+      const data = (await response.json()) as GChatListMessagesResponse;
+      messages.push(...(data.messages ?? []));
+      pageToken = data.nextPageToken;
+    } while (pageToken);
 
     return messages
       .sort((a, b) => {
@@ -193,7 +236,7 @@ export class GChatClient {
       })
       .map((msg) => ({
         author: msg.sender?.displayName ?? msg.sender?.name ?? "unknown",
-        body: msg.text ?? "",
+        body: stripGChatBotMention(msg.text ?? ""),
         timestamp: msg.createTime ?? new Date().toISOString(),
         isAgent: msg.sender?.type === "BOT",
         attachments: msg.attachment?.map((att) => ({
@@ -259,8 +302,25 @@ export class GChatClient {
     return tokenResponse?.token ?? null;
   }
 
+  private async getAppReadToken(): Promise<string | null> {
+    if (!this.appReadAuth) return null;
+
+    try {
+      const client = await this.appReadAuth.getClient();
+      const tokenResponse = await client.getAccessToken();
+      return tokenResponse?.token ?? null;
+    } catch (err) {
+      logger.warn(
+        { error: err },
+        "Failed to get app thread-read token, falling back to no thread fetch",
+      );
+      return null;
+    }
+  }
+
   private async getUserToken(): Promise<string | null> {
     if (!this.userAuth) return null;
+    if (this.directUserAccessToken) return this.directUserAccessToken;
 
     try {
       const tokenResponse = await this.userAuth.getAccessToken();
@@ -270,4 +330,11 @@ export class GChatClient {
       return null;
     }
   }
+}
+
+function stripGChatBotMention(text: string): string {
+  return text
+    .replace(/^<users\/[^>]+>\s*/i, "")
+    .replace(/^@\S+\s+/, "")
+    .trim();
 }

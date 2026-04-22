@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
 import shutil
 import tempfile
 import time
@@ -98,34 +99,44 @@ class LocalEnvironment(DevEnvironment):
             os.chmod(credential_script, 0o700)
             await self.run_command(f"git config --global credential.helper '{credential_script}'")
 
-            # Also configure gh CLI and extend PATH for agent tools
-            gh_env = f"GITHUB_TOKEN={git_token}"
-            env_path = os.path.join(self._work_dir, ".env.agent")
-            home = os.path.expanduser("~")
-            extra_paths = [
-                os.path.join(home, ".opencode", "bin"),
-                os.path.join(home, ".local", "bin"),
-                "/usr/local/bin",
-                "/opt/homebrew/bin",
-            ]
-            # Include fnm node bin directories (covers opencode, codex, npx etc.)
-            import glob
-            for fnm_dir in [
-                os.path.join(home, "Library", "Application Support", "fnm-arm64"),
-                os.path.join(home, "Library", "Application Support", "fnm"),
-            ]:
-                for node_bin in glob.glob(os.path.join(fnm_dir, "node-versions", "*", "installation", "bin")):
-                    if os.path.isdir(node_bin):
-                        extra_paths.append(node_bin)
-                        break  # Use first (latest) version found per fnm dir
-            path_ext = ":".join(p for p in extra_paths if os.path.isdir(p))
-            with open(env_path, "w") as f:
-                if path_ext:
-                    f.write(f'export PATH="{path_ext}:$PATH"\n')
-                f.write(f"export {gh_env}\n")
-                if env_vars:
-                    for k, v in env_vars.items():
-                        f.write(f"export {k}={v}\n")
+        # Write agent environment so git identity and auth survive HOME remapping.
+        env_path = os.path.join(self._work_dir, ".env.agent")
+        home = os.path.expanduser("~")
+        extra_paths = [
+            os.path.join(home, ".opencode", "bin"),
+            os.path.join(home, ".local", "bin"),
+            "/usr/local/bin",
+            "/opt/homebrew/bin",
+        ]
+        # Include fnm node bin directories (covers opencode, codex, npx etc.)
+        import glob
+        for fnm_dir in [
+            os.path.join(home, "Library", "Application Support", "fnm-arm64"),
+            os.path.join(home, "Library", "Application Support", "fnm"),
+        ]:
+            for node_bin in glob.glob(os.path.join(fnm_dir, "node-versions", "*", "installation", "bin")):
+                if os.path.isdir(node_bin):
+                    extra_paths.append(node_bin)
+                    break  # Use first (latest) version found per fnm dir
+        path_ext = ":".join(p for p in extra_paths if os.path.isdir(p))
+        env_lines: list[str] = []
+        if path_ext:
+            env_lines.append(f'export PATH="{path_ext}:$PATH"')
+        env_lines.extend([
+            f"export GIT_CONFIG_GLOBAL={shlex.quote(os.path.join(home, '.gitconfig'))}",
+            f"export GIT_AUTHOR_NAME={shlex.quote(git_user_name)}",
+            f"export GIT_AUTHOR_EMAIL={shlex.quote(git_user_email)}",
+            f"export GIT_COMMITTER_NAME={shlex.quote(git_user_name)}",
+            f"export GIT_COMMITTER_EMAIL={shlex.quote(git_user_email)}",
+        ])
+        if git_token:
+            env_lines.append(f"export GITHUB_TOKEN={shlex.quote(git_token)}")
+            env_lines.append(f"export GH_TOKEN={shlex.quote(git_token)}")
+        if env_vars:
+            for k, v in env_vars.items():
+                env_lines.append(f"export {k}={shlex.quote(str(v))}")
+        with open(env_path, "w") as f:
+            f.write("\n".join(env_lines) + "\n")
 
         # Clone repos into subdirectories
         for repo_url, branch in repos:
@@ -240,9 +251,13 @@ class LocalEnvironment(DevEnvironment):
         with open(full_path, "r") as f:
             return f.read()
 
-    async def write_file(self, path: str, content: str) -> None:
+    async def write_file(self, path: str, content: str | bytes) -> None:
         full_path = os.path.join(self._work_dir, path)
         os.makedirs(os.path.dirname(full_path), exist_ok=True)
+        if isinstance(content, bytes):
+            with open(full_path, "wb") as f:
+                f.write(content)
+            return
         with open(full_path, "w") as f:
             f.write(content)
 

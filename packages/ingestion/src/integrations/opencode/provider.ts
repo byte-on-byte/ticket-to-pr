@@ -10,6 +10,7 @@ import type { Config } from "../../config.js";
 import type { CredentialResolver } from "../../services/credential-resolver.js";
 import { setupSessions } from "../../db/schema.js";
 import { logger } from "../../shared/logger.js";
+import { resolveOperationalTenantId } from "../../services/tenant-context.js";
 
 export class OpenCodeProvider implements IntegrationProvider {
   readonly manifest: IntegrationManifest = {
@@ -68,7 +69,9 @@ export class OpenCodeProvider implements IntegrationProvider {
     // POST /api/admin/integrations/opencode/device-code/start — GitHub Copilot device code
     app.post("/api/admin/integrations/opencode/device-code/start", async (request, reply) => {
       const body = request.body as { tenantId?: string };
-      const tenantId = body?.tenantId ?? "default";
+      const tenantId = await resolveOperationalTenantId(this.db, {
+        explicitTenantId: body?.tenantId,
+      });
       const log = logger.child({ integration: "opencode", flow: "device-code" });
 
       try {
@@ -124,7 +127,9 @@ export class OpenCodeProvider implements IntegrationProvider {
     app.post("/api/admin/integrations/opencode/device-code/poll", async (request, reply) => {
       const body = request.body as { sessionId?: string; tenantId?: string };
       const sessionId = body?.sessionId;
-      const tenantId = body?.tenantId ?? "default";
+      const tenantId = await resolveOperationalTenantId(this.db, {
+        explicitTenantId: body?.tenantId,
+      });
       const log = logger.child({ integration: "opencode", flow: "device-code-poll" });
 
       if (!sessionId) {

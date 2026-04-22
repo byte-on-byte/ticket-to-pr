@@ -15,15 +15,17 @@ from __future__ import annotations
 import os
 
 import pytest
+pytest.importorskip("asyncssh", reason="asyncssh is required for live SSH integration tests")
 from src.environments.types import EnvironmentBackend, EnvironmentConfig
 from src.environments.ssh_backend import SSHEnvironment
 
 
 # ── Config ───────────────────────────────────────────────────────────
 
-SSH_HOST = os.environ.get("SSH_TEST_HOST", "172.16.102.134")
-SSH_PORT = int(os.environ.get("SSH_TEST_PORT", "10122"))
-SSH_USER = os.environ.get("SSH_TEST_USER", "karan.chugh")
+RUN_LIVE_SSH_TESTS = os.environ.get("RUN_LIVE_SSH_TESTS") == "1"
+SSH_HOST = os.environ.get("SSH_TEST_HOST", "")
+SSH_PORT = int(os.environ.get("SSH_TEST_PORT", "22"))
+SSH_USER = os.environ.get("SSH_TEST_USER", "")
 # A small public repo for clone testing
 TEST_REPO = "https://github.com/octocat/Hello-World.git"
 TEST_BRANCH = "master"
@@ -42,6 +44,15 @@ def _make_config(**overrides) -> EnvironmentConfig:
         config=config,
         tenant_id="test",
     )
+
+
+pytestmark = pytest.mark.skipif(
+    not RUN_LIVE_SSH_TESTS or not SSH_HOST or not SSH_USER,
+    reason=(
+        "Set RUN_LIVE_SSH_TESTS=1 plus SSH_TEST_HOST and SSH_TEST_USER "
+        "to run live SSH integration tests"
+    ),
+)
 
 
 # ── Tests ────────────────────────────────────────────────────────────

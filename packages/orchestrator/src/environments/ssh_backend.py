@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 import time
 import uuid
 from typing import AsyncIterator
@@ -35,6 +36,7 @@ class SSHEnvironment(DevEnvironment):
         self._username: str = ""
         self._key_data: str = ""
         self._key_path: str = ""
+        self._workspace_base: str = ""
 
     def configure(self, config: dict) -> None:
         """Store connection config for provision/reconnect."""
@@ -43,6 +45,10 @@ class SSHEnvironment(DevEnvironment):
         self._username = config.get("username", "ubuntu")
         self._key_data = config.get("private_key", "")
         self._key_path = config.get("private_key_path", "")
+        self._workspace_base = config.get(
+            "workspace_base",
+            f"/home/{self._username}/ticket-to-pr-workspaces",
+        )
 
     # --- Lifecycle ---
 
@@ -51,8 +57,7 @@ class SSHEnvironment(DevEnvironment):
 
         session_id = uuid.uuid4().hex[:12]
         self._environment_id = f"ssh-{session_id}"
-        base_dir = config.config.get("workspace_base", f"/home/{self._username}/ticket-to-pr-workspaces")
-        self._work_dir = f"{base_dir}/{session_id}"
+        self._work_dir = f"{self._workspace_base}/{session_id}"
 
         logger.info(
             "Provisioning SSH environment",
@@ -90,6 +95,7 @@ class SSHEnvironment(DevEnvironment):
                 "host": self._host,
                 "port": self._port,
                 "username": self._username,
+                "workspace_base": self._workspace_base,
             },
         )
 
@@ -109,8 +115,7 @@ class SSHEnvironment(DevEnvironment):
 
         # Reconstruct work_dir from environment_id (format: "ssh-{session_id}")
         session_id = environment_id.removeprefix("ssh-")
-        base_dir = f"/home/{self._username}/ticket-to-pr-workspaces"
-        self._work_dir = f"{base_dir}/{session_id}"
+        self._work_dir = f"{self._workspace_base}/{session_id}"
 
         # Verify workspace still exists
         result = await self._conn.run(f"test -d {self._work_dir}")
@@ -167,11 +172,23 @@ class SSHEnvironment(DevEnvironment):
             await self._run(f"git config --global credential.helper '{cred_script}'")
             await self._run(f"echo '{git_token}' | gh auth login --with-token 2>/dev/null || true")
 
-        # Set env vars
+        # Set env vars so git identity and auth survive HOME remapping during agent runs.
+        home_result = await self._run('printf %s "$HOME"')
+        home_dir = home_result.stdout.strip() or f"/home/{self._username}"
+        env_file = f"{self._work_dir}/.env.agent"
+        env_lines = [
+            f"export GIT_CONFIG_GLOBAL={shlex.quote(f'{home_dir}/.gitconfig')}",
+            f"export GIT_AUTHOR_NAME={shlex.quote(git_user_name)}",
+            f"export GIT_AUTHOR_EMAIL={shlex.quote(git_user_email)}",
+            f"export GIT_COMMITTER_NAME={shlex.quote(git_user_name)}",
+            f"export GIT_COMMITTER_EMAIL={shlex.quote(git_user_email)}",
+        ]
+        if git_token:
+            env_lines.append(f"export GITHUB_TOKEN={shlex.quote(git_token)}")
+            env_lines.append(f"export GH_TOKEN={shlex.quote(git_token)}")
         if env_vars:
-            env_file = f"{self._work_dir}/.env.agent"
-            env_lines = "\n".join(f"export {k}={v}" for k, v in env_vars.items())
-            await self._run(f"echo '{env_lines}' > {env_file}")
+            env_lines.extend(f"export {k}={shlex.quote(str(v))}" for k, v in env_vars.items())
+        await self._run(f"cat <<'EOF' > {env_file}\n" + "\n".join(env_lines) + "\nEOF")
 
         # Clone repos
         for repo_url, branch in repos:
@@ -253,9 +270,10 @@ class SSHEnvironment(DevEnvironment):
             raise FileNotFoundError(f"File not found: {path}")
         return result.stdout
 
-    async def write_file(self, path: str, content: str) -> None:
+    async def write_file(self, path: str, content: str | bytes) -> None:
         import base64
-        encoded = base64.b64encode(content.encode()).decode()
+        raw = content if isinstance(content, bytes) else content.encode()
+        encoded = base64.b64encode(raw).decode()
         full_path = f"{self._work_dir}/{path}"
         await self._run(f"mkdir -p $(dirname {full_path})")
         await self._run(f"echo '{encoded}' | base64 -d > {full_path}")

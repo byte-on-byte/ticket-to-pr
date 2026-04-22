@@ -41,7 +41,8 @@ export class GChatNotifierChannel implements OutputChannel {
           serviceAccountKey: creds.serviceAccountKey ?? creds.serviceAccountKeyPath,
           oauthClientId: creds.oauthClientId,
           oauthClientSecret: creds.oauthClientSecret,
-          oauthRefreshToken: creds.oauthRefreshToken,
+          oauthRefreshToken: creds.oauthRefreshToken ?? creds.googleRefreshToken,
+          oauthAccessToken: creds.googleAccessToken,
         });
       }
     } catch (err) {
@@ -81,15 +82,15 @@ export class GChatNotifierChannel implements OutputChannel {
 
   private formatMessage(payload: OutputPayload): string {
     switch (payload.type) {
-      case "resolved":
       case "answered": {
         const response = payload.agentResponse ?? payload.configResolution;
+        return response ?? "Answer details were not available.";
+      }
+
+      case "resolved": {
+        const response = payload.agentResponse ?? payload.configResolution;
         if (response) {
-          return [
-            "I've looked into this and have an answer:",
-            "",
-            response,
-          ].join("\n");
+          return response;
         }
         return [
           "Looks like this was a config issue — I've resolved it.",

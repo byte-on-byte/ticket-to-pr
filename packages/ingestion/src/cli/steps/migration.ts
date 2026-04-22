@@ -23,11 +23,11 @@ export async function runMigrationStep(state: OnboardingState): Promise<void> {
     process.env.DATABASE_URL = state.metadata.postgresUri;
   }
 
-  // 3. Run drizzle-kit push
+  // 3. Run the same versioned migration bootstrap the service uses at startup
   const spin = spinner("Running database migrations...");
   try {
     const ingestionRoot = findIngestionRoot();
-    await execFile("npx", ["drizzle-kit", "push"], {
+    await execFile("npm", ["run", "db:migrate"], {
       cwd: ingestionRoot,
       timeout: 30_000,
       env: {
@@ -39,7 +39,7 @@ export async function runMigrationStep(state: OnboardingState): Promise<void> {
   } catch (err) {
     spin.fail("Migration failed");
     error(err instanceof Error ? err.message : String(err));
-    info("You can run migrations manually later: npm run db:push");
+    info("You can run migrations manually later: npm run db:migrate");
   }
 
   // 4. Write .env file for persistence

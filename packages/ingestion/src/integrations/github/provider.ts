@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { eq } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
@@ -12,6 +13,7 @@ import type { CredentialResolver } from "../../services/credential-resolver.js";
 import { setupSessions, tenants } from "../../db/schema.js";
 import { buildGitHubAppManifest } from "./manifest.js";
 import { logger } from "../../shared/logger.js";
+import { resolveOperationalTenantId } from "../../services/tenant-context.js";
 
 export class GitHubProvider implements IntegrationProvider {
   readonly manifest: IntegrationManifest = {
@@ -74,6 +76,76 @@ export class GitHubProvider implements IntegrationProvider {
 
   async initialize(_credentials: Record<string, string>): Promise<void> {
     // GitHub provider is stateless — credentials are resolved per-request
+  }
+
+  private async discoverInstallationId(
+    tenantId: string,
+    credentials: Record<string, string>,
+  ): Promise<number | null> {
+    if (!credentials.appId || !credentials.privateKey) {
+      return null;
+    }
+
+    try {
+      const { createAppAuth } = await import("@octokit/auth-app");
+      const auth = createAppAuth({
+        appId: credentials.appId,
+        privateKey: credentials.privateKey,
+      });
+      const appAuth = await auth({ type: "app" });
+
+      const response = await fetch("https://api.github.com/app/installations", {
+        headers: {
+          Accept: "application/vnd.github+json",
+          Authorization: `Bearer ${appAuth.token}`,
+          "User-Agent": "ticket-to-pr",
+        },
+      });
+
+      if (!response.ok) {
+        return null;
+      }
+
+      const installations = (await response.json()) as Array<{
+        id: number;
+        account?: { login?: string };
+      }>;
+      const match = installations.find((installation) => {
+        const login = installation.account?.login;
+        return login === tenantId || login === credentials.ownerLogin;
+      });
+
+      return match?.id ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async reconcileInstallationId(tenantId: string): Promise<number | null> {
+    if (!this.credentialResolver) {
+      return null;
+    }
+
+    try {
+      const credentials = await this.credentialResolver.resolve("github", tenantId);
+      const installationId = await this.discoverInstallationId(tenantId, credentials);
+      if (!installationId) {
+        return null;
+      }
+
+      await this.db
+        .update(tenants)
+        .set({
+          githubInstallationId: installationId,
+          status: "active",
+          updatedAt: new Date(),
+        })
+        .where(eq(tenants.tenantId, tenantId));
+
+      return installationId;
+    } catch {
+      return null;
+    }
   }
 
   registerRoutes(app: FastifyInstance): void {
@@ -250,20 +322,9 @@ export class GitHubProvider implements IntegrationProvider {
     // GET /api/admin/integrations/github/installation-status — check if app is installed
     app.get("/api/admin/integrations/github/installation-status", async (request, reply) => {
       const query = request.query as Record<string, string>;
-      let tenantId = query?.tenantId;
-
-      // If no tenantId provided, look up the first active tenant
-      if (!tenantId) {
-        const [first] = await this.db
-          .select({ tenantId: tenants.tenantId })
-          .from(tenants)
-          .where(eq(tenants.status, "active"))
-          .limit(1);
-        if (!first) {
-          return { installed: false, tenantId: null, message: "No active tenant found" };
-        }
-        tenantId = first.tenantId;
-      }
+      const tenantId = await resolveOperationalTenantId(this.db, {
+        explicitTenantId: query?.tenantId,
+      });
 
       const [tenant] = await this.db
         .select({
@@ -278,6 +339,11 @@ export class GitHubProvider implements IntegrationProvider {
         return { installed: false, tenantId, message: "Tenant not found" };
       }
 
+      let installationId = tenant.installationId ?? null;
+      if (!installationId) {
+        installationId = await this.reconcileInstallationId(tenantId);
+      }
+
       // Also retrieve appSlug from stored credentials
       let appSlug: string | null = null;
       if (this.credentialResolver) {
@@ -290,8 +356,8 @@ export class GitHubProvider implements IntegrationProvider {
       }
 
       return {
-        installed: !!tenant.installationId,
-        installationId: tenant.installationId,
+        installed: !!installationId,
+        installationId,
         tenantId,
         tenantStatus: tenant.status,
         appSlug,
@@ -333,11 +399,32 @@ export class GitHubProvider implements IntegrationProvider {
       : {};
 
     const appId = creds.appId ?? this.config.GITHUB_APP_ID;
+    let privateKey: string | undefined = creds.privateKey;
+
+    if (!privateKey) {
+      const privateKeyPath = creds.privateKeyPath ?? this.config.GITHUB_APP_PRIVATE_KEY_PATH;
+      if (privateKeyPath) {
+        try {
+          privateKey = await readFile(privateKeyPath, "utf-8");
+        } catch {
+          privateKey = undefined;
+        }
+      }
+    }
 
     if (!appId) {
       return {
         healthy: false,
         message: "GitHub App not configured",
+        checkedAt: new Date().toISOString(),
+      };
+    }
+
+    if (!privateKey) {
+      return {
+        healthy: false,
+        message: "GitHub App private key is missing",
+        details: { appId },
         checkedAt: new Date().toISOString(),
       };
     }
@@ -355,18 +442,37 @@ export class GitHubProvider implements IntegrationProvider {
       // Ignore DB errors
     }
 
+    if (!installationId) {
+      installationId = await this.reconcileInstallationId(tenantId);
+    }
+
     try {
+      const { createAppAuth } = await import("@octokit/auth-app");
+      const auth = createAppAuth({
+        appId,
+        privateKey,
+      });
+      const appAuth = await auth({ type: "app" });
       const response = await fetch(`https://api.github.com/app`, {
         headers: {
           Accept: "application/vnd.github+json",
+          Authorization: `Bearer ${appAuth.token}`,
           "User-Agent": "ticket-to-pr",
         },
       });
 
-      // 401 is expected without auth — it means the API is reachable
+      if (!response.ok) {
+        return {
+          healthy: false,
+          message: `GitHub app auth failed: API returned ${response.status}`,
+          details: { appId, apiStatus: response.status, installationId },
+          checkedAt: new Date().toISOString(),
+        };
+      }
+
       const message = installationId
         ? `GitHub App ID ${appId} configured and installed (installation ${installationId})`
-        : `GitHub App ID ${appId} configured, API reachable (not yet installed)`;
+        : `GitHub App ID ${appId} configured and authenticated (not yet installed)`;
 
       return {
         healthy: true,

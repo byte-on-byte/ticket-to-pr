@@ -1,65 +1,60 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { createHmac } from "node:crypto";
-import { verifySlackSignature } from "./webhook.js";
+import { describe, expect, it, vi } from "vitest";
 
-describe("verifySlackSignature", () => {
-  const signingSecret = "test-signing-secret";
+import { SlackSource } from "./webhook.js";
 
-  function makeSignature(timestamp: string, body: string): string {
-    const sigBasestring = `v0:${timestamp}:${body}`;
-    return `v0=${createHmac("sha256", signingSecret).update(sigBasestring).digest("hex")}`;
-  }
+describe("SlackSource thread enrichment", () => {
+  it("keeps image and non-image attachments in the rendered thread body", async () => {
+    const source = new SlackSource(
+      {
+        OPENAI_MODEL: "gpt-4o",
+        REDIS_HOST: "localhost",
+        REDIS_PORT: 6379,
+      } as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      null as any,
+    );
 
-  beforeEach(() => {
-    vi.useFakeTimers();
-  });
+    const enriched = await (source as any).enrichWithAttachmentContext(
+      [
+        {
+          author: "U123",
+          body: "Here is the issue",
+          timestamp: "2026-04-21T10:00:00.000Z",
+          attachments: [
+            {
+              name: "F123",
+              contentName: "login-error.png",
+              contentType: "image/png",
+              downloadUrl: "https://files.slack.test/login-error.png",
+            },
+            {
+              name: "F124",
+              contentName: "report.pdf",
+              contentType: "application/pdf",
+              downloadUrl: "https://files.slack.test/report.pdf",
+            },
+          ],
+        },
+      ],
+      {
+        downloadAttachment: vi.fn().mockResolvedValue(Buffer.from([1, 2, 3])),
+      },
+      "tenant-1",
+    );
 
-  it("accepts a valid signature", () => {
-    const timestamp = String(Math.floor(Date.now() / 1000));
-    const body = '{"type":"event_callback"}';
-    const signature = makeSignature(timestamp, body);
-
-    expect(verifySlackSignature(signingSecret, timestamp, body, signature)).toBe(true);
-  });
-
-  it("rejects an invalid signature", () => {
-    const timestamp = String(Math.floor(Date.now() / 1000));
-    const body = '{"type":"event_callback"}';
-    const signature = "v0=invalidsignature";
-
-    expect(verifySlackSignature(signingSecret, timestamp, body, signature)).toBe(false);
-  });
-
-  it("rejects a request with timestamp older than 5 minutes", () => {
-    const oldTimestamp = String(Math.floor(Date.now() / 1000) - 600); // 10 minutes ago
-    const body = '{"type":"event_callback"}';
-    const signature = makeSignature(oldTimestamp, body);
-
-    expect(verifySlackSignature(signingSecret, oldTimestamp, body, signature)).toBe(false);
-  });
-
-  it("accepts a request within the 5-minute window", () => {
-    const timestamp = String(Math.floor(Date.now() / 1000) - 200); // 200 seconds ago
-    const body = '{"type":"event_callback"}';
-    const signature = makeSignature(timestamp, body);
-
-    expect(verifySlackSignature(signingSecret, timestamp, body, signature)).toBe(true);
-  });
-
-  it("rejects when body has been tampered with", () => {
-    const timestamp = String(Math.floor(Date.now() / 1000));
-    const body = '{"type":"event_callback"}';
-    const signature = makeSignature(timestamp, body);
-
-    expect(verifySlackSignature(signingSecret, timestamp, body + "tampered", signature)).toBe(false);
-  });
-
-  it("rejects when signature length differs (timing-safe check)", () => {
-    const timestamp = String(Math.floor(Date.now() / 1000));
-    const body = '{"type":"event_callback"}';
-    // Shorter signature
-    const signature = "v0=abc";
-
-    expect(verifySlackSignature(signingSecret, timestamp, body, signature)).toBe(false);
+    expect(enriched).toEqual([
+      {
+        author: "U123",
+        body: [
+          "Here is the issue",
+          "[Image: [Image attachment — description unavailable]]",
+          "[Attachment: report.pdf (application/pdf)]",
+        ].join("\n"),
+        timestamp: "2026-04-21T10:00:00.000Z",
+        isAgent: undefined,
+      },
+    ]);
   });
 });

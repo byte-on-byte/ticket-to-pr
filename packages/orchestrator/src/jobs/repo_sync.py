@@ -77,6 +77,10 @@ async def sync_tenant_repos(session: AsyncSession, tenant: Tenant) -> None:
     # List repos from GitHub
     github_repos = await _list_installation_repos(token)
     log.info("Repos discovered from GitHub", count=len(github_repos))
+    llm_api_key = await CredentialReader.get_openai_compatible_api_key(
+        tenant.tenant_id,
+        session,
+    )
 
     now = datetime.now(timezone.utc)
     discovered_names: set[str] = set()
@@ -92,6 +96,7 @@ async def sync_tenant_repos(session: AsyncSession, tenant: Tenant) -> None:
             repo_full_name=full_name,
             default_branch=default_branch,
             is_active=True,
+            is_selected=False,
             last_synced_at=now,
         ).on_conflict_do_update(
             index_elements=["tenant_id", "repo_full_name"],
@@ -109,6 +114,7 @@ async def sync_tenant_repos(session: AsyncSession, tenant: Tenant) -> None:
         select(RepoProfile).where(
             RepoProfile.tenant_id == tenant.tenant_id,
             RepoProfile.is_active.is_(True),
+            RepoProfile.is_selected.is_(True),
         )
     )
     all_active = result.scalars().all()
@@ -147,6 +153,7 @@ async def sync_tenant_repos(session: AsyncSession, tenant: Tenant) -> None:
                 clone_url=clone_url,
                 branch=rp.default_branch,
                 auth_token=token,
+                openai_api_key=llm_api_key,
             )
             rp.profile = profile
             rp.description = profile.get("purpose", "")

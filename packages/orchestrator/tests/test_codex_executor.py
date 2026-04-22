@@ -65,6 +65,7 @@ async def test_run_codex_stages_runtime_streams_events_and_captures_artifacts(tm
     )
 
     assert [event.name for event in observed_events] == [
+        "codex.command.started",
         "turn.started",
         "turn.progress",
         "turn.completed",
@@ -72,12 +73,13 @@ async def test_run_codex_stages_runtime_streams_events_and_captures_artifacts(tm
         "stderr.line",
         "codex.exit",
     ]
-    assert observed_events[0].payload["turn_id"] == "turn_1"
-    assert observed_events[1].payload["done"] == 1
-    assert observed_events[3].level == "warn"
-    assert observed_events[3].payload["text"] == "warning: migration skipped"
-    assert observed_events[4].payload["text"] == "final warning without newline"
-    assert observed_events[5].payload["exit_code"] == 0
+    assert observed_events[0].payload["command"] == result.command
+    assert observed_events[1].payload["turn_id"] == "turn_1"
+    assert observed_events[2].payload["done"] == 1
+    assert observed_events[4].level == "warn"
+    assert observed_events[4].payload["text"] == "warning: migration skipped"
+    assert observed_events[5].payload["text"] == "final warning without newline"
+    assert observed_events[6].payload["exit_code"] == 0
 
     assert materialized_runtime.prompt_path.read_text(encoding="utf-8") == prompt
     assert materialized_runtime.codex_jsonl_path.read_text(encoding="utf-8") == (
@@ -93,15 +95,12 @@ async def test_run_codex_stages_runtime_streams_events_and_captures_artifacts(tm
     expected_remote_agents = (
         "# Run Instructions\n\n"
         "Mounted skills:\n"
-        "- using-superpowers: /remote/workspace/.ttpr/runtime-123/codex-home/skills/using-superpowers\n\n"
-        "Mounted plugins:\n"
-        "- github: /remote/workspace/.ttpr/runtime-123/codex-home/plugins/github\n"
+        "- using-superpowers: /remote/workspace/.ttpr/runtime-123/codex-home/skills/using-superpowers\n"
     )
     assert environment.write_calls == [
-        (".ttpr/runtime-123/codex-home/config.toml", 'model = "gpt-5-codex"\n'),
-        (".ttpr/runtime-123/codex-home/skills/using-superpowers/SKILL.md", "---\n"),
-        (".ttpr/runtime-123/codex-home/plugins/github/plugin.json", '{"name":"github"}\n'),
-        (".ttpr/runtime-123/artifacts/runtime-spec.json", '{"id":"runtime-123"}\n'),
+        (".ttpr/runtime-123/codex-home/config.toml", b'model = "gpt-5-codex"\n'),
+        (".ttpr/runtime-123/codex-home/skills/using-superpowers/SKILL.md", b"---\n"),
+        (".ttpr/runtime-123/artifacts/runtime-spec.json", b'{"id":"runtime-123"}\n'),
         ("AGENTS.md", expected_remote_agents),
         (".ttpr/runtime-123/artifacts/prompt.md", prompt),
         (".ttpr/runtime-123/artifacts/codex-output.jsonl", ""),
@@ -125,6 +124,9 @@ async def test_run_codex_stages_runtime_streams_events_and_captures_artifacts(tm
     assert "--skip-git-repo-check" in result.command
     assert 'prompt="$(cat /remote/workspace/.ttpr/runtime-123/artifacts/prompt.md)"' in result.command
     assert 'codex exec "$prompt" --cd /remote/workspace --json' in result.command
+    assert 'if [ -s /remote/workspace/.ttpr/runtime-123/artifacts/result.json ]; then' in result.command
+    assert '"type": "result.file.detected"' in result.command
+    assert '"type": "codex.process.terminated_after_result"' in result.command
     assert prompt not in result.command
     assert environment.commands == [result.command]
     assert result.remote_workspace_root == "/remote/workspace"
@@ -154,7 +156,7 @@ async def test_run_codex_reports_nonzero_exit_code_from_synthetic_completion_eve
         on_event=observed_events.append,
     )
 
-    assert [event.name for event in observed_events] == ["turn.started", "codex.exit"]
+    assert [event.name for event in observed_events] == ["codex.command.started", "turn.started", "codex.exit"]
     assert result.exit_code == 23
     assert result.succeeded is False
     assert materialized_runtime.codex_jsonl_path.read_text(encoding="utf-8") == (
@@ -231,33 +233,55 @@ async def test_run_codex_raises_when_login_bootstrap_fails(tmp_path: Path):
     assert environment.commands == []
 
 
+@pytest.mark.asyncio
+async def test_run_codex_stages_binary_skill_assets_without_utf8_decode(tmp_path: Path):
+    materialized_runtime = _build_materialized_runtime(tmp_path)
+    binary_asset = materialized_runtime.mounted_skills_dir / "using-superpowers" / "icon.png"
+    binary_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    binary_asset.write_bytes(binary_bytes)
+    environment = FakeStreamingEnvironment(
+        working_dir="/remote/workspace",
+        chunks=[StreamChunk(text='{"type":"codex.exit","exit_code":0}\n', stream="stdout")],
+    )
+
+    result = await run_codex(
+        environment=environment,
+        materialized_runtime=materialized_runtime,
+        prompt="Binary-safe staging",
+        on_event=lambda _event: None,
+    )
+
+    assert result.succeeded is True
+    assert (
+        ".ttpr/runtime-123/codex-home/skills/using-superpowers/icon.png",
+        binary_bytes,
+    ) in environment.write_calls
+
+
 def _build_materialized_runtime(tmp_path: Path) -> MaterializedRuntime:
     workspace_root = tmp_path / "workspace"
     run_root = workspace_root / ".ttpr" / "runtime-123"
     codex_home = run_root / "codex-home"
     artifacts_dir = run_root / "artifacts"
     skills_dir = codex_home / "skills"
-    plugins_dir = codex_home / "plugins"
     config_path = codex_home / "config.toml"
     agents_path = workspace_root / "AGENTS.md"
     runtime_spec_path = artifacts_dir / "runtime-spec.json"
     prompt_path = artifacts_dir / "prompt.md"
+    result_path = artifacts_dir / "result.json"
     jsonl_path = artifacts_dir / "codex-output.jsonl"
     stderr_path = artifacts_dir / "codex-stderr.log"
 
-    for directory in (skills_dir / "using-superpowers", plugins_dir / "github", artifacts_dir):
+    for directory in (skills_dir / "using-superpowers", artifacts_dir):
         directory.mkdir(parents=True, exist_ok=True)
 
     config_path.write_text('model = "gpt-5-codex"\n', encoding="utf-8")
     (skills_dir / "using-superpowers" / "SKILL.md").write_text("---\n", encoding="utf-8")
-    (plugins_dir / "github" / "plugin.json").write_text('{"name":"github"}\n', encoding="utf-8")
     runtime_spec_path.write_text('{"id":"runtime-123"}\n', encoding="utf-8")
     agents_path.write_text(
         "# Run Instructions\n\n"
         "Mounted skills:\n"
-        f"- using-superpowers: {skills_dir / 'using-superpowers'}\n\n"
-        "Mounted plugins:\n"
-        f"- github: {plugins_dir / 'github'}\n",
+        f"- using-superpowers: {skills_dir / 'using-superpowers'}\n",
         encoding="utf-8",
     )
 
@@ -267,11 +291,11 @@ def _build_materialized_runtime(tmp_path: Path) -> MaterializedRuntime:
         codex_home=codex_home,
         artifacts_dir=artifacts_dir,
         mounted_skills_dir=skills_dir,
-        mounted_plugins_dir=plugins_dir,
         prompt_path=prompt_path,
         config_path=config_path,
         agents_path=agents_path,
         runtime_spec_path=runtime_spec_path,
+        result_path=result_path,
         codex_jsonl_path=jsonl_path,
         codex_stderr_path=stderr_path,
     )
@@ -289,7 +313,7 @@ class FakeStreamingEnvironment:
         self._chunks = chunks
         self.commands: list[str] = []
         self.run_commands: list[str] = []
-        self.write_calls: list[tuple[str, str]] = []
+        self.write_calls: list[tuple[str, str | bytes]] = []
         self._login_result = login_result or CommandResult(stdout="", stderr="", exit_code=0)
 
     async def run_command(self, cmd: str, timeout: int = 300) -> CommandResult:
@@ -301,5 +325,5 @@ class FakeStreamingEnvironment:
         for chunk in self._chunks:
             yield chunk
 
-    async def write_file(self, path: str, content: str) -> None:
+    async def write_file(self, path: str, content: str | bytes) -> None:
         self.write_calls.append((path, content))

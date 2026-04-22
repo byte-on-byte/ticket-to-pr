@@ -11,9 +11,7 @@ from src.runtime.resolver import resolve_runtime_spec
 
 def test_resolve_runtime_spec_for_codex_ssh_runtime(tmp_path: Path):
     skills_dir = tmp_path / "skills"
-    plugins_dir = tmp_path / "plugins"
     skills_dir.mkdir()
-    plugins_dir.mkdir()
 
     for slug in ("using-superpowers", "karpathy-guidelines"):
         skill_dir = skills_dir / slug
@@ -23,15 +21,7 @@ def test_resolve_runtime_spec_for_codex_ssh_runtime(tmp_path: Path):
             encoding="utf-8",
         )
 
-    for slug in ("github", "playwright"):
-        plugin_dir = plugins_dir / slug
-        plugin_dir.mkdir()
-        (plugin_dir / "plugin.json").write_text(
-            f'{{"name":"{slug}"}}',
-            encoding="utf-8",
-        )
-
-    catalog = RuntimeCatalog.from_paths(skills_dir=skills_dir, plugins_dir=plugins_dir)
+    catalog = RuntimeCatalog.from_paths(skills_dir=skills_dir)
 
     runtime_spec = resolve_runtime_spec(
         catalog=catalog,
@@ -40,7 +30,6 @@ def test_resolve_runtime_spec_for_codex_ssh_runtime(tmp_path: Path):
             "runtimeProfileId": "11111111-1111-4111-8111-111111111111",
             "model": "gpt-5-codex",
             "skillBundles": ["using-superpowers", "karpathy-guidelines"],
-            "pluginBundles": ["github", "playwright"],
             "mcpServers": ["playwright"],
         },
         environment={
@@ -60,14 +49,6 @@ def test_resolve_runtime_spec_for_codex_ssh_runtime(tmp_path: Path):
         "filesystem",
         "filesystem",
     ]
-    assert [bundle.slug for bundle in runtime_spec.plugin_bundles] == [
-        "github",
-        "playwright",
-    ]
-    assert [bundle.source for bundle in runtime_spec.plugin_bundles] == [
-        "filesystem",
-        "filesystem",
-    ]
     assert runtime_spec.runtime_target == {"host": "builder.internal"}
     assert runtime_spec.mcp_servers == ["playwright"]
     assert runtime_spec.runtime_profile_id == "11111111-1111-4111-8111-111111111111"
@@ -75,9 +56,7 @@ def test_resolve_runtime_spec_for_codex_ssh_runtime(tmp_path: Path):
 
 def test_resolve_runtime_spec_defaults_model_and_observability_policy(tmp_path: Path):
     skills_dir = tmp_path / "skills"
-    plugins_dir = tmp_path / "plugins"
     skills_dir.mkdir()
-    plugins_dir.mkdir()
     skill_dir = skills_dir / "using-superpowers"
     skill_dir.mkdir()
     (skill_dir / "SKILL.md").write_text(
@@ -85,7 +64,7 @@ def test_resolve_runtime_spec_defaults_model_and_observability_policy(tmp_path: 
         encoding="utf-8",
     )
 
-    catalog = RuntimeCatalog.from_paths(skills_dir=skills_dir, plugins_dir=plugins_dir)
+    catalog = RuntimeCatalog.from_paths(skills_dir=skills_dir)
 
     runtime_spec = resolve_runtime_spec(
         catalog=catalog,
@@ -105,11 +84,9 @@ def test_resolve_runtime_spec_defaults_model_and_observability_policy(tmp_path: 
     assert runtime_spec.mcp_servers == []
 
 
-def test_runtime_catalog_ignores_invalid_skill_and_plugin_directories(tmp_path: Path):
+def test_runtime_catalog_ignores_invalid_skill_directories(tmp_path: Path):
     skills_dir = tmp_path / "skills"
-    plugins_dir = tmp_path / "plugins"
     skills_dir.mkdir()
-    plugins_dir.mkdir()
 
     valid_skill = skills_dir / "using-superpowers"
     valid_skill.mkdir()
@@ -122,30 +99,16 @@ def test_runtime_catalog_ignores_invalid_skill_and_plugin_directories(tmp_path: 
     invalid_skill.mkdir()
     (invalid_skill / "README.md").write_text("not a skill", encoding="utf-8")
 
-    valid_plugin = plugins_dir / "github"
-    valid_plugin.mkdir()
-    (valid_plugin / "plugin.json").write_text('{"name":"github"}', encoding="utf-8")
-
-    malformed_plugin = plugins_dir / "broken-plugin"
-    malformed_plugin.mkdir()
-    (malformed_plugin / "plugin.json").write_text("{not-json", encoding="utf-8")
-
-    invalid_plugin = plugins_dir / "scratch"
-    invalid_plugin.mkdir()
-
-    catalog = RuntimeCatalog.from_paths(skills_dir=skills_dir, plugins_dir=plugins_dir)
+    catalog = RuntimeCatalog.from_paths(skills_dir=skills_dir)
 
     assert list(catalog.skill_bundles) == ["using-superpowers"]
-    assert list(catalog.plugin_bundles) == ["github"]
 
 
-def test_runtime_catalog_rejects_unknown_bundles_and_file_roots(tmp_path: Path):
+def test_runtime_catalog_rejects_unknown_skill_bundles_and_file_roots(tmp_path: Path):
     skills_file = tmp_path / "skills.txt"
     skills_file.write_text("not a directory", encoding="utf-8")
-    plugins_dir = tmp_path / "plugins"
-    plugins_dir.mkdir()
 
-    catalog = RuntimeCatalog.from_paths(skills_dir=skills_file, plugins_dir=plugins_dir)
+    catalog = RuntimeCatalog.from_paths(skills_dir=skills_file)
 
     assert catalog.skill_bundles == {}
     with pytest.raises(ValueError, match="Unknown skill bundle: missing-skill"):
@@ -163,19 +126,13 @@ def test_runtime_spec_serializes_to_schema_aligned_payload(tmp_path: Path):
     )
 
     skill_dir = tmp_path / "skills" / "using-superpowers"
-    plugin_dir = tmp_path / "plugins" / "github"
     skill_dir.mkdir(parents=True)
-    plugin_dir.mkdir(parents=True)
     (skill_dir / "SKILL.md").write_text(
         "---\nname: using-superpowers\ndescription: Required skill\n---\n",
         encoding="utf-8",
     )
-    (plugin_dir / "plugin.json").write_text('{"name":"github"}', encoding="utf-8")
 
-    catalog = RuntimeCatalog.from_paths(
-        skills_dir=tmp_path / "skills",
-        plugins_dir=tmp_path / "plugins",
-    )
+    catalog = RuntimeCatalog.from_paths(skills_dir=tmp_path / "skills")
     runtime_spec = resolve_runtime_spec(
         catalog=catalog,
         tenant_id="acme",
@@ -183,7 +140,6 @@ def test_runtime_spec_serializes_to_schema_aligned_payload(tmp_path: Path):
             "runtimeProfileId": "22222222-2222-4222-8222-222222222222",
             "model": "gpt-5-codex",
             "skillBundles": ["using-superpowers"],
-            "pluginBundles": ["github"],
             "mcpServers": ["playwright"],
             "observabilityPolicy": {"workflowEvents": True, "workflowArtifacts": False},
         },
@@ -204,7 +160,6 @@ def test_runtime_spec_serializes_to_schema_aligned_payload(tmp_path: Path):
         "model": "gpt-5-codex",
         "runtimeTarget": {"host": "builder.internal"},
         "skillBundles": ["using-superpowers"],
-        "pluginBundles": ["github"],
         "mcpServers": ["playwright"],
         "observabilityPolicy": {
             "workflowEvents": True,

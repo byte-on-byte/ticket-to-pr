@@ -26,6 +26,7 @@ const configSchema = z.object({
   GCHAT_OAUTH_CLIENT_ID: z.string().optional(),
   GCHAT_OAUTH_CLIENT_SECRET: z.string().optional(),
   GCHAT_OAUTH_REFRESH_TOKEN: z.string().optional(),
+  GCHAT_OAUTH_ACCESS_TOKEN: z.string().optional(),
   GCHAT_TENANT_ID: z.string().optional(),
 
   // Slack
@@ -98,6 +99,7 @@ const configSchema = z.object({
     .default("false")
     .transform((v) => v === "true"),
   CODEX_HOME_TEMPLATE: z.string().default(""),
+  CODEX_BUNDLE_HOME: z.string().default(""),
 
   // Service
   PORT: z.coerce.number().default(3000),

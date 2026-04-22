@@ -58,6 +58,19 @@ async def test_detect_outcome_fallback_on_missing_file(mock_env):
 
     result = await detect_outcome(mock_env)
     assert result["outcome"] == "failed"
+    assert "readable _result.json" in result["error"]
+    mock_env.run_command.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_detect_outcome_fallback_on_backend_specific_missing_file_error(mock_env):
+    mock_env.read_file.side_effect = RuntimeError(
+        "path '/home/user/workspace/_result.json' does not exist"
+    )
+    mock_env.run_command.return_value = CommandResult(stdout="", stderr="", exit_code=1)
+
+    result = await detect_outcome(mock_env)
+    assert result["outcome"] == "failed"
 
 
 @pytest.mark.asyncio
@@ -67,6 +80,37 @@ async def test_detect_outcome_fallback_on_invalid_json(mock_env):
 
     result = await detect_outcome(mock_env)
     assert result["outcome"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_detect_outcome_repairs_multiline_response_json(mock_env):
+    mock_env.read_file.return_value = (
+        '{"outcome":"answered","response":"Line 1\nLine 2\n'
+        'Line 3","classification":"unknown"}'
+    )
+
+    result = await detect_outcome(mock_env)
+
+    assert result["outcome"] == "answered"
+    assert result["response"] == "Line 1\nLine 2\nLine 3"
+    assert result["classification"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_detect_outcome_prefers_explicit_phase1_result_path(mock_env):
+    async def fake_read_file(path: str) -> str:
+        if path == ".ttpr/runtime-123/artifacts/result.json":
+            return json.dumps({"outcome": "resolved", "response": "phase1 ok"})
+        raise FileNotFoundError(path)
+
+    mock_env.read_file.side_effect = fake_read_file
+
+    result = await detect_outcome(
+        mock_env,
+        result_paths=(".ttpr/runtime-123/artifacts/result.json", "_result.json"),
+    )
+    assert result["outcome"] == "resolved"
+    assert result["response"] == "phase1 ok"
 
 
 # ── collect_pr_details ────────────────────────────────────────────────

@@ -110,6 +110,7 @@ class RepoProfile(Base):
     profile = Column(JSONB, nullable=False, default=dict)
     description = Column(Text, nullable=False, default="")
     is_active = Column(Boolean, nullable=False, default=True)
+    is_selected = Column(Boolean, nullable=False, default=True)
     last_synced_at = Column(DateTime(timezone=True), nullable=True)
     last_profiled_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
@@ -261,6 +262,32 @@ class TenantRuntimeProfile(Base):
     description = Column(Text, nullable=True)
     is_default = Column(Boolean, nullable=False, default=False)
     content = Column(JSONB, nullable=False, default=dict)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class TenantRuntimeBundle(Base):
+    __tablename__ = "tenant_runtime_bundles"
+    __table_args__ = (
+        UniqueConstraint("runtime_family", "bundle_kind", "slug", name="tenant_runtime_bundles_runtime_kind_slug_idx"),
+        Index("tenant_runtime_bundles_tenant_idx", "tenant_id", "is_active"),
+        Index("tenant_runtime_bundles_shared_idx", "runtime_family", "bundle_kind", "is_shared"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id = Column(String(255), ForeignKey("tenants.tenant_id"), nullable=True)
+    runtime_family = Column(String(50), nullable=False, default="codex")
+    bundle_kind = Column(String(20), nullable=False)
+    slug = Column(String(255), nullable=False)
+    display_name = Column(String(255), nullable=False)
+    description = Column(Text, nullable=True)
+    source_type = Column(String(50), nullable=False)
+    source_ref = Column(Text, nullable=True)
+    install_path = Column(Text, nullable=False)
+    homepage_url = Column(Text, nullable=True)
+    bundle_metadata = Column("metadata", JSONB, nullable=False, default=dict)
+    is_shared = Column(Boolean, nullable=False, default=False)
     is_active = Column(Boolean, nullable=False, default=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)

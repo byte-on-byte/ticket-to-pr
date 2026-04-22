@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -7,11 +7,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   agentRuns,
   agentSessions,
+  environmentConfigs,
+  repoProfiles,
   tenantRuntimeProfiles,
   tickets,
   workflowArtifacts,
   workflowEvents,
 } from "../db/schema.js";
+import {
+  CredentialStoreUnavailableError,
+  StoredCredentialsError,
+} from "../services/credential-resolver.js";
 
 const redisFactoryState = vi.hoisted(() => ({
   queue: [] as any[],
@@ -102,16 +108,49 @@ function isSqlEqualsChunk(value: unknown) {
     && (value as { value: unknown[] }).value.join("") === " = ";
 }
 
+function isSqlInChunk(value: unknown) {
+  return !!value
+    && typeof value === "object"
+    && Array.isArray((value as { value?: unknown[] }).value)
+    && (value as { value: unknown[] }).value.join("") === " in ";
+}
+
 function isSqlParam(value: unknown): value is { value: unknown } {
   return !!value && typeof value === "object" && "value" in (value as Record<string, unknown>);
 }
 
-function extractFilters(condition: unknown): Array<{ key: string; value: unknown }> {
+function extractParamArray(value: unknown): unknown[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value.flatMap((entry) => {
+    if (isSqlParam(entry)) {
+      return [entry.value];
+    }
+
+    if (Array.isArray(entry)) {
+      return entry
+        .filter(isSqlParam)
+        .map((param) => param.value);
+    }
+
+    return [];
+  });
+}
+
+function extractFilters(condition: unknown): Array<
+  | { key: string; op: "eq"; value: unknown }
+  | { key: string; op: "in"; values: unknown[] }
+> {
   if (!isQueryChunk(condition)) {
     return [];
   }
 
-  const filters: Array<{ key: string; value: unknown }> = [];
+  const filters: Array<
+    | { key: string; op: "eq"; value: unknown }
+    | { key: string; op: "in"; values: unknown[] }
+  > = [];
   for (let index = 0; index < condition.queryChunks.length; index += 1) {
     const chunk = condition.queryChunks[index];
     filters.push(...extractFilters(chunk));
@@ -122,7 +161,16 @@ function extractFilters(condition: unknown): Array<{ key: string; value: unknown
     if (isColumnRef(maybeColumn) && isSqlEqualsChunk(maybeOperator) && isSqlParam(maybeParam)) {
       filters.push({
         key: toRowKey(maybeColumn.name),
+        op: "eq",
         value: maybeParam.value,
+      });
+    }
+
+    if (isColumnRef(maybeColumn) && isSqlInChunk(maybeOperator) && Array.isArray(maybeParam)) {
+      filters.push({
+        key: toRowKey(maybeColumn.name),
+        op: "in",
+        values: extractParamArray(maybeParam),
       });
     }
   }
@@ -136,29 +184,46 @@ function applyCondition<T extends Record<string, unknown>>(rows: T[], condition?
     return rows;
   }
 
-  return rows.filter((row) => filters.every((filter) => row[filter.key] === filter.value));
+  return rows.filter((row) => filters.every((filter) => {
+    if (filter.op === "eq") {
+      return row[filter.key] === filter.value;
+    }
+
+    return filter.values.includes(row[filter.key]);
+  }));
 }
 
 function createRouteDb(rowsByTable = new Map<object, unknown[]>()) {
+  function buildQuery(rows: Array<Record<string, unknown>>) {
+    const nextRows = [...rows];
+    return {
+      where(condition?: unknown) {
+        return buildQuery(applyCondition(nextRows, condition));
+      },
+      limit(count = nextRows.length) {
+        return buildQuery(nextRows.slice(0, count));
+      },
+      offset(count = 0) {
+        return buildQuery(nextRows.slice(count));
+      },
+      orderBy() {
+        return buildQuery(nextRows);
+      },
+      then<TResult1 = Array<Record<string, unknown>>, TResult2 = never>(
+        onfulfilled?: ((value: Array<Record<string, unknown>>) => TResult1 | PromiseLike<TResult1>) | null,
+        onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | null,
+      ) {
+        return Promise.resolve(nextRows).then(onfulfilled, onrejected);
+      },
+    };
+  }
+
   return {
     select(_selection?: unknown) {
       return {
         from(table?: object) {
-          return {
-            where(condition?: unknown) {
-              const filtered = applyCondition(
-                [...(rowsByTable.get(table ?? {}) ?? [])] as Array<Record<string, unknown>>,
-                condition,
-              );
-              return {
-                limit: async (count = filtered.length) => filtered.slice(0, count),
-                orderBy: async () => filtered,
-              };
-            },
-            limit: async (count = (rowsByTable.get(table ?? {}) ?? []).length) =>
-              (rowsByTable.get(table ?? {}) ?? []).slice(0, count),
-            orderBy: async () => [...(rowsByTable.get(table ?? {}) ?? [])],
-          };
+          const rows = [...(rowsByTable.get(table ?? {}) ?? [])] as Array<Record<string, unknown>>;
+          return buildQuery(rows);
         },
       };
     },
@@ -186,20 +251,23 @@ function createRouteDb(rowsByTable = new Map<object, unknown[]>()) {
         set(values: Record<string, unknown>) {
           return {
             where(condition?: unknown) {
+              const rows = [...(rowsByTable.get(table ?? {}) ?? [])] as Array<Record<string, unknown>>;
+              const filtered = applyCondition(rows, condition);
+              if (filtered.length > 0) {
+                const updatedRows = rows.map((row) => (
+                  filtered.includes(row)
+                    ? { ...row, ...values }
+                    : row
+                ));
+                rowsByTable.set(table ?? {}, updatedRows);
+              }
+
               return {
                 returning: async () => {
-                  const rows = [...(rowsByTable.get(table ?? {}) ?? [])] as Array<Record<string, unknown>>;
-                  const filtered = applyCondition(rows, condition);
+                  const updatedRows = [...(rowsByTable.get(table ?? {}) ?? [])] as Array<Record<string, unknown>>;
                   if (filtered.length === 0) {
                     return [];
                   }
-
-                  const updatedRows = rows.map((row) => (
-                    filtered.includes(row)
-                      ? { ...row, ...values }
-                      : row
-                  ));
-                  rowsByTable.set(table ?? {}, updatedRows);
                   return updatedRows.filter((row) => filtered.some((match) => match.id === row.id));
                 },
               };
@@ -290,23 +358,26 @@ describe("registerAdminRoutes runtime endpoints", () => {
 
   it("serves runtime catalog from the configured codex home template", async () => {
     const codexHome = mkdtempSync(join(tmpdir(), "codex-home-"));
+    const managedHome = mkdtempSync(join(tmpdir(), "codex-managed-home-"));
     const skillDir = join(codexHome, "skills", "using-superpowers");
     const invalidSkillDir = join(codexHome, "skills", "notes");
-    const pluginDir = join(codexHome, "plugins", "github");
     mkdirSync(skillDir, { recursive: true });
     mkdirSync(invalidSkillDir, { recursive: true });
-    mkdirSync(pluginDir, { recursive: true });
     writeFileSync(
       join(skillDir, "SKILL.md"),
       "---\nname: using-superpowers\ndescription: Required skill\n---\n",
       "utf8",
     );
-    writeFileSync(join(pluginDir, "plugin.json"), '{"name":"github"}', "utf8");
+    writeFileSync(
+      join(codexHome, "config.toml"),
+      '[mcp_servers.playwright]\ncommand = "npx"\nargs = ["-y", "@playwright/mcp"]\n',
+      "utf8",
+    );
 
     const app = fastify();
     registerAdminRoutes(
       app,
-      createConfig({ CODEX_HOME_TEMPLATE: codexHome }),
+      createConfig({ CODEX_HOME_TEMPLATE: codexHome, CODEX_BUNDLE_HOME: managedHome }),
       {} as any,
       {} as any,
       createStubDb(),
@@ -318,11 +389,15 @@ describe("registerAdminRoutes runtime endpoints", () => {
     });
 
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({
+    expect(response.json()).toEqual(expect.objectContaining({
       runtimeFamily: "codex",
-      skills: [{ slug: "using-superpowers", name: "using-superpowers" }],
-      plugins: [{ slug: "github", name: "github" }],
-    });
+      skills: expect.arrayContaining([
+        expect.objectContaining({ slug: "using-superpowers", name: "using-superpowers" }),
+      ]),
+      mcpServers: expect.arrayContaining([
+        expect.objectContaining({ slug: "openaiDeveloperDocs", kind: "mcp_server" }),
+      ]),
+    }));
   });
 
   it("serves normalized runtime profiles for the requested tenant", async () => {
@@ -362,7 +437,6 @@ describe("registerAdminRoutes runtime endpoints", () => {
           runtimeFamily: "codex",
           model: "gpt-5-codex",
           skillBundles: ["using-superpowers"],
-          pluginBundles: [],
           mcpServers: [],
         },
       }),
@@ -370,6 +444,14 @@ describe("registerAdminRoutes runtime endpoints", () => {
   });
 
   it("creates and updates runtime profiles for the tenant", async () => {
+    const codexHome = mkdtempSync(join(tmpdir(), "codex-home-runtime-profiles-"));
+    const skillDir = join(codexHome, "skills", "using-superpowers");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      "---\nname: using-superpowers\ndescription: Required skill\n---\n",
+      "utf8",
+    );
     const rowsByTable = new Map<object, unknown[]>([
       [
         tenantRuntimeProfiles,
@@ -393,7 +475,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
     const app = fastify();
     registerAdminRoutes(
       app,
-      createConfig(),
+      createConfig({ CODEX_HOME_TEMPLATE: codexHome }),
       {} as any,
       {} as any,
       createRouteDb(rowsByTable),
@@ -423,7 +505,6 @@ describe("registerAdminRoutes runtime endpoints", () => {
           runtimeFamily: "codex",
           model: "gpt-5-codex",
           skillBundles: ["using-superpowers"],
-          pluginBundles: [],
           mcpServers: [],
         },
       }),
@@ -438,7 +519,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
         isDefault: true,
         content: {
           model: "gpt-5-codex",
-          pluginBundles: ["github"],
+          mcpServers: ["playwright"],
         },
       },
     });
@@ -453,11 +534,86 @@ describe("registerAdminRoutes runtime endpoints", () => {
           runtimeFamily: "codex",
           model: "gpt-5-codex",
           skillBundles: [],
-          pluginBundles: ["github"],
-          mcpServers: [],
+          mcpServers: ["playwright"],
         },
       }),
     );
+  });
+
+  it("promotes selected runtime bundles into the managed bundle home when creating a profile", async () => {
+    const codexHome = mkdtempSync(join(tmpdir(), "codex-home-runtime-promote-"));
+    const managedHome = mkdtempSync(join(tmpdir(), "codex-managed-runtime-promote-"));
+    const skillDir = join(codexHome, "skills", "karpathy-guidelines");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      "---\nname: karpathy-guidelines\ndescription: Behavioral guardrails\n---\n",
+      "utf8",
+    );
+
+    const app = fastify();
+    registerAdminRoutes(
+      app,
+      createConfig({ CODEX_HOME_TEMPLATE: codexHome, CODEX_BUNDLE_HOME: managedHome }),
+      {} as any,
+      {} as any,
+      createRouteDb(),
+    );
+
+    const created = await app.inject({
+      method: "POST",
+      url: "/api/admin/runtime/profiles",
+      payload: {
+        tenantId: "acme",
+        profileKey: "default",
+        content: {
+          model: "gpt-5-codex",
+          skillBundles: ["karpathy-guidelines"],
+        },
+      },
+    });
+
+    expect(created.statusCode).toBe(201);
+    expect(
+      existsSync(join(managedHome, "skills", "karpathy-guidelines", "SKILL.md")),
+    ).toBe(true);
+  });
+
+  it("creates a custom skill directly from the admin API", async () => {
+    const managedHome = mkdtempSync(join(tmpdir(), "codex-managed-inline-skill-"));
+    const app = fastify();
+    registerAdminRoutes(
+      app,
+      createConfig({ CODEX_BUNDLE_HOME: managedHome }),
+      {} as any,
+      {} as any,
+      createRouteDb(),
+    );
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/admin/runtime/skills/create",
+      payload: {
+        tenantId: "acme",
+        slug: "incident-triage",
+        displayName: "Incident Triage",
+        description: "Guide Codex through triage",
+        instructions: "Review logs, identify likely owners, and summarize next steps.",
+      },
+    });
+
+    expect(response.statusCode).toBe(201);
+    expect(response.json()).toEqual(
+      expect.objectContaining({
+        slug: "incident-triage",
+        name: "Incident Triage",
+        source: "custom",
+        installState: "installed",
+      }),
+    );
+    expect(
+      readFileSync(join(managedHome, "skills", "incident-triage", "SKILL.md"), "utf8"),
+    ).toContain("Guide Codex through triage");
   });
 
   it("rejects blank runtime profile keys on create and update", async () => {
@@ -582,6 +738,13 @@ describe("registerAdminRoutes runtime endpoints", () => {
                 id: "ticket-1",
                 title: "Broken job",
                 description: "Something failed",
+                thread: [
+                  {
+                    author: "Karan",
+                    body: "Something failed\n[Attachment: logs.txt (text/plain)]",
+                    timestamp: "2026-04-20T09:58:00.000Z",
+                  },
+                ],
               },
             ],
           ],
@@ -646,12 +809,38 @@ describe("registerAdminRoutes runtime endpoints", () => {
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual(
       expect.objectContaining({
+        ticket: expect.objectContaining({
+          thread: [
+            {
+              author: "Karan",
+              body: "Something failed\n[Attachment: logs.txt (text/plain)]",
+              timestamp: "2026-04-20T09:58:00.000Z",
+            },
+          ],
+        }),
         runProjections: {
           "run-1": {
             timeline: [
-              { id: 1, label: "thread.started", payload: {} },
-              { id: 2, label: "turn.started", payload: { turn_id: "t1" } },
+              {
+                id: 1,
+                label: "thread.started",
+                family: "unknown",
+                createdAt: null,
+                sessionId: null,
+                summary: "Codex thread started",
+                payload: {},
+              },
+              {
+                id: 2,
+                label: "turn.started",
+                family: "unknown",
+                createdAt: null,
+                sessionId: null,
+                summary: "Turn started (t1)",
+                payload: { turn_id: "t1" },
+              },
             ],
+            commands: [],
             artifacts: [
               {
                 key: "codex-output",
@@ -659,8 +848,226 @@ describe("registerAdminRoutes runtime endpoints", () => {
                 path: "/tmp/codex-output.jsonl",
               },
             ],
+            transcript: [
+              {
+                id: "thread:1",
+                sequence: 1,
+                kind: "system",
+                label: "Thread",
+                body: "Codex thread started",
+                createdAt: null,
+                command: null,
+                toolName: null,
+                status: null,
+                exitCode: null,
+                output: null,
+              },
+              {
+                id: "turn:2",
+                sequence: 2,
+                kind: "system",
+                label: "Turn",
+                body: "Turn started",
+                createdAt: null,
+                command: null,
+                toolName: null,
+                status: null,
+                exitCode: null,
+                output: null,
+              },
+            ],
           },
         },
+      }),
+    );
+  });
+
+  it("adds a runtime-profile onboarding step when phase1 runtime is enabled", async () => {
+    const rowsByTable = new Map<object, unknown[]>([
+      [
+        tenantRuntimeProfiles,
+        [
+          {
+            id: "profile-1",
+            tenantId: "default",
+            profileKey: "default",
+            isDefault: true,
+            isActive: true,
+            content: { model: "gpt-5-codex" },
+          },
+        ],
+      ],
+    ]);
+    const app = fastify();
+    registerAdminRoutes(
+      app,
+      createConfig({ ENABLE_PHASE1_RUNTIME_V2: true }),
+      {
+        async getAllStatuses() {
+          return [
+            { id: "github", status: "connected", manifest: { category: "output" } },
+            { id: "codex", status: "connected", manifest: { category: "coding_agent" } },
+            { id: "slack", status: "connected", manifest: { category: "source" } },
+          ];
+        },
+      } as any,
+      {} as any,
+      createRouteDb(rowsByTable),
+    );
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/api/admin/setup-progress",
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({
+      steps: [
+        { key: "github", label: "Connect GitHub App", done: true, tab: "github" },
+        { key: "runtime", label: "Choose Codex skills & MCPs", done: true, tab: "agents" },
+        { key: "agent", label: "Configure a coding agent", done: true, tab: "agents" },
+        { key: "webhook", label: "Connect a ticket source", done: true, tab: "webhooks" },
+      ],
+      completed: 4,
+      total: 4,
+    });
+  });
+
+  it("updates repo selection and only queues indexing for accessible repos", async () => {
+    const rowsByTable = new Map<object, unknown[]>([
+      [
+        repoProfiles,
+        [
+          {
+            id: "repo-1",
+            tenantId: "default",
+            repoFullName: "acme/web",
+            defaultBranch: "main",
+            isActive: true,
+            isSelected: false,
+            createdAt: new Date("2026-04-20T10:00:00.000Z"),
+            updatedAt: new Date("2026-04-20T10:00:00.000Z"),
+          },
+          {
+            id: "repo-2",
+            tenantId: "default",
+            repoFullName: "acme/docs",
+            defaultBranch: "main",
+            isActive: false,
+            isSelected: false,
+            createdAt: new Date("2026-04-20T10:00:00.000Z"),
+            updatedAt: new Date("2026-04-20T10:00:00.000Z"),
+          },
+        ],
+      ],
+    ]);
+    const queueCalls: Array<{ name: string; payload: unknown; options: unknown }> = [];
+    const app = fastify();
+    registerAdminRoutes(
+      app,
+      createConfig(),
+      {} as any,
+      {} as any,
+      createRouteDb(rowsByTable),
+      {
+        async add(name: string, payload: unknown, options: unknown) {
+          queueCalls.push({ name, payload, options });
+          return { id: "repo-sync-job-1" };
+        },
+      } as any,
+    );
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/admin/repos/selection",
+      payload: {
+        repoIds: ["repo-1", "repo-2"],
+        isSelected: true,
+        profileSelected: true,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({
+      updatedCount: 2,
+      isSelected: true,
+      profileQueued: true,
+      repos: [
+        { id: "repo-1", repoFullName: "acme/web", defaultBranch: "main" },
+        { id: "repo-2", repoFullName: "acme/docs", defaultBranch: "main" },
+      ],
+    });
+
+    expect(queueCalls).toEqual([
+      {
+        name: "sync",
+        payload: {
+          tenantId: "default",
+          trigger: "admin.repo_selection",
+          repos: [
+            {
+              fullName: "acme/web",
+              defaultBranch: "main",
+              action: "selected",
+            },
+          ],
+          enqueuedAt: expect.any(String),
+        },
+        options: {
+          jobId: "repo-sync:default:acme/web",
+        },
+      },
+    ]);
+
+    expect(rowsByTable.get(repoProfiles)).toEqual([
+      expect.objectContaining({ id: "repo-1", isSelected: true }),
+      expect.objectContaining({ id: "repo-2", isSelected: true }),
+    ]);
+  });
+
+  it("returns artifact content for durable run artifacts", async () => {
+    const app = fastify();
+    const artifactDir = mkdtempSync(join(tmpdir(), "ttpr-artifact-"));
+    const artifactPath = join(artifactDir, "codex-output.jsonl");
+    writeFileSync(artifactPath, '{"type":"turn.started"}\n', "utf8");
+
+    registerAdminRoutes(
+      app,
+      createConfig(),
+      {} as any,
+      {} as any,
+      createRouteDb(
+        new Map([
+          [
+            workflowArtifacts,
+            [
+              {
+                runId: "run-1",
+                artifactKey: "codex-output",
+                artifactType: "jsonl",
+                contentType: "application/x-ndjson",
+                path: artifactPath,
+                sizeBytes: 24,
+              },
+            ],
+          ],
+        ]),
+      ),
+    );
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/api/admin/runs/run-1/artifacts/codex-output",
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual(
+      expect.objectContaining({
+        artifactKey: "codex-output",
+        artifactType: "jsonl",
+        contentType: "application/x-ndjson",
+        content: '{"type":"turn.started"}\n',
+        truncated: false,
       }),
     );
   });
@@ -736,5 +1143,183 @@ describe("registerAdminRoutes runtime endpoints", () => {
     expect(response.body).toContain('data: {"type":"chunk","seq":1,"text":"history"}');
     expect(response.body).toContain('data: {"type":"done","seq":-1}');
     expect(response.body.match(/"seq":1/g)).toHaveLength(1);
+  });
+
+  it("returns a conflict when active coding-agent selection hits unreadable stored credentials", async () => {
+    const app = fastify();
+    registerAdminRoutes(
+      app,
+      createConfig(),
+      {} as any,
+      {
+        hasCredentials: vi.fn().mockRejectedValue(
+          new StoredCredentialsError(
+            "Stored credentials are unreadable. Reconfigure the integration.",
+            { integrationId: "codex", tenantId: "acme" },
+          ),
+        ),
+      } as any,
+      createRouteDb(),
+    );
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/admin/coding-agent",
+      payload: {
+        tenantId: "acme",
+        agentId: "codex",
+      },
+    });
+
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toEqual({
+      error: "Stored credentials are unreadable. Reconfigure the integration.",
+      code: "stored_credentials_unreadable",
+    });
+  });
+
+  it("returns service unavailable when the credential store cannot be read", async () => {
+    const app = fastify();
+    registerAdminRoutes(
+      app,
+      createConfig(),
+      {} as any,
+      {
+        hasCredentials: vi.fn().mockRejectedValue(
+          new CredentialStoreUnavailableError(
+            "Stored credentials could not be loaded. Check database connectivity.",
+          ),
+        ),
+      } as any,
+      createRouteDb(),
+    );
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/admin/coding-agent",
+      payload: {
+        tenantId: "acme",
+        agentId: "codex",
+      },
+    });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({
+      error: "Stored credentials could not be loaded. Check database connectivity.",
+      code: "credential_store_unavailable",
+    });
+  });
+
+  it("tests local environments without external dependencies", async () => {
+    const app = fastify();
+    registerAdminRoutes(
+      app,
+      createConfig(),
+      {} as any,
+      {} as any,
+      createRouteDb(
+        new Map<object, unknown[]>([
+          [
+            environmentConfigs,
+            [
+              {
+                id: "env-local",
+                backend: "local",
+                config: {},
+              },
+            ],
+          ],
+        ]),
+      ),
+    );
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/admin/environments/env-local/test",
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({
+      ok: true,
+      message: "Local environment is always available",
+    });
+  });
+
+  it("reports missing SSH host configuration in environment tests", async () => {
+    const app = fastify();
+    registerAdminRoutes(
+      app,
+      createConfig(),
+      {} as any,
+      {} as any,
+      createRouteDb(
+        new Map<object, unknown[]>([
+          [
+            environmentConfigs,
+            [
+              {
+                id: "env-ssh",
+                backend: "ssh",
+                config: {},
+              },
+            ],
+          ],
+        ]),
+      ),
+    );
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/admin/environments/env-ssh/test",
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({
+      ok: false,
+      message: "No host configured",
+    });
+  });
+
+  it("validates E2B API keys through the environment test endpoint", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const app = fastify();
+    registerAdminRoutes(
+      app,
+      createConfig(),
+      {} as any,
+      {} as any,
+      createRouteDb(
+        new Map<object, unknown[]>([
+          [
+            environmentConfigs,
+            [
+              {
+                id: "env-e2b",
+                backend: "e2b",
+                config: { api_key: "e2b_test_key" },
+              },
+            ],
+          ],
+        ]),
+      ),
+    );
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/admin/environments/env-e2b/test",
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({
+      ok: true,
+      message: "E2B API key is valid",
+    });
+    expect(fetchMock).toHaveBeenCalledWith("https://api.e2b.dev/sandboxes", {
+      method: "GET",
+      headers: { "X-API-Key": "e2b_test_key" },
+    });
+    vi.unstubAllGlobals();
   });
 });

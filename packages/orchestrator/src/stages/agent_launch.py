@@ -39,18 +39,29 @@ Navigate to the relevant repo(s) to investigate.
 - `feature` — a new capability or enhancement that needs implementing
 - `unknown` — you can't determine the nature of the issue without more information from the user
 
+Classification examples:
+- Questions like "how does this behave?", "where is this configured in code?", or "why is the UI doing this?" are usually `unknown` plus the `answered` outcome.
+- Questions about tokens, OAuth, webhooks, runtime profiles, environments, installations, permissions, or tenant setup are `config_issue`.
+
 **Step 4 — Take the right action.** PR creation is NOT the default. Only create a PR when a code change is genuinely needed.
 
 ## Outcome Instructions
 
 Based on your investigation, choose ONE of these outcomes:
 
-### Configuration issue or question you can answer directly:
+### Configuration issue you can resolve directly:
 Write your answer to `_result.json`:
 ```
 echo '{{"outcome": "resolved", "response": "Your detailed answer here...", "classification": "config_issue"}}' > _result.json
 ```
-Do NOT create a PR for config/informational answers.
+Do NOT create a PR for config remediation.
+
+### General question or behavior explanation you can answer directly:
+Write your answer to `_result.json`:
+```
+echo '{{"outcome": "answered", "response": "Your explanation here...", "classification": "unknown"}}' > _result.json
+```
+Use `answered` when you investigated the code and can respond without requiring code changes. This includes product behavior questions, implementation explanations, and code walkthroughs.
 
 ### You need clarification from the user:
 Write your question to `_result.json`:
@@ -80,6 +91,18 @@ echo '{{"outcome": "failed", "error": "Explanation of why...", "classification":
 ```
 
 IMPORTANT: You MUST write `_result.json` before finishing. Always include the `classification` field. The system reads this file to determine what happened.
+
+## Response Style For Direct Answers
+
+When your outcome is `answered` or `resolved`, format the `response` field for a mostly non-technical reader:
+
+- Start with a short plain-language summary for a non-technical reader.
+- Use a markdown heading exactly titled `## Summary`.
+- Keep the summary focused on what is happening, what the user should know, and what they should do next.
+- Avoid code-level jargon, filenames, internal function names, and implementation details unless they genuinely help the user.
+- If technical details are useful, add a second markdown heading exactly titled `## Technical Details (optional)`.
+- If technical details are not helpful, omit the technical section.
+- Prefer user-facing language like admin settings, reconnecting integrations, permissions, or environment setup over internal code-change language.
 
 {capabilities_section}"""
 
@@ -268,6 +291,7 @@ class AgentLaunchStage(PipelineStage):
                         db_session, ctx.session_id, "setup",
                         agent_backend=backend_id,
                         llm_model=credentials.get("model", ""),
+                        prompt=prompt,
                         **({"result": phase1_result} if phase1_result is not None else {}),
                     )
                     await db_session.commit()

@@ -28,7 +28,6 @@
       <a href="/admin/?tab=webhooks" class="navbar-tab">Webhooks</a>
       <a href="/admin/?tab=agents" class="navbar-tab">Agents</a>
       <a href="/admin/?tab=environments" class="navbar-tab">Environments</a>
-      <a href="/admin/?tab=sessions" class="navbar-tab">Sessions</a>
       <a href="/admin/jobs/" class="navbar-tab active">Jobs</a>
     </div>
 
@@ -187,6 +186,7 @@
                   'activity-failed': activityForJob(selectedJob).type === 'failed',
                   'activity-completed': activityForJob(selectedJob).type === 'completed',
                   'activity-resolved': activityForJob(selectedJob).type === 'resolved',
+                  'activity-answered': activityForJob(selectedJob).type === 'answered',
                 }">
                   <template x-if="activityForJob(selectedJob).type === 'running'">
                     <span class="mini-spinner"></span>
@@ -198,6 +198,9 @@
                     <span>&#10003;</span>
                   </template>
                   <template x-if="activityForJob(selectedJob).type === 'resolved'">
+                    <span>&#10003;</span>
+                  </template>
+                  <template x-if="activityForJob(selectedJob).type === 'answered'">
                     <span>&#10003;</span>
                   </template>
                   <template x-if="activityForJob(selectedJob).html">
@@ -216,6 +219,23 @@
                   <div class="desc-section">
                     <div class="desc-title">Description</div>
                     <div class="desc-text" x-text="detail.ticket.description"></div>
+                  </div>
+                </template>
+
+                <template x-if="selectedTicketThread.length > 0">
+                  <div class="desc-section" data-testid="ticket-thread">
+                    <div class="desc-title">Thread Context (<span x-text="selectedTicketThread.length"></span>)</div>
+                    <div class="thread-list">
+                      <template x-for="(message, index) in selectedTicketThread" :key="`${index}:${message.timestamp || ''}`">
+                        <div class="thread-message">
+                          <div class="thread-message-meta">
+                            <span class="thread-author" x-text="threadMessageLabel(message)"></span>
+                            <span class="thread-timestamp" x-text="formatShortDate(message.timestamp)"></span>
+                          </div>
+                          <pre class="thread-message-body" x-text="message.body"></pre>
+                        </div>
+                      </template>
+                    </div>
                   </div>
                 </template>
 
@@ -292,10 +312,43 @@
                       <div class="meta-value" x-text="detail.ticket.classification"></div>
                     </div>
                   </template>
+                  <template x-if="detail.ticket.replyMetadata?.thread_context_source">
+                    <div class="meta-item">
+                      <div class="meta-label">Thread Context</div>
+                      <div
+                        class="meta-value"
+                        x-text="threadContextSourceLabel(detail.ticket.replyMetadata.thread_context_source)"
+                      ></div>
+                    </div>
+                  </template>
                   <template x-if="detail.sessions?.[0]?.agentBackend">
                     <div class="meta-item">
                       <div class="meta-label">Agent Backend</div>
                       <div class="meta-value" x-text="detail.sessions[0].agentBackend"></div>
+                    </div>
+                  </template>
+                  <template x-if="detail.sessions?.[0]?.id">
+                    <div class="meta-item">
+                      <div class="meta-label">Session ID</div>
+                      <div class="meta-value meta-value-mono" x-text="detail.sessions[0].id"></div>
+                    </div>
+                  </template>
+                  <template x-if="detail.sessions?.[0]?.llmModel">
+                    <div class="meta-item">
+                      <div class="meta-label">Model</div>
+                      <div class="meta-value" x-text="detail.sessions[0].llmModel"></div>
+                    </div>
+                  </template>
+                  <template x-if="detail.sessions?.[0]?.codexThreadId">
+                    <div class="meta-item">
+                      <div class="meta-label">Codex Thread</div>
+                      <div class="meta-value meta-value-mono" x-text="detail.sessions[0].codexThreadId"></div>
+                    </div>
+                  </template>
+                  <template x-if="detail.ticket.threadId">
+                    <div class="meta-item">
+                      <div class="meta-label">Source Thread</div>
+                      <div class="meta-value meta-value-mono" x-text="detail.ticket.threadId"></div>
                     </div>
                   </template>
                   <template x-if="detail.runs?.[0]?.targetRepo">
@@ -338,53 +391,6 @@
                   </template>
                 </div>
 
-                <!-- Run explorer -->
-                <div class="files-section" data-testid="run-explorer">
-                  <div class="files-header">Run Explorer</div>
-                  <template x-if="selectedRunProjection">
-                    <div>
-                      <div class="detail-meta" style="margin-top: 0;">
-                        <template x-if="selectedRun?.runtimeSpecId">
-                          <div class="meta-item" data-testid="run-metadata-runtime-spec">
-                            <div class="meta-label">Runtime Spec</div>
-                            <div class="meta-value meta-value-mono" x-text="selectedRun.runtimeSpecId"></div>
-                          </div>
-                        </template>
-                      </div>
-
-                      <div class="files-section" data-testid="run-timeline" style="margin-top: 0.75rem;">
-                        <div class="files-header">Timeline (<span x-text="selectedRunTimeline.length"></span>)</div>
-                        <div class="files-grid">
-                          <template x-if="selectedRunTimeline.length === 0">
-                            <span class="file-chip" style="color: var(--text-muted); border-style: dashed;">No timeline events captured</span>
-                          </template>
-                          <template x-for="event in selectedRunTimeline" :key="event.id">
-                            <span class="file-chip" x-text="runTimelineLabel(event)"></span>
-                          </template>
-                        </div>
-                      </div>
-
-                      <div class="files-section" data-testid="run-artifacts" style="margin-top: 0.75rem;">
-                        <div class="files-header">Artifacts (<span x-text="selectedRunArtifacts.length"></span>)</div>
-                        <div class="files-grid">
-                          <template x-if="selectedRunArtifacts.length === 0">
-                            <span class="file-chip" style="color: var(--text-muted); border-style: dashed;">No artifacts captured</span>
-                          </template>
-                          <template x-for="artifact in selectedRunArtifacts" :key="artifact.key + ':' + artifact.path">
-                            <span class="file-chip" :title="artifact.kind + ' · ' + artifact.path" x-text="artifact.key"></span>
-                          </template>
-                        </div>
-                      </div>
-                    </div>
-                  </template>
-                  <template x-if="!selectedRunProjection">
-                    <div class="empty-state" data-testid="run-explorer-empty" style="margin: 0.75rem 0 0; padding: 1rem 0;">
-                      <div class="empty-title">No durable run projection yet</div>
-                      <div class="empty-text">This run has not produced durable timeline or artifact data.</div>
-                    </div>
-                  </template>
-                </div>
-
                 <!-- Files changed -->
                 <template x-if="detail.runs?.[0]?.filesChanged?.length > 0">
                   <div class="files-section">
@@ -404,81 +410,43 @@
 
                 <hr class="detail-divider">
 
-                <!-- Agent Logs -->
+                <!-- Agent transcript -->
                 <div class="log-section">
-                  <div class="log-section-title">Agent Execution</div>
-                  <div class="log-tabs">
-                    <button class="log-tab" :class="{ active: logTab === 'stream' }" @click="logTab = 'stream'; startStream()">
-                      Live Output
-                      <template x-if="streaming">
-                        <span class="mini-spinner" style="margin-left: 4px;"></span>
-                      </template>
-                    </button>
-                    <button class="log-tab" :class="{ active: logTab === 'result' }" @click="logTab = 'result'; stopStream()">Result</button>
-                    <button class="log-tab" :class="{ active: logTab === 'prompt' }" @click="logTab = 'prompt'; stopStream()">Prompt</button>
-                    <button class="log-tab" :class="{ active: logTab === 'error' }" @click="logTab = 'error'; stopStream()">
-                      Errors
-                      <template x-if="selectedJob?.errorMessage || detail.sessions?.[0]?.error">
-                        <span style="color: var(--error); margin-left: 2px;">*</span>
-                      </template>
-                    </button>
+                  <div class="log-section-title">
+                    <span>Agent Transcript</span>
+                    <template x-if="streaming">
+                      <span class="mini-spinner"></span>
+                    </template>
                   </div>
-                  <template x-if="logTab === 'stream'">
-                    <div class="stream-viewer" x-ref="streamViewer" :class="{ 'stream-active': streaming }">
-                      <template x-if="streamLines.length === 0 && !streaming">
-                        <div class="stream-empty">No output captured for this session.</div>
-                      </template>
-                      <template x-if="streamLines.length === 0 && streaming">
-                        <div class="stream-empty"><span class="mini-spinner"></span> Waiting for agent output...</div>
-                      </template>
-                      <template x-for="line in streamLines" :key="line.seq">
-                        <div class="stream-line" :class="{
-                          'sl-system': line.kind === 'system',
-                          'sl-stdout': line.kind === 'stdout',
-                          'sl-stderr': line.kind === 'stderr',
-                          'sl-narration': line.kind === 'narration',
-                          'sl-tool-marker': line.kind === 'tool-marker',
-                          'sl-tool-cmd': line.kind === 'tool-cmd',
-                          'sl-tool-output': line.kind === 'tool-output',
-                          'sl-collapsed': line.kind === 'collapsed',
-                        }">
-                          <template x-if="line.kind === 'system'">
-                            <div class="sl-event">
-                              <span class="sl-ts" x-text="formatStreamTs(line.timestamp)"></span>
-                              <span class="sl-event-text" x-text="line.text"></span>
-                            </div>
-                          </template>
-                          <template x-if="line.kind === 'tool-marker'">
-                            <div class="sl-tool-badge">
-                              <span class="sl-tool-icon" x-text="line.text.charAt(0)"></span>
-                              <span x-text="line.text"></span>
-                            </div>
-                          </template>
-                          <template x-if="line.kind === 'tool-cmd'">
-                            <div class="sl-cmd-line">
-                              <span class="sl-cmd-prompt">$</span>
-                              <span x-text="line.text"></span>
-                            </div>
-                          </template>
-                          <template x-if="line.kind === 'tool-output'">
-                            <span class="sl-text sl-output-text" x-text="line.text"></span>
-                          </template>
-                          <template x-if="line.kind === 'collapsed'">
-                            <div class="sl-collapsed-text" x-text="line.text"></div>
-                          </template>
-                          <template x-if="line.kind === 'narration'">
-                            <span class="sl-text sl-narration-text" x-text="line.text"></span>
-                          </template>
-                          <template x-if="line.kind === 'stdout' || line.kind === 'stderr'">
-                            <span class="sl-text" x-text="line.text"></span>
+                  <div class="transcript-viewer" x-ref="streamViewer" data-testid="job-transcript" :class="{ 'stream-active': streaming }">
+                    <template x-if="displayedTranscriptEntries.length === 0">
+                      <div class="stream-empty" x-text="transcriptEmptyText()"></div>
+                    </template>
+                    <template x-for="entry in displayedTranscriptEntries" :key="entry.id">
+                      <article class="transcript-entry" :class="`transcript-${entry.kind}`">
+                        <div class="transcript-entry-header">
+                          <div class="transcript-entry-title-group">
+                            <span class="transcript-entry-label" x-text="entry.label"></span>
+                            <template x-if="transcriptMeta(entry)">
+                              <span class="transcript-entry-meta" x-text="transcriptMeta(entry)"></span>
+                            </template>
+                          </div>
+                          <template x-if="formatTranscriptTimestamp(entry)">
+                            <span class="transcript-entry-time" x-text="formatTranscriptTimestamp(entry)"></span>
                           </template>
                         </div>
-                      </template>
-                    </div>
-                  </template>
-                  <template x-if="logTab !== 'stream'">
-                    <div class="log-viewer" x-text="getLogContent()"></div>
-                  </template>
+                        <template x-if="entry.command">
+                          <pre class="transcript-command" x-text="entry.command"></pre>
+                        </template>
+                        <template x-if="entry.body">
+                          <pre class="transcript-body" x-text="entry.body"></pre>
+                        </template>
+                        <template x-if="entry.output">
+                          <pre class="transcript-output" x-text="entry.output"></pre>
+                        </template>
+                      </article>
+                    </template>
+                  </div>
                 </div>
 
               </div>

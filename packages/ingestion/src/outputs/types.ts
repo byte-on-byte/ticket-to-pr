@@ -56,6 +56,17 @@ export interface OutputPayload {
   sessionId?: string;
 }
 
+export interface OutputDeliveryFailure {
+  channelId: string;
+  error: string;
+}
+
+export interface OutputDispatchResult {
+  attemptedChannels: string[];
+  successfulChannels: string[];
+  failures: OutputDeliveryFailure[];
+}
+
 export interface OutputChannel {
   readonly channelId: string;
   canHandle(payload: OutputPayload): boolean;

@@ -24,7 +24,15 @@ async function main() {
   const { loadConfig } = await import("../config.js");
   const { getDb, closeDb } = await import("../db/connection.js");
   const { IntegrationRegistry } = await import("../integrations/registry.js");
-  const { CredentialResolver } = await import("../services/credential-resolver.js");
+  const {
+    CredentialResolver,
+    isCredentialStoreUnavailableError,
+    isStoredCredentialsError,
+  } = await import("../services/credential-resolver.js");
+  const {
+    resolveConfiguredTenantId,
+    resolveOperationalTenantId,
+  } = await import("../services/tenant-context.js");
   const { GitHubProvider } = await import("../integrations/github/provider.js");
   const { ZendeskProvider } = await import("../integrations/zendesk/provider.js");
   const { GChatProvider } = await import("../integrations/gchat/provider.js");
@@ -183,7 +191,9 @@ async function main() {
   async function runStatus(): Promise<void> {
     banner();
 
-    const tenantId = process.env.ZENDESK_TENANT_ID ?? process.env.GCHAT_TENANT_ID ?? process.env.SLACK_TENANT_ID ?? "default";
+    const tenantId = await resolveOperationalTenantId(db, {
+      configuredTenantId: resolveConfiguredTenantId(config),
+    });
     const statuses = await registry.getAllStatuses(tenantId, credentialResolver);
 
     const items: IntegrationSummaryItem[] = statuses.map((s) => ({
@@ -200,7 +210,9 @@ async function main() {
     banner();
     heading("Health Checks");
 
-    const tenantId = process.env.ZENDESK_TENANT_ID ?? process.env.GCHAT_TENANT_ID ?? process.env.SLACK_TENANT_ID ?? "default";
+    const tenantId = await resolveOperationalTenantId(db, {
+      configuredTenantId: resolveConfiguredTenantId(config),
+    });
     const integrationIds: CliIntegrationId[] = ["github", "zendesk", "gchat", "slack", "codex", "claude_code", "opencode"];
     const items: IntegrationSummaryItem[] = [];
 
@@ -208,7 +220,22 @@ async function main() {
       const provider = registry.get(id);
       if (!provider) continue;
 
-      const hasCreds = await credentialResolver.hasCredentials(id, tenantId);
+      let hasCreds = false;
+      try {
+        hasCreds = await credentialResolver.hasCredentials(id, tenantId);
+      } catch (err) {
+        if (isStoredCredentialsError(err) || isCredentialStoreUnavailableError(err)) {
+          items.push({
+            id,
+            name: provider.manifest.name,
+            status: "error",
+            detail: err.message,
+          });
+          continue;
+        }
+        throw err;
+      }
+
       if (!hasCreds) {
         items.push({
           id,

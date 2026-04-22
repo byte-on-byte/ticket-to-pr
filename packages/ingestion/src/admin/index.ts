@@ -18,6 +18,7 @@ export async function registerAdminPlugin(
   integrationRegistry: IntegrationRegistry,
   credentialResolver: CredentialResolver,
   db: NodePgDatabase<any>,
+  repoSyncQueue?: { add: (...args: any[]) => Promise<any> },
 ): Promise<void> {
   // API key authentication hook for /api/admin/* routes
   app.addHook("onRequest", async (request, reply) => {
@@ -49,7 +50,7 @@ export async function registerAdminPlugin(
   });
 
   // Register API routes
-  registerAdminRoutes(app, config, integrationRegistry, credentialResolver, db);
+  registerAdminRoutes(app, config, integrationRegistry, credentialResolver, db, repoSyncQueue);
 
   // Serve static admin UI
   // Works in both dev (src/admin/ui) and prod (dist/admin/ui — copied by build script)

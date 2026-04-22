@@ -98,6 +98,7 @@ export function mapGChatToNormalized(
 
   const message = getMessage(event);
   if (!message) return null;
+  if (message.sender?.type === "BOT") return null;
 
   // Prefer argumentText (bot mention stripped) over full text
   const text = message.argumentText?.trim() || message.text || "";

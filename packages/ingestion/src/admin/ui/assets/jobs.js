@@ -22,6 +22,9 @@ document.addEventListener("alpine:init", () => {
     streamTicketId: null,
     streamSeenSeqs: null,
     stageProgress: {},
+    artifactViewer: null,
+    artifactLoading: false,
+    artifactError: null,
 
     // Prompt-echo filtering state (reset per stream)
     _inPromptEcho: false,
@@ -76,6 +79,8 @@ document.addEventListener("alpine:init", () => {
         this.stopStream();
         this.streamLines = [];
         this.stageProgress = {};
+        this.artifactViewer = null;
+        this.artifactError = null;
         this._cancelStageReveal();
         this.logTab = "result";
         return;
@@ -83,6 +88,8 @@ document.addEventListener("alpine:init", () => {
       this.stopStream();
       this.streamLines = [];
       this.stageProgress = {};
+      this.artifactViewer = null;
+      this.artifactError = null;
       this._cancelStageReveal();
       const job = this.jobs.find((j) => j.ticketId === ticketId);
       const isActive = job && ["pending", "running", "setup", "awaiting_input", "processing"].includes(job.status);
@@ -139,46 +146,220 @@ document.addEventListener("alpine:init", () => {
       this.startTicketStream(this.selectedId);
     },
 
-    _resetPromptFilter() {
-      this._inPromptEcho = false;
-      this._promptEchoCount = 0;
-      this._seenAssistant = false;
-      this._inSessionHeader = false;
-      this._inToolBlock = false;
-      this._toolBlockLineCount = 0;
-      this._contentFingerprints = new Set();
+    _resetStreamTranscript() {
+      this.streamLines = [];
+      this.streamSeenSeqs = new Set();
+      this._streamEntryIndex = new Map();
     },
 
-    _classifyChunk(text) {
-      const t = (text || "").trim();
+    _appendTranscriptEntry(entry) {
+      this.streamLines.push(entry);
+      this.streamLines.sort((left, right) => Number(left.sortKey || 0) - Number(right.sortKey || 0));
+      this._reindexTranscriptEntries();
+    },
 
-      // Codex session header lines (model, workdir, etc.) — collapse
-      if (/^OpenAI Codex\s+v[\d.]+/.test(t) || /^Claude Code\s+v[\d.]+/.test(t)) {
-        this._inSessionHeader = true;
-        return "header";
-      }
-      if (this._inSessionHeader) {
-        if (t === "--------") return "header";
-        if (/^(workdir|model|provider|approval|sandbox|reasoning|session id):/.test(t)) return "header";
-        this._inSessionHeader = false;
-      }
+    _reindexTranscriptEntries() {
+      this._streamEntryIndex = new Map(
+        this.streamLines.map((entry, index) => [entry.id, index]),
+      );
+    },
 
-      // Prompt echo detection
-      if (!this._inPromptEcho) {
-        if (t === "user" || t.startsWith("You are fixing a support ticket")) {
-          this._inPromptEcho = true;
-          this._promptEchoCount = 0;
-          return "prompt";
+    _upsertTranscriptEntry(id, entry) {
+      const index = this._streamEntryIndex.get(id);
+      if (index === undefined) {
+        this._appendTranscriptEntry(entry);
+        return;
+      }
+      const current = this.streamLines[index];
+      this.streamLines.splice(index, 1, { ...current, ...entry });
+      this._reindexTranscriptEntries();
+    },
+
+    _pushSystemTranscript(msg, label, body) {
+      this._appendTranscriptEntry({
+        id: `system:${msg.seq || `${Date.now()}-${Math.random()}`}`,
+        sortKey: msg.seq || Date.now(),
+        kind: "system",
+        label,
+        body,
+        timestamp: msg.timestamp || null,
+      });
+    },
+
+    _normalizeChunkLines(rawText) {
+      if (!rawText) return [];
+      return rawText
+        .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")
+        .replace(/\r\n?/g, "\n")
+        .split("\n")
+        .map((line) => line.replace(/\s+$/, ""))
+        .filter((line) => line.trim().length > 0);
+    },
+
+    _stringifyTranscriptValue(value) {
+      if (typeof value === "string" && value.trim().length > 0) {
+        return value.trim();
+      }
+      if (typeof value === "number" || typeof value === "boolean") {
+        return String(value);
+      }
+      if (value && typeof value === "object") {
+        return JSON.stringify(value, null, 2);
+      }
+      return "";
+    },
+
+    _formatMcpBody(result, error) {
+      if (result && typeof result === "object") {
+        if (result.structured_content && typeof result.structured_content === "object") {
+          for (const value of Object.values(result.structured_content)) {
+            const text = this._stringifyTranscriptValue(value);
+            if (text) return text;
+          }
         }
-        return "show";
+        if (Array.isArray(result.content)) {
+          const parts = result.content
+            .map((part) => {
+              if (!part || typeof part !== "object") return "";
+              return this._stringifyTranscriptValue(part.text ?? part);
+            })
+            .filter(Boolean);
+          if (parts.length > 0) {
+            return parts.join("\n");
+          }
+        }
       }
-      this._promptEchoCount++;
-      if (t === "assistant") {
-        this._inPromptEcho = false;
-        this._seenAssistant = true;
-        return "prompt_end";
+      return this._stringifyTranscriptValue(error || result);
+    },
+
+    _ingestCodexEvent(msg) {
+      const eventName = msg.eventName || msg.name || "unknown";
+      const payload = msg.eventPayload || msg.payload || {};
+      const item = payload && typeof payload.item === "object" ? payload.item : null;
+      const sortKey = msg.seq || Date.now();
+
+      if (eventName === "codex.command.started" && payload.command) {
+        this._appendTranscriptEntry({
+          id: `launch:${sortKey}`,
+          sortKey,
+          kind: "system",
+          label: "Launch",
+          body: String(payload.command),
+          timestamp: msg.timestamp || null,
+        });
+        return;
       }
-      return "prompt";
+
+      if (eventName === "thread.started") {
+        this._pushSystemTranscript(msg, "Thread", payload.thread_id ? `Codex thread started (${payload.thread_id})` : "Codex thread started");
+        return;
+      }
+
+      if (eventName === "turn.started" || eventName === "turn.completed") {
+        this._pushSystemTranscript(msg, "Turn", eventName === "turn.started" ? "Turn started" : "Turn completed");
+        return;
+      }
+
+      if (eventName === "result.file.detected" || eventName === "codex.process.terminated_after_result" || eventName === "codex.exit") {
+        let body = eventName;
+        if (eventName === "result.file.detected") {
+          body = payload.path ? `Result file detected at ${payload.path}` : "Result file detected";
+        } else if (eventName === "codex.process.terminated_after_result") {
+          body = `Codex process terminated after result was written (${payload.signal || "TERM"})`;
+        } else if (eventName === "codex.exit") {
+          body = `Codex exited with code ${payload.exit_code ?? "unknown"}`;
+        }
+        this._pushSystemTranscript(msg, "Runtime", body);
+        return;
+      }
+
+      if (eventName === "stderr.line" || eventName === "stdout.line") {
+        const text = this._stringifyTranscriptValue(payload.text);
+        if (!text) return;
+        this._appendTranscriptEntry({
+          id: `${eventName}:${sortKey}`,
+          sortKey,
+          kind: eventName === "stderr.line" ? "stderr" : "raw",
+          label: eventName === "stderr.line" ? "stderr" : "stdout",
+          body: text,
+          timestamp: msg.timestamp || null,
+        });
+        return;
+      }
+
+      if (!item || (eventName !== "item.started" && eventName !== "item.completed")) {
+        return;
+      }
+
+      const itemId = item.id || `item-${sortKey}`;
+      if (item.type === "agent_message" && eventName === "item.completed" && item.text) {
+        this._appendTranscriptEntry({
+          id: `assistant:${itemId}`,
+          sortKey,
+          kind: "assistant",
+          label: "Codex",
+          body: String(item.text),
+          timestamp: msg.timestamp || null,
+        });
+        return;
+      }
+
+      if (item.type === "command_execution" && item.command) {
+        this._upsertTranscriptEntry(`command:${itemId}`, {
+          id: `command:${itemId}`,
+          sortKey,
+          kind: "command",
+          label: "Bash",
+          command: String(item.command),
+          body: null,
+          output: item.aggregated_output || null,
+          status: item.status || null,
+          exitCode: typeof item.exit_code === "number" ? item.exit_code : null,
+          timestamp: msg.timestamp || null,
+        });
+        return;
+      }
+
+      if (item.type === "mcp_tool_call") {
+        this._upsertTranscriptEntry(`mcp:${itemId}`, {
+          id: `mcp:${itemId}`,
+          sortKey,
+          kind: "mcp",
+          label: "MCP",
+          toolName: [item.server, item.tool].filter(Boolean).join("."),
+          body: this._formatMcpBody(item.result, item.error),
+          status: item.status || null,
+          timestamp: msg.timestamp || null,
+        });
+        return;
+      }
+
+      const fallbackBody = this._stringifyTranscriptValue(item.path || item.url || item.text || item.error);
+      this._upsertTranscriptEntry(`tool:${itemId}`, {
+        id: `tool:${itemId}`,
+        sortKey,
+        kind: "tool",
+        label: String(item.type || "tool").replaceAll("_", " "),
+        body: fallbackBody || null,
+        output: item.aggregated_output || null,
+        status: item.status || null,
+        exitCode: typeof item.exit_code === "number" ? item.exit_code : null,
+        timestamp: msg.timestamp || null,
+      });
+    },
+
+    _ingestLegacyChunk(msg) {
+      const lines = this._normalizeChunkLines(msg.text || "");
+      for (const line of lines) {
+        this._appendTranscriptEntry({
+          id: `chunk:${msg.seq}:${this.streamLines.length}`,
+          sortKey: msg.seq || Date.now(),
+          kind: msg.stream === "stderr" ? "stderr" : "raw",
+          label: msg.stream === "stderr" ? "stderr" : "stdout",
+          body: line.trim(),
+          timestamp: msg.timestamp || null,
+        });
+      }
     },
 
     startTicketStream(ticketId) {
@@ -186,11 +367,9 @@ document.addEventListener("alpine:init", () => {
       if (this.streamSource && this.streamTicketId === ticketId) return;
 
       this.stopStream();
-      this.streamLines = [];
-      this.streamSeenSeqs = new Set();
+      this._resetStreamTranscript();
       this.streamTicketId = ticketId;
       this.streaming = true;
-      this._resetPromptFilter();
       this._cancelStageReveal();
 
       // Buffer for history replay — stage events get staggered reveal
@@ -200,131 +379,17 @@ document.addEventListener("alpine:init", () => {
       const es = new EventSource(`/api/admin/tickets/${ticketId}/stream`);
       this.streamSource = es;
 
-      const pushSystem = (msg, text) => {
-        this.streamLines.push({
-          seq: msg.seq || `sys-${Date.now()}-${Math.random()}`,
-          kind: "system",
-          text,
-          timestamp: msg.timestamp || Date.now() / 1000,
-        });
-      };
-
       const processMsg = (msg) => {
-        if (msg.type === "chunk") {
-          const text = (msg.text || "").replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
-          const cls = this._classifyChunk(text);
-          if (cls === "header") return;
-          if (cls === "prompt") return;
-          if (cls === "prompt_end") {
-            if (this._promptEchoCount > 0) {
-              pushSystem(msg, `Prompt sent to agent (${this._promptEchoCount} lines — see Prompt tab)`);
-            }
-            return;
-          }
-
-          const trimmed = text.trim();
-          if (!trimmed) return;
-
-          // Detect tool markers: [Bash], [Read], [Write], [Edit], etc.
-          const toolMatch = trimmed.match(/^\[(Bash|Read|Write|Edit|Glob|Grep|WebFetch|Task|NotebookEdit|Agent)\]$/);
-          if (toolMatch) {
-            this._inToolBlock = true;
-            this._toolBlockLineCount = 0;
-            this.streamLines.push({
-              seq: msg.seq,
-              kind: "tool-marker",
-              text: toolMatch[1],
-              timestamp: msg.timestamp,
-            });
-            return;
-          }
-
-          // Detect tool command lines (emitted by parser as "  $ command")
-          if (this._inToolBlock && trimmed.startsWith("$ ")) {
-            this.streamLines.push({
-              seq: msg.seq,
-              kind: "tool-cmd",
-              text: trimmed.substring(2),
-              timestamp: msg.timestamp,
-            });
-            return;
-          }
-
-          // Tool output: indented lines after a tool marker
-          if (this._inToolBlock && text.startsWith("  ")) {
-            this._toolBlockLineCount++;
-            // "(same output as before)" from parser dedup
-            if (trimmed === "(same output as before)") {
-              this.streamLines.push({
-                seq: msg.seq,
-                kind: "collapsed",
-                text: "same output as before",
-                timestamp: msg.timestamp,
-              });
-              return;
-            }
-            // Collapse tool output after 10 lines
-            if (this._toolBlockLineCount > 10) {
-              if (this._toolBlockLineCount === 11) {
-                this.streamLines.push({
-                  seq: msg.seq,
-                  kind: "collapsed",
-                  text: "output truncated",
-                  timestamp: msg.timestamp,
-                });
-              }
-              return;
-            }
-            this.streamLines.push({
-              seq: msg.seq,
-              kind: "tool-output",
-              text: trimmed,
-              timestamp: msg.timestamp,
-            });
-            return;
-          }
-
-          // Non-indented text ends tool block
-          if (this._inToolBlock) {
-            this._inToolBlock = false;
-            this._toolBlockLineCount = 0;
-          }
-
-          // Content dedup: skip nearly identical chunks
-          if (trimmed.length > 80) {
-            const fp = trimmed.substring(0, 120);
-            if (this._contentFingerprints.has(fp)) return;
-            this._contentFingerprints.add(fp);
-            if (this._contentFingerprints.size > 200) {
-              const first = this._contentFingerprints.values().next().value;
-              this._contentFingerprints.delete(first);
-            }
-          }
-
-          // Stderr
-          if (msg.stream === "stderr") {
-            this.streamLines.push({
-              seq: msg.seq,
-              kind: "stderr",
-              text: trimmed,
-              timestamp: msg.timestamp,
-            });
-            return;
-          }
-
-          // Agent narration (default)
-          this.streamLines.push({
-            seq: msg.seq,
-            kind: "narration",
-            text: trimmed,
-            timestamp: msg.timestamp,
-          });
+        if (msg.type === "codex_event") {
+          this._ingestCodexEvent(msg);
+        } else if (msg.type === "chunk") {
+          this._ingestLegacyChunk(msg);
         } else if (msg.type === "stage_start") {
           this.upsertStageProgress(msg.stage, {
             status: "active",
             startedAt: msg.started_at || null,
           });
-          pushSystem(msg, `Stage started: ${this.stageLabel(msg.stage)}`);
+          this._pushSystemTranscript(msg, "Stage", `Started ${this.stageLabel(msg.stage)}`);
         } else if (msg.type === "stage_complete") {
           this.upsertStageProgress(msg.stage, {
             status: "completed",
@@ -340,28 +405,28 @@ document.addEventListener("alpine:init", () => {
             else if (msg.stage === "agent_launch" && msg.output.backend)
               detail = ` → ${msg.output.backend}`;
           }
-          pushSystem(msg, `Stage completed: ${this.stageLabel(msg.stage)}${dur}${detail}`);
+          this._pushSystemTranscript(msg, "Stage", `Completed ${this.stageLabel(msg.stage)}${dur}${detail}`);
         } else if (msg.type === "stage_failed") {
           this.upsertStageProgress(msg.stage, {
             status: "failed",
             durationMs: msg.duration_ms || null,
             error: msg.error || null,
           });
-          pushSystem(msg, `Stage failed: ${this.stageLabel(msg.stage)} — ${msg.error || "unknown error"}`);
+          this._pushSystemTranscript(msg, "Stage", `Failed ${this.stageLabel(msg.stage)} — ${msg.error || "unknown error"}`);
         } else if (msg.type === "stage_skipped") {
           this.upsertStageProgress(msg.stage, { status: "skipped" });
         } else if (msg.type === "pipeline_start") {
-          pushSystem(msg, "Pipeline started");
+          this._pushSystemTranscript(msg, "Pipeline", "Pipeline started");
         } else if (msg.type === "pipeline_failed") {
-          pushSystem(msg, `Pipeline failed: ${msg.error || "unknown error"}`);
+          this._pushSystemTranscript(msg, "Pipeline", `Pipeline failed: ${msg.error || "unknown error"}`);
         } else if (msg.type === "agent_start") {
-          pushSystem(msg, `Agent started — ${msg.backend || "unknown"} (${msg.phase || "coding"})`);
+          this._pushSystemTranscript(msg, "Agent", `Agent started — ${msg.backend || "unknown"} (${msg.phase || "coding"})`);
         } else if (msg.type === "agent_phase") {
-          pushSystem(msg, `Agent phase: ${msg.phase}`);
+          this._pushSystemTranscript(msg, "Agent", `Agent phase: ${msg.phase}`);
         } else if (msg.type === "agent_enqueued") {
-          pushSystem(msg, "Agent execution enqueued");
+          this._pushSystemTranscript(msg, "Agent", "Agent execution enqueued");
         } else if (msg.type === "agent_complete") {
-          pushSystem(msg, `Agent finished — outcome: ${msg.outcome || "unknown"}`);
+          this._pushSystemTranscript(msg, "Agent", `Agent finished — outcome: ${msg.outcome || "unknown"}`);
         }
       };
 
@@ -521,6 +586,154 @@ document.addEventListener("alpine:init", () => {
       return this.selectedRunProjection?.artifacts || [];
     },
 
+    get selectedRunCommands() {
+      return this.selectedRunProjection?.commands || [];
+    },
+
+    get selectedRunTranscript() {
+      return Array.isArray(this.selectedRunProjection?.transcript)
+        ? this.selectedRunProjection.transcript
+        : [];
+    },
+
+    get selectedSession() {
+      return this.detail?.sessions?.[0] || null;
+    },
+
+    get selectedTicketThread() {
+      return Array.isArray(this.detail?.ticket?.thread) ? this.detail.ticket.thread : [];
+    },
+
+    get displayedTranscriptEntries() {
+      const entries = [];
+      const session = this.selectedSession;
+      const run = this.selectedRun;
+      const baseTranscript = this.streamLines.length > 0 ? this.streamLines : this.selectedRunTranscript;
+
+      if (session?.prompt) {
+        entries.push({
+          id: "prompt",
+          kind: "prompt",
+          label: "Prompt",
+          body: session.prompt,
+        });
+      }
+
+      if (baseTranscript.length === 0) {
+        entries.push({
+          id: "transcript-empty",
+          kind: "system",
+          label: "Transcript",
+          body: this.transcriptEmptyText(),
+        });
+      }
+
+      entries.push(...baseTranscript);
+
+      const resultBody = this.formatSessionResult(session?.result, run);
+      if (resultBody) {
+        entries.push({
+          id: "result",
+          kind: "result",
+          label: "Final result",
+          body: resultBody,
+        });
+      }
+
+      const errorBody = this.formatTranscriptErrors(run, session);
+      if (errorBody) {
+        entries.push({
+          id: "errors",
+          kind: "error",
+          label: "Errors",
+          body: errorBody,
+        });
+      }
+
+      return entries;
+    },
+
+    transcriptEmptyText() {
+      const session = this.selectedSession;
+      if (session?.pendingQuestion || session?.result?.question) {
+        return "No Codex transcript captured yet. The agent is waiting for user input.";
+      }
+      return "No Codex transcript captured yet.";
+    },
+
+    async loadRunArtifact(artifact) {
+      if (!artifact || !this.selectedRun) return;
+
+      this.artifactLoading = true;
+      this.artifactError = null;
+      try {
+        const response = await fetch(
+          `/api/admin/runs/${this.selectedRun.id}/artifacts/${encodeURIComponent(artifact.key)}`,
+        );
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        this.artifactViewer = data;
+      } catch (err) {
+        this.artifactError = `Failed to load artifact: ${err.message}`;
+      } finally {
+        this.artifactLoading = false;
+      }
+    },
+
+    commandStatusLabel(command) {
+      if (!command?.status) return "unknown";
+      return String(command.status).replaceAll("_", " ");
+    },
+
+    commandMeta(command) {
+      if (!command) return "";
+      const parts = [];
+      if (command.source) parts.push(command.source === "launch" ? "launch" : "tool");
+      if (command.sequence || command.sequence === 0) parts.push(`seq ${command.sequence}`);
+      if (command.exitCode || command.exitCode === 0) parts.push(`exit ${command.exitCode}`);
+      return parts.join(" · ");
+    },
+
+    transcriptMeta(entry) {
+      if (!entry) return "";
+      const parts = [];
+      if (entry.status) parts.push(String(entry.status).replaceAll("_", " "));
+      if (entry.exitCode || entry.exitCode === 0) parts.push(`exit ${entry.exitCode}`);
+      if (entry.toolName) parts.push(entry.toolName);
+      return parts.join(" · ");
+    },
+
+    formatTranscriptTimestamp(entry) {
+      if (!entry) return "";
+      if (entry.createdAt) {
+        return this.formatShortDate(entry.createdAt);
+      }
+      if (entry.timestamp) {
+        return this.formatStreamTs(entry.timestamp);
+      }
+      return "";
+    },
+
+    formatSessionResult(result, run) {
+      if (!result && !run) {
+        return "";
+      }
+      const parts = [];
+      if (result?.classification) parts.push(`Classification: ${result.classification}`);
+      if (result?.response) parts.push(result.response);
+      if (result?.question) parts.push(result.question);
+      if (run?.prUrl) parts.push(`PR: ${run.prUrl}`);
+      if (run?.branchName) parts.push(`Branch: ${run.branchName}`);
+      return parts.filter(Boolean).join("\n\n");
+    },
+
+    formatTranscriptErrors(run, session) {
+      const parts = [];
+      if (run?.errorMessage) parts.push(run.errorMessage);
+      if (session?.error) parts.push(session.error);
+      return parts.join("\n\n");
+    },
+
     // ---- Pipeline stages ----
 
     allStages: [
@@ -583,7 +796,9 @@ document.addEventListener("alpine:init", () => {
 
       if (hasRun) {
         const terminalSuccess =
-          job.runStatus === "pr_created" || job.runStatus === "resolved";
+          job.runStatus === "pr_created"
+          || job.runStatus === "resolved"
+          || job.runStatus === "answered";
         const terminalFail = job.runStatus === "failed";
 
         if (this.preStages.includes(stageName)) {
@@ -766,7 +981,7 @@ document.addEventListener("alpine:init", () => {
 
     runTimelineLabel(event) {
       if (!event) return "unknown";
-      return event.label || "unknown";
+      return event.summary || event.label || "unknown";
     },
 
     // ---- Source helpers ----
@@ -802,6 +1017,7 @@ document.addEventListener("alpine:init", () => {
           setup: "Setup",
           pr_created: "PR Created",
           resolved: "Resolved",
+          answered: "Answered",
           failed: "Failed",
           awaiting_input: "Awaiting Input",
           processing: "Processing",
@@ -833,6 +1049,10 @@ document.addEventListener("alpine:init", () => {
         return { type: "resolved", text: "Resolved — no PR needed" };
       }
 
+      if (job.runStatus === "answered") {
+        return { type: "answered", text: "Answered — no PR needed" };
+      }
+
       if (
         job.sessionStatus === "running" ||
         job.sessionStatus === "provisioning" ||
@@ -850,6 +1070,29 @@ document.addEventListener("alpine:init", () => {
       }
 
       return { type: "pending", text: "Queued" };
+    },
+
+    threadMessageLabel(message) {
+      if (!message) return "unknown";
+      if (message.isAgent) {
+        return `${message.author || "agent"} (agent)`;
+      }
+      return message.author || "unknown";
+    },
+
+    threadContextSourceLabel(source) {
+      switch (source) {
+        case "provider_fetch":
+          return "Provider fetch";
+        case "provider_plus_stored":
+          return "Provider fetch + stored snapshot";
+        case "stored_snapshot":
+          return "Stored snapshot fallback";
+        case "message_only":
+          return "Current message only";
+        default:
+          return source || "";
+      }
     },
 
     // ---- Log content ----
@@ -911,10 +1154,40 @@ document.addEventListener("alpine:init", () => {
         const errors = [];
         if (run?.errorMessage) errors.push(`[agent_run] ${run.errorMessage}`);
         if (session?.error) errors.push(`[session] ${session.error}`);
+        if (Array.isArray(session?.result?.deliveryFailures)) {
+          for (const failure of session.result.deliveryFailures) {
+            errors.push(`[delivery:${failure.channelId}] ${failure.error}`);
+          }
+        }
         return errors.join("\n\n") || "(no errors)";
       }
 
       return "";
+    },
+
+    getLogSummary() {
+      if (!this.detail) return [];
+      const session = this.detail.sessions?.[0];
+      const run = this.detail.runs?.[0];
+      const summary = [];
+      const threadContextSource = this.detail?.ticket?.replyMetadata?.thread_context_source;
+
+      if (run?.id) summary.push(`Run ID: ${run.id}`);
+      if (session?.id) summary.push(`Session ID: ${session.id}`);
+      if (session?.agentBackend) summary.push(`Agent: ${session.agentBackend}`);
+      if (session?.status) summary.push(`Session Status: ${session.status}`);
+      if (run?.status) summary.push(`Run Status: ${run.status}`);
+      if (this.selectedRunCommands.length > 0) summary.push(`Commands: ${this.selectedRunCommands.length}`);
+      if (this.selectedRunTimeline.length > 0) summary.push(`Timeline Events: ${this.selectedRunTimeline.length}`);
+      if (this.selectedRunArtifacts.length > 0) summary.push(`Artifacts: ${this.selectedRunArtifacts.length}`);
+      if (this.selectedTicketThread.length > 0) summary.push(`Thread Messages: ${this.selectedTicketThread.length}`);
+      if (threadContextSource) summary.push(`Thread Context Source: ${this.threadContextSourceLabel(threadContextSource)}`);
+      if (session?.prompt) summary.push(`Prompt Size: ${session.prompt.length} chars`);
+      if (Array.isArray(session?.result?.deliveryFailures) && session.result.deliveryFailures.length > 0) {
+        summary.push(`Delivery Failures: ${session.result.deliveryFailures.length}`);
+      }
+
+      return summary;
     },
 
     // ---- Formatting ----
@@ -973,6 +1246,15 @@ document.addEventListener("alpine:init", () => {
     formatDate(date) {
       if (!date) return "-";
       return new Date(date).toLocaleString();
+    },
+
+    formatShortDate(date) {
+      if (!date) return "";
+      return new Date(date).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      });
     },
 
     esc(str) {

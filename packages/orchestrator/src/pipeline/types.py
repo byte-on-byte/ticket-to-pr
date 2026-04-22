@@ -136,7 +136,11 @@ class PipelineContext:
         if self.has_files_changed:
             status = "pr_updated" if self.is_follow_up else "pr_created"
         elif self.config_resolution:
-            status = "resolved"
+            status = (
+                "resolved"
+                if self.classification == TicketClassification.CONFIG_ISSUE
+                else "answered"
+            )
         elif self.error:
             status = "failed"
         else:

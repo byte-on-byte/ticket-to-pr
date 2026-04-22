@@ -10,7 +10,6 @@ let openaiClient: OpenAI | null = null;
 let openaiClientKey: string | null = null;
 
 function getClient(apiKey: string): OpenAI {
-  // Reuse existing client if the key hasn't changed
   if (openaiClient && openaiClientKey === apiKey) {
     return openaiClient;
   }
@@ -19,9 +18,6 @@ function getClient(apiKey: string): OpenAI {
   return openaiClient;
 }
 
-/**
- * Resolve the OpenAI API key — from DB credentials first, then env var fallback.
- */
 async function resolveApiKey(
   config: Config,
   credentialResolver?: CredentialResolver | null,

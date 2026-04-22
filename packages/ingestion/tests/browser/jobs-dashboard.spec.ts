@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 
 import { mockApi } from "../support/mocks.js";
 
-test("shows durable run explorer data on the jobs detail view", async ({ page }) => {
+test("renders a transcript-first observability view on the jobs detail page", async ({ page }) => {
   await mockApi(page, "**/api/admin/jobs?*", {
     jobs: [
       {
@@ -52,29 +52,74 @@ test("shows durable run explorer data on the jobs detail view", async ({ page })
         id: "session-1",
         ticketId: "ticket-1",
         agentBackend: "codex",
+        prompt: "Investigate the flaky build, explain what is happening, and fix it if code changes are needed.",
         pipelineSummary: { stages: [] },
-        result: { response: "Fixed and opened a PR." },
+        result: { response: "Fixed the flaky build and opened a PR." },
       },
     ],
     runProjections: {
       "run-1": {
-        timeline: [
-          { id: 1, label: "thread.started", payload: {} },
-          { id: 2, label: "turn.started", payload: { turn_id: "turn-1" } },
-        ],
-        artifacts: [
-          { key: "runtime-spec", kind: "application/json", path: "/tmp/runtime-spec.json" },
-          { key: "codex-output", kind: "application/x-ndjson", path: "/tmp/codex-output.jsonl" },
+        timeline: [],
+        commands: [],
+        artifacts: [],
+        transcript: [
+          {
+            id: "launch:0",
+            sequence: 0,
+            createdAt: "2026-04-20T10:01:00.000Z",
+            kind: "system",
+            label: "Launch",
+            body: "codex exec \"$prompt\" --cd /workspace --json",
+          },
+          {
+            id: "command:item_1",
+            sequence: 1,
+            createdAt: "2026-04-20T10:01:10.000Z",
+            kind: "command",
+            label: "Bash",
+            command: "git status --short",
+            output: " M src/build.ts",
+            status: "completed",
+            exitCode: 0,
+          },
+          {
+            id: "mcp:item_2",
+            sequence: 2,
+            createdAt: "2026-04-20T10:01:16.000Z",
+            kind: "mcp",
+            label: "MCP",
+            toolName: "openai-docs.search",
+            body: "Docs result",
+            status: "completed",
+          },
+          {
+            id: "assistant:item_3",
+            sequence: 3,
+            createdAt: "2026-04-20T10:01:22.000Z",
+            kind: "assistant",
+            label: "Codex",
+            body: "I found the flaky step and updated the build command.",
+          },
         ],
       },
     },
   });
 
   await page.goto("/admin/jobs/");
+  await expect(page.getByRole("link", { name: "Sessions" })).toHaveCount(0);
   await page.getByText("Fix flaky build").click();
 
-  await expect(page.getByTestId("run-explorer")).toBeVisible();
-  await expect(page.getByTestId("run-metadata-runtime-spec")).toContainText("runtime-spec-1");
-  await expect(page.getByTestId("run-timeline")).toContainText("thread.started");
-  await expect(page.getByTestId("run-artifacts")).toContainText("codex-output");
+  await expect(page.getByTestId("job-transcript")).toBeVisible();
+  await expect(page.getByTestId("job-transcript")).toContainText("Prompt");
+  await expect(page.getByTestId("job-transcript")).toContainText("Investigate the flaky build");
+  await expect(page.getByTestId("job-transcript")).toContainText("codex exec \"$prompt\" --cd /workspace --json");
+  await expect(page.getByTestId("job-transcript")).toContainText("git status --short");
+  await expect(page.getByTestId("job-transcript")).toContainText("Docs result");
+  await expect(page.getByTestId("job-transcript")).toContainText("I found the flaky step and updated the build command.");
+  await expect(page.getByTestId("job-transcript")).toContainText("Final result");
+  await expect(page.getByTestId("job-transcript")).toContainText("Fixed the flaky build and opened a PR.");
+  await expect(page.getByText("Run Explorer")).toHaveCount(0);
+  await expect(page.getByText(/^Timeline \(/)).toHaveCount(0);
+  await expect(page.getByText(/^Commands \(/)).toHaveCount(0);
+  await expect(page.getByText(/^Artifacts \(/)).toHaveCount(0);
 });

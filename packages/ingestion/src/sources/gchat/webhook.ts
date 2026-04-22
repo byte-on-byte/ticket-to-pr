@@ -10,10 +10,62 @@ import { logger } from "../../shared/logger.js";
 import { WebhookVerificationError } from "../../shared/errors.js";
 import { gchatEventSchema, mapGChatToNormalized, isAddedToSpace } from "./mapper.js";
 import { GChatClient, type GChatThreadMessage } from "./client.js";
-import { describeImage } from "./image-describer.js";
+import { describeImage } from "../shared/image-describer.js";
 import { detectFollowUp } from "../../services/follow-up-detector.js";
 import type { TenantResolver } from "../../services/tenant-resolver.js";
 import type { CredentialResolver } from "../../services/credential-resolver.js";
+import { resolveWebhookTenantId } from "../../services/tenant-context.js";
+import {
+  firstMeaningfulThreadMessage,
+  latestHumanReplyBody,
+  sourceCreatedAtOrNow,
+} from "../shared/thread-context.js";
+import {
+  combineThreadContext,
+  loadLatestStoredThreadSnapshot,
+} from "../shared/thread-snapshot.js";
+
+export function extractGChatSourceIdentifier(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== "object") {
+    return undefined;
+  }
+
+  const event = payload as Record<string, any>;
+  return event.chat?.messagePayload?.space?.name
+    ?? event.space?.name
+    ?? event.message?.space?.name;
+}
+
+export async function resolveGChatWebhookTokenForRequest(
+  config: Config,
+  db: NodePgDatabase<any>,
+  credentialResolver: CredentialResolver | null,
+  options: {
+    sourceIdentifier?: string;
+    requestTenantId?: string;
+  },
+): Promise<string | null> {
+  if (config.GCHAT_WEBHOOK_TOKEN) {
+    return config.GCHAT_WEBHOOK_TOKEN;
+  }
+  if (!credentialResolver) {
+    return null;
+  }
+
+  const tenantId = await resolveWebhookTenantId(db, {
+    explicitTenantId: config.GCHAT_TENANT_ID,
+    requestTenantId: options.requestTenantId,
+    sourceType: "gchat",
+    sourceIdentifier: options.sourceIdentifier,
+  });
+
+  if (!tenantId) {
+    return null;
+  }
+
+  const creds = await credentialResolver.resolve("gchat", tenantId);
+  return creds.webhookToken || null;
+}
 
 export class GChatSource implements TicketSource {
   readonly sourceType = "gchat" as const;
@@ -34,28 +86,16 @@ export class GChatSource implements TicketSource {
   /**
    * Resolve the webhook token — from env var first, then from DB credentials.
    */
-  private async resolveWebhookToken(): Promise<string | null> {
-    if (this.config.GCHAT_WEBHOOK_TOKEN) {
-      return this.config.GCHAT_WEBHOOK_TOKEN;
-    }
-    if (!this.credentialResolver) return null;
-
-    // Try to resolve from DB — look up the first active tenant
-    let tenantId = this.config.GCHAT_TENANT_ID;
-    if (!tenantId) {
-      const { tenants: tenantsTable } = await import("../../db/schema.js");
-      const { eq } = await import("drizzle-orm");
-      const [first] = await this.db
-        .select({ tenantId: tenantsTable.tenantId })
-        .from(tenantsTable)
-        .where(eq(tenantsTable.status, "active"))
-        .limit(1);
-      if (!first) return null;
-      tenantId = first.tenantId;
-    }
-
-    const creds = await this.credentialResolver.resolve("gchat", tenantId);
-    return creds.webhookToken || null;
+  private async resolveWebhookToken(
+    sourceIdentifier?: string,
+    requestTenantId?: string,
+  ): Promise<string | null> {
+    return resolveGChatWebhookTokenForRequest(
+      this.config,
+      this.db,
+      this.credentialResolver,
+      { sourceIdentifier, requestTenantId },
+    );
   }
 
   /**
@@ -71,7 +111,8 @@ export class GChatSource implements TicketSource {
           serviceAccountKey: creds.serviceAccountKey ?? creds.serviceAccountKeyPath,
           oauthClientId: creds.oauthClientId,
           oauthClientSecret: creds.oauthClientSecret,
-          oauthRefreshToken: creds.oauthRefreshToken,
+          oauthRefreshToken: creds.oauthRefreshToken ?? creds.googleRefreshToken,
+          oauthAccessToken: creds.googleAccessToken,
         });
       }
     } catch (err) {
@@ -83,12 +124,15 @@ export class GChatSource implements TicketSource {
 
   registerRoutes(app: FastifyInstance): void {
     app.post("/webhooks/gchat", async (request, reply) => {
+      const requestTenantId = (request.query as Record<string, string>)?.tenantId;
+      const sourceIdentifier = extractGChatSourceIdentifier(request.body);
+
       // Verify bearer token
       const authToken =
         (request.query as Record<string, string>)?.token ??
         this.extractBearerToken(request.headers.authorization);
 
-      const expectedToken = await this.resolveWebhookToken();
+      const expectedToken = await this.resolveWebhookToken(sourceIdentifier, requestTenantId);
       if (!expectedToken) {
         logger.error("No GChat webhook token configured (env or DB)");
         throw new WebhookVerificationError("Webhook token not configured");
@@ -110,25 +154,19 @@ export class GChatSource implements TicketSource {
 
       const event = parsed.data;
 
-      // Resolve the effective tenant ID — prefer env var, fall back to first active tenant
-      const effectiveTenantId = this.config.GCHAT_TENANT_ID ?? await this.getDefaultTenantId();
-
       // Extract space identifier for tenant resolution
-      const sourceIdentifier =
-        event.chat?.messagePayload?.space?.name ??
-        event.space?.name ??
-        event.message?.space?.name ??
-        "default";
+      const effectiveSourceIdentifier = sourceIdentifier ?? "default";
 
       // Handle ADDED_TO_SPACE — create source connection and acknowledge
       if (isAddedToSpace(event)) {
-        if (effectiveTenantId) {
-          await this.tenantResolver.resolve("gchat", sourceIdentifier, {
-            explicitTenantId: effectiveTenantId,
-            metadata: { gchat_space: sourceIdentifier },
+        const explicitTenantId = this.config.GCHAT_TENANT_ID ?? requestTenantId;
+        if (explicitTenantId) {
+          await this.tenantResolver.resolve("gchat", effectiveSourceIdentifier, {
+            explicitTenantId,
+            metadata: { gchat_space: effectiveSourceIdentifier },
           });
           logger.info(
-            { tenantId: effectiveTenantId, space: sourceIdentifier },
+            { tenantId: explicitTenantId, space: effectiveSourceIdentifier },
             "GChat source connection created on ADDED_TO_SPACE",
           );
         }
@@ -138,9 +176,9 @@ export class GChatSource implements TicketSource {
       }
 
       // Resolve tenant via TenantResolver
-      const resolved = await this.tenantResolver.resolve("gchat", sourceIdentifier, {
-        explicitTenantId: effectiveTenantId,
-        metadata: { gchat_space: sourceIdentifier },
+      const resolved = await this.tenantResolver.resolve("gchat", effectiveSourceIdentifier, {
+        explicitTenantId: this.config.GCHAT_TENANT_ID ?? requestTenantId,
+        metadata: { gchat_space: effectiveSourceIdentifier },
       });
 
       // Skip processing if the tenant has been deactivated
@@ -159,6 +197,12 @@ export class GChatSource implements TicketSource {
       // Fetch full thread context
       const spaceName = normalized.replyMetadata?.gchat_space as string | undefined;
       const threadName = normalized.replyMetadata?.gchat_thread as string | undefined;
+      const storedThread = await loadLatestStoredThreadSnapshot(this.db, {
+        tenantId: normalized.tenantId,
+        source: normalized.source,
+        threadId: normalized.threadId,
+      });
+      let threadContextSource = storedThread.length > 0 ? "stored_snapshot" : "message_only";
 
       if (spaceName && threadName) {
         try {
@@ -171,17 +215,19 @@ export class GChatSource implements TicketSource {
               "Fetched thread messages",
             );
 
-            // Describe image attachments in each message
-            const enrichedThread = await this.enrichWithImageDescriptions(threadMessages, resolved.tenantId);
-
-            // Replace thread with full context
-            normalized.thread = enrichedThread;
-
-            // Use first message for title/description (the actual problem, not the @mention)
-            const firstMessage = enrichedThread[0];
-            const lines = firstMessage.body.split("\n");
-            normalized.title = lines[0].substring(0, 200);
-            normalized.description = firstMessage.body;
+            // Describe image attachments and preserve non-image media hints
+            const enrichedThread = await this.enrichWithAttachmentContext(
+              threadMessages,
+              resolvedClient,
+              resolved.tenantId,
+            );
+            const combined = combineThreadContext({
+              currentThread: normalized.thread,
+              providerThread: enrichedThread,
+              storedThread,
+            });
+            normalized.thread = combined.thread;
+            threadContextSource = combined.source;
           }
         } catch (err) {
           logger.warn(
@@ -190,6 +236,28 @@ export class GChatSource implements TicketSource {
           );
         }
       }
+
+      if (threadContextSource === "stored_snapshot") {
+        const combined = combineThreadContext({
+          currentThread: normalized.thread,
+          storedThread,
+        });
+        normalized.thread = combined.thread;
+        threadContextSource = combined.source;
+      }
+
+      const firstMessage = firstMeaningfulThreadMessage(normalized.thread);
+      const latestReply = latestHumanReplyBody(normalized.thread, normalized.description);
+
+      if (firstMessage) {
+        const lines = firstMessage.body.split("\n");
+        normalized.title = lines[0].substring(0, 200);
+      }
+      normalized.description = latestReply;
+      normalized.replyMetadata = {
+        ...(normalized.replyMetadata ?? {}),
+        thread_context_source: threadContextSource,
+      };
 
       // Persist (include threadId)
       await this.db.insert(tickets).values({
@@ -200,8 +268,10 @@ export class GChatSource implements TicketSource {
         title: normalized.title,
         description: normalized.description,
         tags: normalized.tags,
+        thread: normalized.thread,
         threadId: normalized.threadId,
         replyMetadata: normalized.replyMetadata,
+        createdAt: sourceCreatedAtOrNow(normalized.createdAt),
       }).onConflictDoNothing();
 
       // Check if this is a reply to an awaiting_input ticket (resume flow)
@@ -213,7 +283,7 @@ export class GChatSource implements TicketSource {
           });
           await resumeQueue.add("resume", {
             sessionId: awaitingSession.sessionId,
-            userAnswer: normalized.description,
+            userAnswer: latestHumanReplyBody(normalized.thread, normalized.description),
             ticketId: awaitingSession.ticketId,
             tenantId: normalized.tenantId,
             agentBackend: awaitingSession.agentBackend,
@@ -264,7 +334,9 @@ export class GChatSource implements TicketSource {
       return [];
     }
 
-    return this.client.fetchThreadMessages(spaceName, threadName);
+    const tenantId = (metadata?.tenantId as string | undefined) ?? this.config.GCHAT_TENANT_ID;
+    const client = tenantId ? await this.ensureClient(tenantId) : this.client;
+    return client.fetchThreadMessages(spaceName, threadName);
   }
 
   private async checkAwaitingInput(
@@ -341,8 +413,9 @@ export class GChatSource implements TicketSource {
     }
   }
 
-  private async enrichWithImageDescriptions(
+  private async enrichWithAttachmentContext(
     messages: GChatThreadMessage[],
+    client: GChatClient,
     tenantId?: string,
   ): Promise<ThreadMessage[]> {
     const enriched: ThreadMessage[] = [];
@@ -352,15 +425,23 @@ export class GChatSource implements TicketSource {
 
       if (msg.attachments?.length) {
         for (const att of msg.attachments) {
+          const label = att.contentName ?? att.name ?? "attachment";
           const isImage = att.contentType?.startsWith("image/");
-          if (!isImage || !att.name) continue;
+          if (!isImage) {
+            body += `\n[Attachment: ${label}${att.contentType ? ` (${att.contentType})` : ""}]`;
+            continue;
+          }
+          if (!att.name || !att.contentType) {
+            body += `\n[Image attachment: ${label}]`;
+            continue;
+          }
 
           try {
             logger.info(
               { contentName: att.contentName, contentType: att.contentType },
               "Describing image attachment",
             );
-            const imageBuffer = await this.client.downloadAttachment(att.name);
+            const imageBuffer = await client.downloadAttachment(att.name);
             const description = await describeImage(
               imageBuffer,
               att.contentType!,
@@ -374,7 +455,7 @@ export class GChatSource implements TicketSource {
               { contentName: att.contentName, error: err },
               "Failed to process image attachment",
             );
-            body += "\n[Image attachment — description unavailable]";
+            body += `\n[Image attachment: ${label} — description unavailable]`;
           }
         }
       }
@@ -389,23 +470,6 @@ export class GChatSource implements TicketSource {
 
     return enriched;
   }
-
-  /** Look up the first active tenant when GCHAT_TENANT_ID env var isn't set. */
-  private async getDefaultTenantId(): Promise<string | undefined> {
-    try {
-      const { tenants: tenantsTable } = await import("../../db/schema.js");
-      const { eq } = await import("drizzle-orm");
-      const [first] = await this.db
-        .select({ tenantId: tenantsTable.tenantId })
-        .from(tenantsTable)
-        .where(eq(tenantsTable.status, "active"))
-        .limit(1);
-      return first?.tenantId;
-    } catch {
-      return undefined;
-    }
-  }
-
   private extractBearerToken(header?: string): string | undefined {
     if (!header?.startsWith("Bearer ")) return undefined;
     return header.slice(7);

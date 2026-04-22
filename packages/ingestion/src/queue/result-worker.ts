@@ -4,8 +4,11 @@ import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Config } from "../config.js";
 import type { OutputRegistry } from "../outputs/registry.js";
 import type { OutputPayload, OutputType } from "../outputs/types.js";
+import type { ThreadMessage } from "../sources/types.js";
+import { mergeThreadMessages } from "../sources/shared/thread-snapshot.js";
 import { tickets, agentRuns, agentSessions } from "../db/schema.js";
 import { logger } from "../shared/logger.js";
+import { buildAgentThreadMessageFromPayload } from "../shared/agent-thread-message.js";
 
 export function createResultWorker(
   config: Config,
@@ -141,7 +144,7 @@ export function createResultWorker(
 
         // Determine the source from the ticket
         const [ticket] = await db
-          .select({ source: tickets.source })
+          .select({ source: tickets.source, thread: tickets.thread })
           .from(tickets)
           .where(eq(tickets.id, data.ticketId))
           .limit(1);
@@ -245,7 +248,57 @@ export function createResultWorker(
           }
         }
 
-        await outputRegistry.dispatch(payload);
+        const dispatchResult = await outputRegistry.dispatch(payload);
+
+        if (dispatchResult.successfulChannels.length > 0 && ticket) {
+          const agentThreadMessage = buildAgentThreadMessageFromPayload(payload, {
+            author: data.agentBackend ?? "Agent",
+            deliveredAt: payloadCompletedAt.toISOString(),
+          });
+
+          if (agentThreadMessage) {
+            try {
+              await db
+                .update(tickets)
+                .set({
+                  thread: mergeThreadMessages(ticket.thread as ThreadMessage[] | null | undefined, [agentThreadMessage]),
+                  updatedAt: new Date(),
+                })
+                .where(eq(tickets.id, data.ticketId));
+            } catch (threadErr) {
+              log.warn({ error: threadErr }, "Failed to persist outbound agent reply into ticket thread snapshot");
+            }
+          }
+        }
+
+        if (data.sessionId) {
+          try {
+            const [existingSession] = await db
+              .select({ result: agentSessions.result })
+              .from(agentSessions)
+              .where(eq(agentSessions.id, data.sessionId))
+              .limit(1);
+            const existingResult =
+              existingSession?.result &&
+              typeof existingSession.result === "object" &&
+              !Array.isArray(existingSession.result)
+                ? existingSession.result
+                : {};
+            await db
+              .update(agentSessions)
+              .set({
+                result: {
+                  ...existingResult,
+                  deliveryAttemptedChannels: dispatchResult.attemptedChannels,
+                  deliverySuccessfulChannels: dispatchResult.successfulChannels,
+                  deliveryFailures: dispatchResult.failures,
+                },
+              })
+              .where(eq(agentSessions.id, data.sessionId));
+          } catch (sessionErr) {
+            log.warn({ error: sessionErr }, "Failed to persist output delivery status on session");
+          }
+        }
 
         // Update agent_run with PR details from output dispatch
         if (agentRunId && (payload.prUrl || payload.prNumber)) {

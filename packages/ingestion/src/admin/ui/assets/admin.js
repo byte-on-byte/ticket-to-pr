@@ -18,7 +18,7 @@ document.addEventListener("alpine:init", () => {
     runtimeCatalog: {
       runtimeFamily: "codex",
       skills: [],
-      plugins: [],
+      mcpServers: [],
     },
     runtimeProfiles: [],
     runtimeProfileForm: {
@@ -26,9 +26,31 @@ document.addEventListener("alpine:init", () => {
       profileKey: "default",
       description: "",
       model: "",
-      skillBundles: "",
-      pluginBundles: "",
+      skillBundles: [],
+      mcpServers: [],
       isDefault: true,
+    },
+    skillCatalogSearch: "",
+    mcpCatalogSearch: "",
+    runtimeMcpRegistryResults: [],
+    runtimeMcpRegistryLoading: false,
+    runtimeSkillForm: {
+      slug: "",
+      displayName: "",
+      description: "",
+      instructions: "",
+    },
+    runtimeMcpForm: {
+      sourceType: "custom",
+      presetSlug: "openaiDeveloperDocs",
+      slug: "",
+      displayName: "",
+      description: "",
+      transport: "http",
+      url: "",
+      command: "",
+      args: "",
+      advancedJson: "",
     },
 
     setTab(tab) {
@@ -55,6 +77,72 @@ document.addEventListener("alpine:init", () => {
       return !!this.featureFlags.codexOnlyOnboardingV1;
     },
 
+    get defaultRuntimeProfile() {
+      return this.runtimeProfiles.find((profile) => profile.isDefault) || null;
+    },
+
+    get installedRuntimeSkills() {
+      return this.runtimeCatalog.skills.filter(
+        (entry) => !entry.installState || entry.installState === "installed",
+      );
+    },
+
+    get installedRuntimeMcpServers() {
+      return this.runtimeCatalog.mcpServers.filter(
+        (entry) => !entry.installState || entry.installState === "installed",
+      );
+    },
+
+    get availableOpenAiSkills() {
+      return this.runtimeCatalog.skills.filter(
+        (entry) => entry.source === "openai_curated" && entry.installState === "available",
+      );
+    },
+
+    get filteredOpenAiSkills() {
+      const query = (this.skillCatalogSearch || "").trim().toLowerCase();
+      if (!query) {
+        return this.availableOpenAiSkills;
+      }
+      return this.availableOpenAiSkills.filter((entry) => {
+        const haystack = [
+          entry.slug,
+          entry.name,
+          entry.description || "",
+        ].join(" ").toLowerCase();
+        return haystack.includes(query);
+      });
+    },
+
+    async searchRuntimeCapabilities() {
+      const query = (this.mcpCatalogSearch || "").trim();
+      if (query.length < 2) {
+        this.runtimeMcpRegistryResults = [];
+        this.runtimeMcpRegistryLoading = false;
+        return;
+      }
+
+      const searchId = (this._runtimeCapabilitySearchId || 0) + 1;
+      this._runtimeCapabilitySearchId = searchId;
+      this.runtimeMcpRegistryLoading = true;
+
+      try {
+        const response = await fetch(`/api/admin/runtime/mcp/search?query=${encodeURIComponent(query)}`);
+        const data = response.ok ? await response.json() : [];
+        if (this._runtimeCapabilitySearchId === searchId) {
+          this.runtimeMcpRegistryResults = Array.isArray(data) ? data : [];
+        }
+      } catch {
+        if (this._runtimeCapabilitySearchId === searchId) {
+          this.runtimeMcpRegistryResults = [];
+        }
+      } finally {
+        if (this._runtimeCapabilitySearchId === searchId) {
+          this.runtimeMcpRegistryLoading = false;
+        }
+      }
+    },
+
     get webhookIntegrations() {
       return this.integrations.filter(
         (i) => (i.manifest.category === "source" || !i.manifest.category) && i.id !== "github"
@@ -73,7 +161,11 @@ document.addEventListener("alpine:init", () => {
       // Check URL params for tab navigation (e.g. from Jobs page links)
       const params = new URLSearchParams(window.location.search);
       const tabParam = params.get("tab");
-      if (tabParam && ["github", "webhooks", "agents", "environments", "sessions"].includes(tabParam)) {
+      if (tabParam === "sessions") {
+        window.location.replace("/admin/jobs/");
+        return;
+      }
+      if (tabParam && ["github", "webhooks", "agents", "environments"].includes(tabParam)) {
         this.activeTab = tabParam;
       }
 
@@ -220,8 +312,8 @@ document.addEventListener("alpine:init", () => {
           profileKey: "default",
           description: "",
           model: "",
-          skillBundles: "",
-          pluginBundles: "",
+          skillBundles: [],
+          mcpServers: [],
           isDefault: true,
         };
         return;
@@ -232,10 +324,212 @@ document.addEventListener("alpine:init", () => {
         profileKey: profile.profileKey || "",
         description: profile.description || "",
         model: profile.content?.model || "",
-        skillBundles: (profile.content?.skillBundles || []).join(", "),
-        pluginBundles: (profile.content?.pluginBundles || []).join(", "),
+        skillBundles: [...(profile.content?.skillBundles || [])],
+        mcpServers: [...(profile.content?.mcpServers || [])],
         isDefault: !!profile.isDefault,
       };
+    },
+
+    runtimeProfileBundleSelected(field, slug) {
+      return Array.isArray(this.runtimeProfileForm?.[field]) && this.runtimeProfileForm[field].includes(slug);
+    },
+
+    toggleRuntimeProfileBundle(field, slug) {
+      if (!Array.isArray(this.runtimeProfileForm?.[field])) {
+        this.runtimeProfileForm[field] = [];
+      }
+      if (this.runtimeProfileForm[field].includes(slug)) {
+        this.runtimeProfileForm[field] = this.runtimeProfileForm[field].filter((value) => value !== slug);
+        return;
+      }
+      this.runtimeProfileForm[field] = [...this.runtimeProfileForm[field], slug].sort();
+    },
+
+    runtimeBundleSourceLabel(entry) {
+      if (!entry) return "";
+      if (entry.source === "openai_curated") return "OpenAI";
+      if (entry.source === "openai_preset") return "Preset";
+      if (entry.source === "mcp_registry") return "Registry";
+      if (entry.source === "custom") return "Custom";
+      if (entry.source === "configured_home") return "Configured Home";
+      return "Managed";
+    },
+
+    async installOpenAiSkill(skillSlug) {
+      try {
+        this.error = null;
+        const response = await fetch("/api/admin/runtime/bundles/install", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            kind: "skill",
+            sourceType: "openai_curated",
+            sourceRef: skillSlug,
+          }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        await this.loadRuntimeCatalog();
+        this.setupMessage = {
+          type: "success",
+          text: `${skillSlug} is now available in this Codex runtime.`,
+        };
+      } catch (err) {
+        this.error = `Failed to add OpenAI skill: ${err.message}`;
+      }
+    },
+
+    async saveCustomSkill() {
+      const slug = this.runtimeSkillForm.slug.trim();
+      const description = this.runtimeSkillForm.description.trim();
+      const instructions = this.runtimeSkillForm.instructions.trim();
+      if (!slug || !description || !instructions) {
+        this.error = "Custom skills need a slug, description, and instructions.";
+        return;
+      }
+
+      try {
+        this.error = null;
+        const response = await fetch("/api/admin/runtime/skills/create", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            slug,
+            displayName: this.runtimeSkillForm.displayName.trim() || undefined,
+            description,
+            instructions,
+          }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        await this.loadRuntimeCatalog();
+        this.runtimeSkillForm = {
+          slug: "",
+          displayName: "",
+          description: "",
+          instructions: "",
+        };
+        this.setupMessage = {
+          type: "success",
+          text: `${data.name || data.slug} created successfully.`,
+        };
+      } catch (err) {
+        this.error = `Failed to create custom skill: ${err.message}`;
+      }
+    },
+
+    async installRegistryMcpServer(entry) {
+      const definition = entry?.metadata?.definition;
+      if (!definition) {
+        this.error = "This MCP registry entry does not expose an installable config yet.";
+        return;
+      }
+
+      try {
+        this.error = null;
+        const response = await fetch("/api/admin/runtime/mcp/install", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sourceType: "custom",
+            definition,
+          }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        await this.loadRuntimeCatalog();
+        if ((this.mcpCatalogSearch || "").trim().length >= 2) {
+          await this.searchRuntimeCapabilities();
+        }
+        this.setupMessage = {
+          type: "success",
+          text: `${data.name || data.slug} is now available in this Codex runtime.`,
+        };
+      } catch (err) {
+        this.error = `Failed to add MCP server: ${err.message}`;
+      }
+    },
+
+    async saveCustomMcpServer() {
+      const slug = this.runtimeMcpForm.slug.trim();
+      const displayName = this.runtimeMcpForm.displayName.trim();
+      if (!slug || !displayName) {
+        this.error = "Custom MCP servers need both a slug and a display name.";
+        return;
+      }
+
+      if (this.runtimeMcpForm.transport === "http" && !this.runtimeMcpForm.url.trim()) {
+        this.error = "HTTP MCP servers need a server URL.";
+        return;
+      }
+
+      if (this.runtimeMcpForm.transport === "stdio" && !this.runtimeMcpForm.command.trim()) {
+        this.error = "stdio MCP servers need a command.";
+        return;
+      }
+
+      let advancedConfig = {};
+      if (this.runtimeMcpForm.advancedJson.trim()) {
+        try {
+          advancedConfig = JSON.parse(this.runtimeMcpForm.advancedJson);
+        } catch (err) {
+          this.error = `Advanced MCP config must be valid JSON: ${err.message}`;
+          return;
+        }
+      }
+
+      const args = this.runtimeMcpForm.args
+        .split(",")
+        .map((value) => value.trim())
+        .filter(Boolean);
+      const baseConfig = this.runtimeMcpForm.transport === "http"
+        ? { url: this.runtimeMcpForm.url.trim() }
+        : {
+            command: this.runtimeMcpForm.command.trim(),
+            ...(args.length ? { args } : {}),
+          };
+
+      try {
+        this.error = null;
+        const response = await fetch("/api/admin/runtime/mcp/install", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sourceType: "custom",
+            definition: {
+              slug,
+              displayName,
+              description: this.runtimeMcpForm.description.trim() || undefined,
+              transport: this.runtimeMcpForm.transport,
+              config: {
+                ...baseConfig,
+                ...advancedConfig,
+              },
+            },
+          }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        await this.loadRuntimeCatalog();
+        this.runtimeMcpForm = {
+          sourceType: "custom",
+          presetSlug: "openaiDeveloperDocs",
+          slug: "",
+          displayName: "",
+          description: "",
+          transport: "http",
+          url: "",
+          command: "",
+          args: "",
+          advancedJson: "",
+        };
+        this.setupMessage = {
+          type: "success",
+          text: `${data.name || data.slug} imported successfully.`,
+        };
+      } catch (err) {
+        this.error = `Failed to save MCP server: ${err.message}`;
+      }
     },
 
     async saveRuntimeProfile() {
@@ -249,14 +543,8 @@ document.addEventListener("alpine:init", () => {
         isDefault: this.runtimeProfileForm.isDefault,
         content: {
           model: this.runtimeProfileForm.model.trim() || undefined,
-          skillBundles: this.runtimeProfileForm.skillBundles
-            .split(",")
-            .map((value) => value.trim())
-            .filter(Boolean),
-          pluginBundles: this.runtimeProfileForm.pluginBundles
-            .split(",")
-            .map((value) => value.trim())
-            .filter(Boolean),
+          skillBundles: [...this.runtimeProfileForm.skillBundles],
+          mcpServers: [...this.runtimeProfileForm.mcpServers],
         },
       };
 
@@ -266,6 +554,7 @@ document.addEventListener("alpine:init", () => {
       const method = this.runtimeProfileForm.id ? "PUT" : "POST";
 
       try {
+        this.error = null;
         const response = await fetch(url, {
           method,
           headers: { "Content-Type": "application/json" },
@@ -275,6 +564,7 @@ document.addEventListener("alpine:init", () => {
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
         await this.loadRuntimeProfiles();
         this.selectRuntimeProfile(data);
+        await this.loadSetupProgress();
       } catch (err) {
         this.error = `Failed to save runtime profile: ${err.message}`;
       }
@@ -626,9 +916,11 @@ document.addEventListener("alpine:init", () => {
     // Shared state
     mode: null, // null = choose, "upload", "guided"
     loading: false,
+    draftSaving: false,
     error: null,
     success: null,
     webhookInfo: null,
+    draftSaved: false,
 
     // Upload flow
     serviceAccountKey: "",
@@ -662,14 +954,90 @@ document.addEventListener("alpine:init", () => {
         : null;
     },
 
-    nextStep() {
-      this.error = null;
-      this.step++;
+    async init() {
+      await this.loadDraft();
     },
 
-    prevStep() {
+    async nextStep() {
+      this.error = null;
+      this.step++;
+      if (this.mode === "guided") {
+        await this.saveDraft();
+      }
+    },
+
+    async prevStep() {
       this.error = null;
       this.step--;
+      if (this.mode === "guided") {
+        await this.saveDraft();
+      }
+    },
+
+    async loadDraft() {
+      try {
+        const response = await fetch("/api/admin/integrations/gchat/draft?view=guided");
+        const data = await response.json();
+        if (!response.ok) {
+          throw new Error(data.error || `HTTP ${response.status}`);
+        }
+        if (!data.draft) {
+          return;
+        }
+        this.mode = data.draft.mode ?? this.mode;
+        this.step = data.draft.step ?? this.step;
+        this.gcpProjectId = data.draft.gcpProjectId ?? this.gcpProjectId;
+        this.oauthClientId = data.draft.oauthClientId ?? this.oauthClientId;
+        this.oauthClientSecret =
+          data.draft.oauthClientSecret ?? this.oauthClientSecret;
+      } catch (err) {
+        console.warn("Failed to load Google Chat draft", err);
+      }
+    },
+
+    async saveDraft(showSavedState = false) {
+      if (this.mode !== "guided") {
+        return;
+      }
+
+      this.draftSaving = true;
+      this.error = null;
+
+      try {
+        const response = await fetch("/api/admin/integrations/gchat/draft", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: this.mode,
+            step: this.step,
+            gcpProjectId: this.gcpProjectId,
+            oauthClientId: this.oauthClientId,
+            oauthClientSecret: this.oauthClientSecret,
+          }),
+        });
+        const data = await response.json();
+        if (!response.ok) {
+          throw new Error(data.error || `HTTP ${response.status}`);
+        }
+        if (data.draft) {
+          this.mode = data.draft.mode ?? this.mode;
+          this.step = data.draft.step ?? this.step;
+          this.gcpProjectId = data.draft.gcpProjectId ?? this.gcpProjectId;
+          this.oauthClientId = data.draft.oauthClientId ?? this.oauthClientId;
+          this.oauthClientSecret =
+            data.draft.oauthClientSecret ?? this.oauthClientSecret;
+        }
+        if (showSavedState) {
+          this.draftSaved = true;
+          setTimeout(() => {
+            this.draftSaved = false;
+          }, 2000);
+        }
+      } catch (err) {
+        this.error = err.message;
+      } finally {
+        this.draftSaving = false;
+      }
     },
 
     copyToClipboard(text, label) {
@@ -714,13 +1082,19 @@ document.addEventListener("alpine:init", () => {
       this.loading = true;
       this.error = null;
       try {
-        const scopes = "https://www.googleapis.com/auth/cloud-platform";
+        await this.saveDraft();
+        const scopes = [
+          "https://www.googleapis.com/auth/cloud-platform",
+          "https://www.googleapis.com/auth/chat.messages.readonly",
+        ].join(" ");
 
         // Use Google Identity Services popup — no redirect URI needed
         const codeClient = google.accounts.oauth2.initCodeClient({
           client_id: this.oauthClientId,
           scope: scopes,
+          include_granted_scopes: true,
           ux_mode: "popup",
+          select_account: true,
           callback: async (response) => {
             if (response.error) {
               this.error = `Google OAuth error: ${response.error}`;
@@ -739,6 +1113,7 @@ document.addEventListener("alpine:init", () => {
                     gcpProjectId: this.gcpProjectId,
                     oauthClientId: this.oauthClientId,
                     oauthClientSecret: this.oauthClientSecret,
+                    redirectUri: window.location.origin,
                   }),
                 },
               );
@@ -756,6 +1131,12 @@ document.addEventListener("alpine:init", () => {
             } finally {
               this.loading = false;
             }
+          },
+          error_callback: (error) => {
+            this.error = error?.type
+              ? `Google OAuth error: ${error.type}`
+              : "Google OAuth popup failed";
+            this.loading = false;
           },
         });
         codeClient.requestCode();
@@ -797,7 +1178,9 @@ document.addEventListener("alpine:init", () => {
             bot: [
               "app_mentions:read",
               "chat:write",
+              "channels:join",
               "channels:history",
+              "files:read",
               "groups:history",
               "im:history",
               "mpim:history",
@@ -1337,10 +1720,12 @@ document.addEventListener("alpine:init", () => {
     repos: [],
     search: "",
     statusFilter: "all",
+    selectedRepoIds: [],
+    selectionBusy: false,
     expandedRepoId: null,
     githubManageUrl: null,
     loadingRepos: false,
-    stats: { totalCount: 0, activeCount: 0, profiledCount: 0 },
+    stats: { totalCount: 0, activeCount: 0, selectedCount: 0, profiledCount: 0 },
     filteredCount: 0,
     error: null,
     page: 1,
@@ -1354,6 +1739,27 @@ document.addEventListener("alpine:init", () => {
 
     get totalPages() {
       return Math.max(1, Math.ceil(this.filteredCount / this.perPage));
+    },
+
+    get allVisibleSelected() {
+      return this.repos.length > 0 && this.repos.every((repo) => this.selectedRepoIds.includes(repo.id));
+    },
+
+    toggleSelectAllVisible() {
+      if (this.allVisibleSelected) {
+        this.selectedRepoIds = this.selectedRepoIds.filter((id) => !this.repos.some((repo) => repo.id === id));
+        return;
+      }
+      const visibleIds = this.repos.map((repo) => repo.id);
+      this.selectedRepoIds = [...new Set([...this.selectedRepoIds, ...visibleIds])];
+    },
+
+    toggleRepoSelection(id) {
+      if (this.selectedRepoIds.includes(id)) {
+        this.selectedRepoIds = this.selectedRepoIds.filter((value) => value !== id);
+        return;
+      }
+      this.selectedRepoIds = [...this.selectedRepoIds, id];
     },
 
     goToPage(p) {
@@ -1381,8 +1787,11 @@ document.addEventListener("alpine:init", () => {
         this.stats = {
           totalCount: data.totalCount,
           activeCount: data.activeCount,
+          selectedCount: data.selectedCount,
           profiledCount: data.profiledCount,
         };
+        const visibleIds = new Set(this.repos.map((repo) => repo.id));
+        this.selectedRepoIds = this.selectedRepoIds.filter((id) => visibleIds.has(id));
       } catch (err) {
         this.error = `Failed to load repos: ${err.message}`;
       } finally {
@@ -1404,6 +1813,32 @@ document.addEventListener("alpine:init", () => {
 
     toggleDetail(id) {
       this.expandedRepoId = this.expandedRepoId === id ? null : id;
+    },
+
+    async updateSelection(isSelected) {
+      if (this.selectedRepoIds.length === 0) return;
+
+      this.selectionBusy = true;
+      this.error = null;
+      try {
+        const response = await fetch("/api/admin/repos/selection", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            repoIds: this.selectedRepoIds,
+            isSelected,
+            profileSelected: isSelected,
+          }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        this.selectedRepoIds = [];
+        await this.loadRepos();
+      } catch (err) {
+        this.error = `Failed to update repo selection: ${err.message}`;
+      } finally {
+        this.selectionBusy = false;
+      }
     },
 
     timeAgo(dateStr) {

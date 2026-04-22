@@ -875,6 +875,122 @@ body {
   overflow-y: auto;
 }
 
+.runtime-badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.runtime-panel-note {
+  margin-bottom: 1rem;
+  padding: 0.875rem 1rem;
+  border: 1px solid rgba(59, 130, 246, 0.2);
+  border-radius: var(--radius-sm);
+  background: rgba(59, 130, 246, 0.08);
+  color: var(--text-muted);
+  font-size: 0.8125rem;
+  line-height: 1.55;
+}
+
+.runtime-panel-note code {
+  font-family: "SF Mono", "Fira Code", monospace;
+  color: var(--text);
+}
+
+.runtime-section-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+
+.runtime-section-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.875rem;
+}
+
+.runtime-section-card .card-description {
+  margin-bottom: 0;
+}
+
+.runtime-section-header {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  align-items: flex-start;
+}
+
+.runtime-section-block {
+  padding-top: 0.875rem;
+  border-top: 1px solid var(--border);
+}
+
+.runtime-section-label {
+  margin-bottom: 0.35rem;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.runtime-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.runtime-catalog-results {
+  display: grid;
+  gap: 0.625rem;
+}
+
+.runtime-catalog-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.875rem;
+  align-items: flex-start;
+  padding: 0.875rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+
+.runtime-catalog-title {
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.35;
+  margin-bottom: 0.15rem;
+}
+
+.runtime-empty-state {
+  color: var(--text-muted);
+  font-size: 0.8125rem;
+  line-height: 1.55;
+}
+
+.runtime-profile-stack {
+  display: grid;
+  gap: 1rem;
+}
+
+.runtime-profile-card {
+  border-left-color: rgba(59, 130, 246, 0.35);
+}
+
+.runtime-profile-summary {
+  margin-top: 0.25rem;
+}
+
+@media (max-width: 760px) {
+  .runtime-catalog-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
 .stat-pill {
   display: inline-flex;
   align-items: center;

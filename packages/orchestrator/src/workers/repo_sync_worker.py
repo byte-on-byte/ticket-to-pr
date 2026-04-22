@@ -79,6 +79,10 @@ async def _profile_specific_repos(session, tenant, repos, log):
         app_id=app_id,
         private_key=private_key,
     )
+    llm_api_key = await CredentialReader.get_openai_compatible_api_key(
+        tenant.tenant_id,
+        session,
+    )
 
     now = datetime.now(timezone.utc)
 
@@ -92,6 +96,7 @@ async def _profile_specific_repos(session, tenant, repos, log):
             repo_full_name=full_name,
             default_branch=default_branch,
             is_active=True,
+            is_selected=False,
             last_synced_at=now,
         ).on_conflict_do_update(
             index_elements=["tenant_id", "repo_full_name"],
@@ -104,18 +109,7 @@ async def _profile_specific_repos(session, tenant, repos, log):
         )
         await session.execute(stmt)
 
-        # Generate profile
-        log.info("Generating profile for repo", repo=full_name)
         try:
-            clone_url = f"https://github.com/{full_name}.git"
-            profile = await generate_profile_for_repo(
-                repo_name=full_name,
-                clone_url=clone_url,
-                branch=default_branch,
-                auth_token=auth_token,
-            )
-
-            # Update the profile on the repo row
             result = await session.execute(
                 select(RepoProfile).where(
                     RepoProfile.tenant_id == tenant.tenant_id,
@@ -123,11 +117,26 @@ async def _profile_specific_repos(session, tenant, repos, log):
                 )
             )
             rp = result.scalar_one_or_none()
-            if rp:
-                rp.profile = profile
-                rp.description = profile.get("purpose", "")
-                rp.last_profiled_at = now
-                rp.updated_at = now
+            if not rp:
+                continue
+            if not rp.is_selected:
+                log.info("Skipping profile generation for unselected repo", repo=full_name)
+                continue
+
+            log.info("Generating profile for repo", repo=full_name)
+            clone_url = f"https://github.com/{full_name}.git"
+            profile = await generate_profile_for_repo(
+                repo_name=full_name,
+                clone_url=clone_url,
+                branch=default_branch,
+                auth_token=auth_token,
+                openai_api_key=llm_api_key,
+            )
+
+            rp.profile = profile
+            rp.description = profile.get("purpose", "")
+            rp.last_profiled_at = now
+            rp.updated_at = now
         except Exception as e:
             log.error("Failed to generate profile", repo=full_name, error=str(e))
             continue

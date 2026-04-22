@@ -5,7 +5,11 @@ import type {
   ConnectionStatus,
   HealthCheckResult,
 } from "./types.js";
-import type { CredentialResolver } from "../services/credential-resolver.js";
+import {
+  isCredentialStoreUnavailableError,
+  isStoredCredentialsError,
+  type CredentialResolver,
+} from "../services/credential-resolver.js";
 import { logger } from "../shared/logger.js";
 
 /** Optional callback to check whether a tenant is currently active. */
@@ -13,6 +17,15 @@ export type TenantStatusChecker = (tenantId: string) => Promise<string | null>;
 
 /** TTL for cached health check results (5 minutes). */
 const HEALTH_CACHE_TTL_MS = 5 * 60 * 1000;
+
+function hasConfiguredCredentials(creds: Record<string, string>): boolean {
+  return Object.entries(creds).some(([key, value]) => {
+    if (key.startsWith("draft")) {
+      return false;
+    }
+    return value.trim().length > 0;
+  });
+}
 
 interface CachedHealth {
   result: HealthCheckResult;
@@ -63,11 +76,47 @@ export class IntegrationRegistry {
     const provider = this.providers.get(id);
     if (!provider) return null;
 
-    const creds = await credentialResolver.resolve(id, tenantId);
     let status: ConnectionStatus = "not_configured";
     let healthResult: HealthCheckResult | undefined;
+    let creds: Record<string, string>;
 
-    if (Object.keys(creds).length > 0) {
+    try {
+      creds = await credentialResolver.resolve(id, tenantId);
+    } catch (err) {
+      if (isStoredCredentialsError(err)) {
+        return {
+          id,
+          manifest: provider.manifest,
+          status: "error",
+          lastHealthCheck: {
+            healthy: false,
+            message: err.message,
+            details: {
+              reason: "stored_credentials_unreadable",
+            },
+            checkedAt: new Date().toISOString(),
+          },
+        };
+      }
+      if (isCredentialStoreUnavailableError(err)) {
+        return {
+          id,
+          manifest: provider.manifest,
+          status: "error",
+          lastHealthCheck: {
+            healthy: false,
+            message: err.message,
+            details: {
+              reason: "credential_store_unavailable",
+            },
+            checkedAt: new Date().toISOString(),
+          },
+        };
+      }
+      throw err;
+    }
+
+    if (hasConfiguredCredentials(creds)) {
       status = "configured";
 
       // For integrations that preserve credentials on disconnect (e.g. GitHub),

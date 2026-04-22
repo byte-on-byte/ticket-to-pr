@@ -242,6 +242,20 @@ class ProgressPublisher:
             "session_id": session_id,
         })
 
+    async def publish_runtime_event(
+        self,
+        event_name: str,
+        event_payload: dict[str, Any],
+        *,
+        session_id: str | None = None,
+    ) -> None:
+        await self._publish({
+            "type": "codex_event",
+            "eventName": event_name,
+            "eventPayload": event_payload,
+            "session_id": session_id,
+        })
+
     async def publish_agent_complete(
         self,
         outcome: str,

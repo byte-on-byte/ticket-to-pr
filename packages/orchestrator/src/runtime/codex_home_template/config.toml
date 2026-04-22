@@ -1,0 +1,5 @@
+# Minimal bundled Codex template.
+#
+# Runtime-specific model, skills, and MCP server selections are
+# materialized per run, so the default template intentionally stays small and
+# avoids copying any local user Codex state into isolated agent runs.

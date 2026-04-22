@@ -22,7 +22,6 @@ class RuntimeSpec:
     runtime_profile_id: str | None = None
     runtime_target: dict[str, Any] = field(default_factory=dict)
     skill_bundles: list[BundleRef] = field(default_factory=list)
-    plugin_bundles: list[BundleRef] = field(default_factory=list)
     mcp_servers: list[str] = field(default_factory=list)
     observability_policy: dict[str, Any] = field(default_factory=dict)
 
@@ -35,7 +34,6 @@ class RuntimeSpec:
             "model": self.model,
             "runtimeTarget": dict(self.runtime_target),
             "skillBundles": [bundle.slug for bundle in self.skill_bundles],
-            "pluginBundles": [bundle.slug for bundle in self.plugin_bundles],
             "mcpServers": list(self.mcp_servers),
             "observabilityPolicy": dict(self.observability_policy),
         }

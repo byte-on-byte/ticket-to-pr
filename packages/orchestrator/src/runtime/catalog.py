@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import json
 from pathlib import Path
 
 from .spec import BundleRef
@@ -25,9 +24,6 @@ def _is_valid_bundle(entry: Path, *, kind: str) -> bool:
     if kind == "skill":
         return _is_valid_skill_bundle(entry)
 
-    if kind == "plugin":
-        return _is_valid_plugin_bundle(entry)
-
     raise ValueError(f"Unknown bundle kind: {kind}")
 
 
@@ -40,48 +36,34 @@ def _is_valid_skill_bundle(entry: Path) -> bool:
     return "name:" in content and "description:" in content
 
 
-def _is_valid_plugin_bundle(entry: Path) -> bool:
-    for marker_name in ("plugin.json", "package.json"):
-        marker_file = entry / marker_name
-        if not marker_file.is_file():
-            continue
-
-        try:
-            payload = json.loads(marker_file.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            continue
-
-        if isinstance(payload, dict) and payload.get("name"):
-            return True
-
-    return False
-
-
 @dataclass(frozen=True)
 class RuntimeCatalog:
     skill_bundles: dict[str, BundleRef] = field(default_factory=dict)
-    plugin_bundles: dict[str, BundleRef] = field(default_factory=dict)
 
     @classmethod
-    def from_paths(cls, skills_dir: Path, plugins_dir: Path) -> "RuntimeCatalog":
+    def from_paths(cls, skills_dir: Path) -> "RuntimeCatalog":
         return cls(
             skill_bundles=_discover_bundle_refs(Path(skills_dir), kind="skill"),
-            plugin_bundles=_discover_bundle_refs(Path(plugins_dir), kind="plugin"),
         )
 
     @classmethod
     def from_codex_home(cls, codex_home: Path) -> "RuntimeCatalog":
         codex_home_path = Path(codex_home)
-        return cls.from_paths(
-            skills_dir=codex_home_path / "skills",
-            plugins_dir=codex_home_path / "plugins",
-        )
+        return cls.from_paths(skills_dir=codex_home_path / "skills")
+
+    @classmethod
+    def from_codex_homes(cls, codex_homes: list[Path]) -> "RuntimeCatalog":
+        skill_bundles: dict[str, BundleRef] = {}
+
+        for codex_home in codex_homes:
+            catalog = cls.from_codex_home(codex_home)
+            for slug, bundle in catalog.skill_bundles.items():
+                skill_bundles.setdefault(slug, bundle)
+
+        return cls(skill_bundles=skill_bundles)
 
     def resolve_skill_bundle(self, slug: str) -> BundleRef:
         return self._resolve_bundle(self.skill_bundles, slug, "skill")
-
-    def resolve_plugin_bundle(self, slug: str) -> BundleRef:
-        return self._resolve_bundle(self.plugin_bundles, slug, "plugin")
 
     @staticmethod
     def _resolve_bundle(bundle_map: dict[str, BundleRef], slug: str, kind: str) -> BundleRef:

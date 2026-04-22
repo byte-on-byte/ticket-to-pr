@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,8 +20,8 @@ class EnvironmentRuntimePaths:
     run_root: str
     codex_home: str
     mounted_skills_dir: str
-    mounted_plugins_dir: str
     prompt_path: str
+    result_path: str
 
 
 @dataclass(frozen=True)
@@ -84,6 +85,19 @@ async def run_codex(
         remote_paths=remote_paths,
         resume_session_id=resume_session_id,
     )
+    await _emit_event(
+        NormalizedEvent(
+            name="codex.command.started",
+            level="info",
+            payload={
+                "command": command,
+                "remote_workspace_root": remote_paths.workspace_root,
+                "remote_codex_home": remote_paths.codex_home,
+                "resume_session_id": resume_session_id,
+            },
+        ),
+        on_event,
+    )
 
     async for chunk in environment.run_command_streaming(command):
         if chunk.stream == "stderr":
@@ -146,10 +160,8 @@ def _build_environment_runtime_paths(*, environment, materialized_runtime: Mater
         mounted_skills_dir=(
             f"{workspace_root}/{materialized_runtime.workspace_relative_path(materialized_runtime.mounted_skills_dir)}"
         ),
-        mounted_plugins_dir=(
-            f"{workspace_root}/{materialized_runtime.workspace_relative_path(materialized_runtime.mounted_plugins_dir)}"
-        ),
         prompt_path=f"{workspace_root}/{materialized_runtime.workspace_relative_path(materialized_runtime.prompt_path)}",
+        result_path=f"{workspace_root}/{materialized_runtime.workspace_relative_path(materialized_runtime.result_path)}",
     )
 
 
@@ -157,7 +169,7 @@ async def _stage_materialized_runtime(*, environment, materialized_runtime: Mate
     for path in _runtime_files_to_stage(materialized_runtime):
         await environment.write_file(
             materialized_runtime.workspace_relative_path(path),
-            path.read_text(encoding="utf-8"),
+            path.read_bytes(),
         )
     remote_paths = _build_environment_runtime_paths(
         environment=environment,
@@ -176,13 +188,9 @@ def _runtime_files_to_stage(materialized_runtime: MaterializedRuntime) -> list[P
     skill_files = sorted(
         path for path in materialized_runtime.mounted_skills_dir.rglob("*") if path.is_file()
     )
-    plugin_files = sorted(
-        path for path in materialized_runtime.mounted_plugins_dir.rglob("*") if path.is_file()
-    )
     return [
         materialized_runtime.config_path,
         *skill_files,
-        *plugin_files,
         materialized_runtime.runtime_spec_path,
     ]
 
@@ -195,7 +203,6 @@ def _build_remote_agents_content(
     agents_text = materialized_runtime.agents_path.read_text(encoding="utf-8")
     replacements = [
         (str(materialized_runtime.mounted_skills_dir), remote_paths.mounted_skills_dir),
-        (str(materialized_runtime.mounted_plugins_dir), remote_paths.mounted_plugins_dir),
         (str(materialized_runtime.codex_home), remote_paths.codex_home),
         (str(materialized_runtime.run_root), remote_paths.run_root),
         (str(materialized_runtime.workspace_root), remote_paths.workspace_root),
@@ -222,17 +229,63 @@ def _build_codex_command(
             f"--cd {shlex.quote(remote_paths.workspace_root)}"
         )
 
+    result_path = shlex.quote(remote_paths.result_path)
+    result_detected_event = json.dumps({
+        "type": "result.file.detected",
+        "path": remote_paths.result_path,
+    })
+    forced_termination_event = json.dumps({
+        "type": "codex.process.terminated_after_result",
+        "path": remote_paths.result_path,
+        "signal": "TERM",
+    })
+
     return (
         f"export CODEX_HOME={shlex.quote(remote_paths.codex_home)} && "
         f"export HOME={shlex.quote(remote_paths.codex_home)} && "
         "status=0; "
         f'prompt="$(cat {shlex.quote(remote_paths.prompt_path)})" || status=$?; '
         'if [ "$status" -eq 0 ]; then '
+        'tmp_dir="$(mktemp -d)"; '
+        'stdout_pipe="$tmp_dir/stdout.pipe"; '
+        'stderr_pipe="$tmp_dir/stderr.pipe"; '
+        'mkfifo "$stdout_pipe" "$stderr_pipe" || status=$?; '
+        'if [ "$status" -eq 0 ]; then '
+        "( "
         f"{codex_invocation} --json "
         "--dangerously-bypass-approvals-and-sandbox "
         "--skip-git-repo-check "
-        "; "
+        ' ) >"$stdout_pipe" 2>"$stderr_pipe" & '
+        'codex_pid=$!; '
+        'cat "$stdout_pipe" & stdout_pid=$!; '
+        'cat "$stderr_pipe" >&2 & stderr_pid=$!; '
+        "result_detected=0; "
+        "forced_termination=0; "
+        'while kill -0 "$codex_pid" 2>/dev/null; do '
+        f'if [ -s {result_path} ]; then '
+        "result_detected=1; "
+        f"printf '%s\\n' {shlex.quote(result_detected_event)}; "
+        "sleep 3; "
+        'if kill -0 "$codex_pid" 2>/dev/null; then '
+        "forced_termination=1; "
+        'kill "$codex_pid" 2>/dev/null || true; '
+        "sleep 2; "
+        'if kill -0 "$codex_pid" 2>/dev/null; then kill -9 "$codex_pid" 2>/dev/null || true; fi; '
+        "fi; "
+        "break; "
+        "fi; "
+        "sleep 1; "
+        "done; "
+        'wait "$codex_pid" 2>/dev/null; '
         'status=$?; '
+        'wait "$stdout_pid" 2>/dev/null || true; '
+        'wait "$stderr_pid" 2>/dev/null || true; '
+        'if [ "$forced_termination" -eq 1 ]; then '
+        f"printf '%s\\n' {shlex.quote(forced_termination_event)}; "
+        "fi; "
+        f'if [ "$result_detected" -eq 1 ] && [ -s {result_path} ]; then status=0; fi; '
+        'rm -rf "$tmp_dir"; '
+        "fi; "
         "fi; "
         "printf '{\"type\":\"codex.exit\",\"exit_code\":%s}\\n' \"$status\"; "
         'exit "$status"'

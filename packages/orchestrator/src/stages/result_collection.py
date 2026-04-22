@@ -1,24 +1,69 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 
 from src.environments.types import DevEnvironment
 from src.shared.logger import logger
 
 
-async def detect_outcome(env: DevEnvironment) -> dict:
-    """Read _result.json from the environment to detect the agent's outcome.
+async def load_result_file(
+    env: DevEnvironment,
+    *,
+    result_paths: Sequence[str] | None = None,
+) -> tuple[dict | None, str | None, str | None]:
+    """Load the first available result file from the environment.
 
-    Falls back to git state detection if _result.json is missing.
+    Returns `(parsed_result, raw_content, matched_path)`.
     """
-    try:
-        raw = await env.read_file("_result.json")
-        result = json.loads(raw)
-        logger.info("Outcome detected from _result.json", outcome=result.get("outcome"))
+    for result_path in result_paths or ("_result.json",):
+        try:
+            raw = await env.read_file(result_path)
+        except FileNotFoundError:
+            continue
+        except Exception as exc:
+            if _looks_like_missing_file_error(exc):
+                continue
+            raise
+
+        parsed = _parse_result_json(raw, result_path=result_path)
+        if parsed is None:
+            return None, raw, result_path
+
+        if not isinstance(parsed, dict):
+            logger.warning("Result file did not contain a JSON object", result_path=result_path)
+            return None, raw, result_path
+
+        return parsed, raw, result_path
+
+    return None, None, None
+
+
+async def detect_outcome(
+    env: DevEnvironment,
+    *,
+    result_paths: Sequence[str] | None = None,
+) -> dict:
+    """Read a result file from the environment to detect the agent's outcome.
+
+    Fail closed if no readable result file is present.
+    """
+    result, _raw, matched_path = await load_result_file(env, result_paths=result_paths)
+    if result is not None:
+        logger.info(
+            "Outcome detected from result file",
+            result_path=matched_path,
+            outcome=result.get("outcome"),
+        )
         return result
-    except (FileNotFoundError, json.JSONDecodeError) as e:
-        logger.warning("Could not read _result.json, falling back to git detection", error=str(e))
-        return await _detect_from_git_state(env)
+    logger.warning(
+        "Could not read result file, failing closed",
+        result_paths=list(result_paths or ("_result.json",)),
+    )
+    return {
+        "outcome": "failed",
+        "error": "Agent did not produce a readable _result.json result file",
+    }
 
 
 async def _detect_from_git_state(env: DevEnvironment) -> dict:
@@ -105,6 +150,88 @@ async def _detect_from_git_state(env: DevEnvironment) -> dict:
         "outcome": "failed",
         "error": "Agent did not produce any output or write _result.json",
     }
+
+
+def _looks_like_missing_file_error(error: Exception) -> bool:
+    message = str(error).lower()
+    return (
+        "not found" in message
+        or "no such file" in message
+        or "does not exist" in message
+    )
+
+
+def _parse_result_json(raw: str, *, result_path: str) -> dict | None:
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        repaired = _repair_control_chars_in_json_strings(raw)
+        if repaired != raw:
+            try:
+                parsed = json.loads(repaired)
+                logger.warning(
+                    "Repaired malformed result file with escaped control characters",
+                    result_path=result_path,
+                    error=str(exc),
+                )
+                return parsed
+            except json.JSONDecodeError:
+                pass
+
+        logger.warning(
+            "Could not parse result file",
+            result_path=result_path,
+            error=str(exc),
+        )
+        return None
+
+
+def _repair_control_chars_in_json_strings(raw: str) -> str:
+    repaired: list[str] = []
+    in_string = False
+    escaping = False
+
+    for ch in raw:
+        if in_string:
+            if escaping:
+                repaired.append(ch)
+                escaping = False
+                continue
+
+            if ch == "\\":
+                repaired.append(ch)
+                escaping = True
+                continue
+
+            if ch == '"':
+                repaired.append(ch)
+                in_string = False
+                continue
+
+            if ch == "\n":
+                repaired.append("\\n")
+                continue
+
+            if ch == "\r":
+                repaired.append("\\r")
+                continue
+
+            if ch == "\t":
+                repaired.append("\\t")
+                continue
+
+            if ord(ch) < 0x20:
+                repaired.append(f"\\u{ord(ch):04x}")
+                continue
+
+            repaired.append(ch)
+            continue
+
+        repaired.append(ch)
+        if ch == '"':
+            in_string = True
+
+    return "".join(repaired)
 
 
 async def collect_pr_details(

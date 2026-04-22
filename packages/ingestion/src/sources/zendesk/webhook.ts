@@ -14,6 +14,48 @@ import { ZendeskClient } from "./client.js";
 import { detectFollowUp } from "../../services/follow-up-detector.js";
 import type { TenantResolver } from "../../services/tenant-resolver.js";
 import type { CredentialResolver } from "../../services/credential-resolver.js";
+import { resolveWebhookTenantId } from "../../services/tenant-context.js";
+import { latestHumanReplyBody, sourceCreatedAtOrNow } from "../shared/thread-context.js";
+
+export async function resolveZendeskWebhookCredentialsForRequest(
+  config: Config,
+  db: NodePgDatabase<any>,
+  credentialResolver: CredentialResolver | null,
+  options: {
+    subdomain?: string;
+    requestTenantId?: string;
+  },
+): Promise<{
+  webhookToken: string | null;
+  webhookSecret: string | null;
+}> {
+  if (!credentialResolver) {
+    return {
+      webhookToken: null,
+      webhookSecret: config.ZENDESK_WEBHOOK_SECRET || null,
+    };
+  }
+
+  const tenantId = await resolveWebhookTenantId(db, {
+    explicitTenantId: config.ZENDESK_TENANT_ID,
+    requestTenantId: options.requestTenantId,
+    sourceType: "zendesk",
+    sourceIdentifier: options.subdomain,
+  });
+
+  if (!tenantId) {
+    return {
+      webhookToken: null,
+      webhookSecret: config.ZENDESK_WEBHOOK_SECRET || null,
+    };
+  }
+
+  const creds = await credentialResolver.resolve("zendesk", tenantId);
+  return {
+    webhookToken: creds.webhookToken || null,
+    webhookSecret: creds.webhookSecret || config.ZENDESK_WEBHOOK_SECRET || null,
+  };
+}
 
 export class ZendeskSource implements TicketSource {
   readonly sourceType = "zendesk" as const;
@@ -34,39 +76,19 @@ export class ZendeskSource implements TicketSource {
   /**
    * Resolve all Zendesk webhook credentials (token + signing secret).
    */
-  private async resolveWebhookCredentials(): Promise<{
+  private async resolveWebhookCredentials(
+    subdomain?: string,
+    requestTenantId?: string,
+  ): Promise<{
     webhookToken: string | null;
     webhookSecret: string | null;
   }> {
-    if (!this.credentialResolver) {
-      return {
-        webhookToken: null,
-        webhookSecret: this.config.ZENDESK_WEBHOOK_SECRET || null,
-      };
-    }
-
-    let tenantId = this.config.ZENDESK_TENANT_ID;
-    if (!tenantId) {
-      const { tenants: tenantsTable } = await import("../../db/schema.js");
-      const [first] = await this.db
-        .select({ tenantId: tenantsTable.tenantId })
-        .from(tenantsTable)
-        .where(eq(tenantsTable.status, "active"))
-        .limit(1);
-      if (!first) {
-        return {
-          webhookToken: null,
-          webhookSecret: this.config.ZENDESK_WEBHOOK_SECRET || null,
-        };
-      }
-      tenantId = first.tenantId;
-    }
-
-    const creds = await this.credentialResolver.resolve("zendesk", tenantId);
-    return {
-      webhookToken: creds.webhookToken || null,
-      webhookSecret: creds.webhookSecret || this.config.ZENDESK_WEBHOOK_SECRET || null,
-    };
+    return resolveZendeskWebhookCredentialsForRequest(
+      this.config,
+      this.db,
+      this.credentialResolver,
+      { subdomain, requestTenantId },
+    );
   }
 
   /**
@@ -89,7 +111,15 @@ export class ZendeskSource implements TicketSource {
 
   registerRoutes(app: FastifyInstance): void {
     app.post("/webhooks/zendesk", async (request, reply) => {
-      const { webhookToken, webhookSecret } = await this.resolveWebhookCredentials();
+      const requestTenantId = (request.query as Record<string, string>)?.tenantId;
+      const subdomain =
+        typeof request.body === "object" && request.body
+          ? (request.body as { account?: { subdomain?: string } }).account?.subdomain
+          : undefined;
+      const { webhookToken, webhookSecret } = await this.resolveWebhookCredentials(
+        subdomain,
+        requestTenantId,
+      );
 
       // Auth strategy 1: URL-based token (works on all Zendesk plans)
       const queryToken = (request.query as Record<string, string>)?.token;
@@ -151,13 +181,10 @@ export class ZendeskSource implements TicketSource {
         return reply.status(400).send({ error: "Invalid payload" });
       }
 
-      // Resolve tenant via TenantResolver
-      // Prefer env var, fall back to first active tenant to avoid creating spurious tenants
-      const effectiveTenantId = this.config.ZENDESK_TENANT_ID ?? await this.getDefaultTenantId();
       const sourceIdentifier =
         parsed.data.account?.subdomain ?? this.config.ZENDESK_SUBDOMAIN ?? "default";
       const resolved = await this.tenantResolver.resolve("zendesk", sourceIdentifier, {
-        explicitTenantId: effectiveTenantId,
+        explicitTenantId: this.config.ZENDESK_TENANT_ID ?? requestTenantId,
         metadata: { zendesk_subdomain: sourceIdentifier },
       });
 
@@ -193,8 +220,10 @@ export class ZendeskSource implements TicketSource {
         title: normalized.title,
         description: normalized.description,
         tags: normalized.tags,
+        thread: normalized.thread,
         threadId: normalized.threadId,
         replyMetadata: normalized.replyMetadata,
+        createdAt: sourceCreatedAtOrNow(normalized.createdAt),
       }).onConflictDoNothing();
 
       // Check if this is a reply to an awaiting_input ticket (resume flow)
@@ -207,7 +236,7 @@ export class ZendeskSource implements TicketSource {
           });
           await resumeQueue.add("resume", {
             sessionId: awaitingSession.sessionId,
-            userAnswer: normalized.description,
+            userAnswer: latestHumanReplyBody(normalized.thread, normalized.description),
             ticketId: awaitingSession.ticketId,
             tenantId: normalized.tenantId,
             agentBackend: awaitingSession.agentBackend,
@@ -321,23 +350,6 @@ export class ZendeskSource implements TicketSource {
       return null;
     }
   }
-
-  /** Look up the first active tenant when ZENDESK_TENANT_ID env var isn't set. */
-  private async getDefaultTenantId(): Promise<string | undefined> {
-    try {
-      const { tenants: tenantsTable } = await import("../../db/schema.js");
-      const { eq } = await import("drizzle-orm");
-      const [first] = await this.db
-        .select({ tenantId: tenantsTable.tenantId })
-        .from(tenantsTable)
-        .where(eq(tenantsTable.status, "active"))
-        .limit(1);
-      return first?.tenantId;
-    } catch {
-      return undefined;
-    }
-  }
-
   private verifySignature(
     signature: string,
     timestamp: string,

@@ -13,6 +13,16 @@ from uuid import uuid4
 from .spec import BundleRef, RuntimeSpec
 
 _BARE_TOML_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
+_TEMPLATE_EXCLUDED_NAMES = {
+    "skills",
+    "tmp",
+    "cache",
+    "logs",
+    "history",
+    "sessions",
+    "transcripts",
+    "recordings",
+}
 
 
 @dataclass(frozen=True)
@@ -22,11 +32,11 @@ class MaterializedRuntime:
     codex_home: Path
     artifacts_dir: Path
     mounted_skills_dir: Path
-    mounted_plugins_dir: Path
     prompt_path: Path
     config_path: Path
     agents_path: Path
     runtime_spec_path: Path
+    result_path: Path
     codex_jsonl_path: Path
     codex_stderr_path: Path
 
@@ -39,6 +49,7 @@ def materialize_runtime(
     spec: RuntimeSpec,
     workspace_root: Path,
     codex_home_template: Path,
+    mcp_server_configs: dict[str, dict[str, Any]] | None = None,
 ) -> MaterializedRuntime:
     ttpr_root = workspace_root / ".ttpr"
     run_root = workspace_root / ".ttpr" / spec.id
@@ -52,9 +63,9 @@ def materialize_runtime(
         run_root=staging_root,
         spec=spec,
         codex_home_template=codex_home_template,
+        mcp_server_configs=mcp_server_configs,
         agents_path=staging_root / "AGENTS.md",
         agents_mounted_skills_dir=run_root / "codex-home" / "skills",
-        agents_mounted_plugins_dir=run_root / "codex-home" / "plugins",
     )
 
     try:
@@ -75,11 +86,11 @@ def materialize_runtime(
         codex_home=run_root / "codex-home",
         artifacts_dir=run_root / "artifacts",
         mounted_skills_dir=run_root / "codex-home" / "skills",
-        mounted_plugins_dir=run_root / "codex-home" / "plugins",
         prompt_path=run_root / "artifacts" / "prompt.md",
         config_path=run_root / "codex-home" / "config.toml",
         agents_path=agents_path,
         runtime_spec_path=run_root / "artifacts" / "runtime-spec.json",
+        result_path=run_root / "artifacts" / "result.json",
         codex_jsonl_path=run_root / "artifacts" / "codex-output.jsonl",
         codex_stderr_path=run_root / "artifacts" / "codex-stderr.log",
     )
@@ -90,14 +101,13 @@ def _materialize_run_root(
     run_root: Path,
     spec: RuntimeSpec,
     codex_home_template: Path,
+    mcp_server_configs: dict[str, dict[str, Any]] | None = None,
     agents_path: Path,
     agents_mounted_skills_dir: Path | None = None,
-    agents_mounted_plugins_dir: Path | None = None,
 ) -> MaterializedRuntime:
     codex_home = run_root / "codex-home"
     artifacts_dir = run_root / "artifacts"
     mounted_skills_dir = codex_home / "skills"
-    mounted_plugins_dir = codex_home / "plugins"
     config_path = codex_home / "config.toml"
     runtime_spec_path = artifacts_dir / "runtime-spec.json"
 
@@ -107,16 +117,17 @@ def _materialize_run_root(
     artifacts_dir.mkdir(parents=True, exist_ok=True)
 
     _copy_codex_template(codex_home_template, codex_home)
-    config = _build_codex_config(config_path=config_path, spec=spec)
+    config = _build_codex_config(
+        config_path=config_path,
+        spec=spec,
+        mcp_server_configs=mcp_server_configs,
+    )
     _write_codex_config(config_path, config)
     _materialize_bundles(spec.skill_bundles, mounted_skills_dir)
-    _materialize_bundles(spec.plugin_bundles, mounted_plugins_dir)
     _write_agents_md(
         path=agents_path,
         skill_bundles=spec.skill_bundles,
-        plugin_bundles=spec.plugin_bundles,
         mounted_skills_dir=agents_mounted_skills_dir or mounted_skills_dir,
-        mounted_plugins_dir=agents_mounted_plugins_dir or mounted_plugins_dir,
     )
     _write_json(runtime_spec_path, spec.to_payload())
 
@@ -126,11 +137,11 @@ def _materialize_run_root(
         codex_home=codex_home,
         artifacts_dir=artifacts_dir,
         mounted_skills_dir=mounted_skills_dir,
-        mounted_plugins_dir=mounted_plugins_dir,
         prompt_path=artifacts_dir / "prompt.md",
         config_path=config_path,
         agents_path=agents_path,
         runtime_spec_path=runtime_spec_path,
+        result_path=artifacts_dir / "result.json",
         codex_jsonl_path=artifacts_dir / "codex-output.jsonl",
         codex_stderr_path=artifacts_dir / "codex-stderr.log",
     )
@@ -183,6 +194,8 @@ def _copy_codex_template(source: Path, destination: Path) -> None:
         return
 
     for child in source.iterdir():
+        if child.name in _TEMPLATE_EXCLUDED_NAMES:
+            continue
         target = destination / child.name
         if child.is_dir():
             shutil.copytree(child, target, dirs_exist_ok=True)
@@ -190,32 +203,41 @@ def _copy_codex_template(source: Path, destination: Path) -> None:
             shutil.copy2(child, target)
 
 
-def _build_codex_config(*, config_path: Path, spec: RuntimeSpec) -> dict[str, Any]:
+def _build_codex_config(
+    *,
+    config_path: Path,
+    spec: RuntimeSpec,
+    mcp_server_configs: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     config = _load_codex_config(config_path)
     config["model"] = spec.model
+    config.pop("model_reasoning_effort", None)
 
-    mcp_servers = config.get("mcp_servers")
     if spec.mcp_servers:
-        if not isinstance(mcp_servers, dict):
-            raise ValueError("Missing MCP server config for requested server: " + spec.mcp_servers[0])
+        template_mcp_servers = config.get("mcp_servers")
+        if template_mcp_servers is not None and not isinstance(template_mcp_servers, dict):
+            raise ValueError("Codex config mcp_servers section must be a table")
+        selected_mcp_servers: dict[str, Any] = {}
         for server_name in spec.mcp_servers:
-            if server_name not in mcp_servers:
+            explicit_config = (mcp_server_configs or {}).get(server_name)
+            if explicit_config is not None:
+                if not isinstance(explicit_config, dict):
+                    raise ValueError(f"Invalid MCP server config for requested server: {server_name}")
+                selected_mcp_servers[server_name] = dict(explicit_config)
+                continue
+
+            if not isinstance(template_mcp_servers, dict) or server_name not in template_mcp_servers:
                 raise ValueError(
                     f"Missing MCP server config for requested server: {server_name}"
                 )
-            if not isinstance(mcp_servers[server_name], dict):
+            if not isinstance(template_mcp_servers[server_name], dict):
                 raise ValueError(f"Invalid MCP server config for requested server: {server_name}")
+            selected_mcp_servers[server_name] = dict(template_mcp_servers[server_name])
+        config["mcp_servers"] = selected_mcp_servers
+    else:
+        config.pop("mcp_servers", None)
 
-    plugins = config.setdefault("plugins", {})
-    if not isinstance(plugins, dict):
-        raise ValueError("Codex config plugins section must be a table")
-    for bundle in spec.plugin_bundles:
-        plugin_config = plugins.get(bundle.slug, {})
-        if plugin_config and not isinstance(plugin_config, dict):
-            raise ValueError(f"Codex plugin config for {bundle.slug} must be a table")
-        plugin_table = dict(plugin_config) if isinstance(plugin_config, dict) else {}
-        plugin_table["enabled"] = True
-        plugins[bundle.slug] = plugin_table
+    config.pop("plugins", None)
 
     return config
 
@@ -249,24 +271,13 @@ def _write_agents_md(
     *,
     path: Path,
     skill_bundles: list[BundleRef],
-    plugin_bundles: list[BundleRef],
     mounted_skills_dir: Path,
-    mounted_plugins_dir: Path,
 ) -> None:
     lines = ["# Run Instructions", "", "Mounted skills:"]
     if skill_bundles:
         lines.extend(
             f"- {bundle.slug}: {mounted_skills_dir / bundle.slug}"
             for bundle in skill_bundles
-        )
-    else:
-        lines.append("- none")
-
-    lines.extend(["", "Mounted plugins:"])
-    if plugin_bundles:
-        lines.extend(
-            f"- {bundle.slug}: {mounted_plugins_dir / bundle.slug}"
-            for bundle in plugin_bundles
         )
     else:
         lines.append("- none")

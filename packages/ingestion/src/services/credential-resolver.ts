@@ -6,9 +6,59 @@ import { integrationConfigs } from "../db/schema.js";
 import { EncryptionService } from "./encryption.js";
 import { logger } from "../shared/logger.js";
 
+type StoredCredentialsErrorOptions = {
+  integrationId: IntegrationId;
+  tenantId: string;
+  cause?: unknown;
+};
+
+export class StoredCredentialsError extends Error {
+  readonly integrationId: IntegrationId;
+  readonly tenantId: string;
+  override readonly cause?: unknown;
+
+  constructor(message: string, options: StoredCredentialsErrorOptions) {
+    super(message);
+    this.name = "StoredCredentialsError";
+    this.integrationId = options.integrationId;
+    this.tenantId = options.tenantId;
+    this.cause = options.cause;
+  }
+}
+
+export function isStoredCredentialsError(
+  error: unknown,
+): error is StoredCredentialsError {
+  return error instanceof StoredCredentialsError;
+}
+
+export class CredentialStoreUnavailableError extends Error {
+  override readonly cause?: unknown;
+
+  constructor(message: string, options: { cause?: unknown } = {}) {
+    super(message);
+    this.name = "CredentialStoreUnavailableError";
+    this.cause = options.cause;
+  }
+}
+
+export function isCredentialStoreUnavailableError(
+  error: unknown,
+): error is CredentialStoreUnavailableError {
+  return error instanceof CredentialStoreUnavailableError;
+}
+
+function isCredentialMap(value: unknown): value is Record<string, string> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+
+  return Object.values(value).every((entry) => typeof entry === "string");
+}
+
 /**
  * Resolves credentials from encrypted DB storage with env var fallback.
- * DB credentials take priority; env vars serve as backward-compatible fallback.
+ * DB credentials take priority; env vars are only used when no DB row exists.
  */
 export class CredentialResolver {
   private encryption: EncryptionService | null;
@@ -37,6 +87,19 @@ export class CredentialResolver {
 
     // Fall back to env vars
     return this.loadFromEnv(integrationId);
+  }
+
+  /**
+   * Resolve credentials from encrypted DB storage only.
+   * This is useful for onboarding drafts where env var fallback would blur
+   * the difference between persisted tenant state and host-level defaults.
+   */
+  async resolveStored(
+    integrationId: IntegrationId,
+    tenantId: string,
+  ): Promise<Record<string, string>> {
+    const dbCreds = await this.loadFromDb(integrationId, tenantId);
+    return dbCreds ?? {};
   }
 
   /**
@@ -109,10 +172,9 @@ export class CredentialResolver {
     integrationId: IntegrationId,
     tenantId: string,
   ): Promise<Record<string, string> | null> {
-    if (!this.encryption) return null;
-
+    let row: { encryptedCredentials: string } | undefined;
     try {
-      const [row] = await this.db
+      [row] = await this.db
         .select({ encryptedCredentials: integrationConfigs.encryptedCredentials })
         .from(integrationConfigs)
         .where(
@@ -122,17 +184,46 @@ export class CredentialResolver {
           ),
         )
         .limit(1);
-
-      if (!row?.encryptedCredentials) return null;
-
-      const decrypted = this.encryption.decrypt(row.encryptedCredentials);
-      return JSON.parse(decrypted) as Record<string, string>;
     } catch (err) {
       logger.warn(
         { integrationId, tenantId, error: err },
-        "Failed to load credentials from DB",
+        "Failed to read stored credentials from DB",
       );
+      throw new CredentialStoreUnavailableError(
+        "Stored credentials could not be loaded. Check database connectivity.",
+        { cause: err },
+      );
+    }
+
+    if (!row?.encryptedCredentials) {
       return null;
+    }
+
+    if (!this.encryption) {
+      throw new StoredCredentialsError(
+        "Stored credentials exist but ENCRYPTION_KEY is not configured.",
+        { integrationId, tenantId },
+      );
+    }
+
+    try {
+      const decrypted = this.encryption.decrypt(row.encryptedCredentials);
+      const parsed = JSON.parse(decrypted) as unknown;
+
+      if (!isCredentialMap(parsed)) {
+        throw new Error("Stored credentials must be a string map");
+      }
+
+      return parsed;
+    } catch (err) {
+      logger.warn(
+        { integrationId, tenantId, error: err },
+        "Stored credentials are unreadable",
+      );
+      throw new StoredCredentialsError(
+        "Stored credentials are unreadable. Reconfigure the integration.",
+        { integrationId, tenantId, cause: err },
+      );
     }
   }
 

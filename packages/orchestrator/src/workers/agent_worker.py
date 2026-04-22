@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from datetime import datetime, timezone
 
@@ -28,6 +29,33 @@ from src.workflows.control_plane import execute_phase1_control_plane, update_age
 
 
 session_mgr = SessionManager()
+
+CONFIG_REQUEST_HINTS = (
+    "config",
+    "configuration",
+    "setup",
+    "credential",
+    "credentials",
+    "token",
+    "oauth",
+    "webhook",
+    "permission",
+    "permissions",
+    "install",
+    "installation",
+    "integration",
+    "runtime profile",
+    "runtime",
+    "environment",
+    "e2b",
+    "ssh",
+    "codex",
+    "github app",
+    "slack app",
+    "google chat",
+    "tenant",
+    "api key",
+)
 
 
 def _is_phase1_codex_path(data: dict) -> bool:
@@ -77,7 +105,12 @@ async def process_agent_execute(job, token):
 
         # Update session status
         async with async_session_factory() as db_session:
-            await session_mgr.update_status(db_session, session_id, "running")
+            await session_mgr.update_status(
+                db_session,
+                session_id,
+                "running",
+                prompt=data.get("prompt"),
+            )
             await db_session.commit()
 
         # Set up streaming publishers
@@ -160,6 +193,15 @@ async def process_agent_execute(job, token):
         # Ensure agent CLI is available in the environment
         await _ensure_agent_cli(environment, data["agentBackend"], log)
 
+        async with async_session_factory() as db_session:
+            await session_mgr.update_status(
+                db_session,
+                session_id,
+                "running",
+                prompt=data.get("prompt"),
+            )
+            await db_session.commit()
+
         # Start heartbeat loop
         heartbeat_task = asyncio.create_task(
             _heartbeat_loop(session_id, environment)
@@ -182,11 +224,20 @@ async def process_agent_execute(job, token):
                 if progress_pub:
                     await progress_pub.publish_chunk(chunk, session_id=session_id)
 
+            async def _publish_phase1_event(event_name: str, event_payload: dict) -> None:
+                if progress_pub:
+                    await progress_pub.publish_runtime_event(
+                        event_name,
+                        event_payload,
+                        session_id=session_id,
+                    )
+
             if _is_phase1_codex_path(data):
                 phase1_result = await execute_phase1_control_plane(
                     payload=data,
                     environment=environment,
                     on_chunk=_publish_both,
+                    on_runtime_event=_publish_phase1_event,
                 )
                 outcome = phase1_result.outcome
             else:
@@ -318,7 +369,7 @@ async def process_agent_execute(job, token):
                 await db_session.commit()
 
         # Phase 4: Store agent memory after successful outcomes
-        if settings.enable_agent_memory and outcome_type in ("pr_created", "resolved"):
+        if settings.enable_agent_memory and outcome_type in ("pr_created", "resolved", "answered"):
             try:
                 await _store_agent_memory(data, outcome, result_payload, session_id, log)
             except Exception as e:
@@ -522,6 +573,15 @@ async def process_agent_resume(job, token):
             "Remember to write _result.json when you're done."
         )
 
+        async with async_session_factory() as db_session:
+            await session_mgr.update_status(
+                db_session,
+                session_id,
+                "running",
+                prompt=resume_prompt,
+            )
+            await db_session.commit()
+
         # Set up MCP (browser tools) if Node.js is available
         mcp_manager = MCPLifecycleManager(environment)
         mcp_config_path = await mcp_manager.setup()
@@ -552,6 +612,14 @@ async def process_agent_resume(job, token):
                 if progress_pub:
                     await progress_pub.publish_chunk(chunk, session_id=session_id)
 
+            async def _publish_phase1_event(event_name: str, event_payload: dict) -> None:
+                if progress_pub:
+                    await progress_pub.publish_runtime_event(
+                        event_name,
+                        event_payload,
+                        session_id=session_id,
+                    )
+
             if (
                 settings.enable_phase1_runtime_v2
                 and data.get("agentBackend") == "codex"
@@ -568,6 +636,7 @@ async def process_agent_resume(job, token):
                     },
                     environment=environment,
                     on_chunk=_publish_both,
+                    on_runtime_event=_publish_phase1_event,
                 )
                 outcome = phase1_result.outcome
             else:
@@ -941,6 +1010,7 @@ async def _store_pipeline_summary(
 
 def _build_result_payload(data: dict, outcome: dict, *, started_at: datetime | None = None) -> dict:
     """Build the result payload from job data and detected outcome."""
+    outcome = _normalize_outcome_for_request(data, outcome)
     outcome_type = outcome.get("outcome", "failed")
     completed_at = datetime.now(timezone.utc)
 
@@ -951,7 +1021,7 @@ def _build_result_payload(data: dict, outcome: dict, *, started_at: datetime | N
     status_map = {
         "pr_created": "pr_created",
         "resolved": "resolved",
-        "answered": "resolved",
+        "answered": "answered",
         "needs_input": "needs_input",
         "failed": "failed",
     }
@@ -959,6 +1029,7 @@ def _build_result_payload(data: dict, outcome: dict, *, started_at: datetime | N
     return {
         "ticketId": data.get("ticketId", ""),
         "tenantId": data.get("tenantId", ""),
+        "sessionId": data.get("sessionId"),
         "runId": data.get("runId"),
         "runtimeProfileId": data.get("runtimeProfileId"),
         "runtimeSpecId": data.get("runtimeSpecId"),
@@ -978,6 +1049,64 @@ def _build_result_payload(data: dict, outcome: dict, *, started_at: datetime | N
         "completedAt": completed_at.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
         "failureReason": outcome.get("error") if outcome_type == "failed" else None,
     }
+
+
+def _looks_like_config_request(data: dict) -> bool:
+    title = str(data.get("ticketTitle", "") or "")
+    description = str(data.get("ticketDescription", "") or "")
+    combined = f"{title}\n{description}".lower()
+    return any(hint in combined for hint in CONFIG_REQUEST_HINTS)
+
+
+def _normalize_outcome_for_request(data: dict, outcome: dict) -> dict:
+    normalized = dict(outcome)
+    outcome_type = normalized.get("outcome", "failed")
+    classification = normalized.get("classification", data.get("classification", "unknown"))
+
+    response = normalized.get("response")
+    if outcome_type in ("resolved", "answered") and isinstance(response, str):
+        normalized["response"] = _normalize_direct_response_markdown(response)
+
+    if outcome_type == "resolved" and not _looks_like_config_request(data):
+        normalized["outcome"] = "answered"
+        if classification == "config_issue":
+            normalized["classification"] = "unknown"
+        return normalized
+
+    if outcome_type == "answered" and classification == "config_issue" and not _looks_like_config_request(data):
+        normalized["classification"] = "unknown"
+
+    return normalized
+
+
+def _normalize_direct_response_markdown(response: str) -> str:
+    response = response.strip()
+    if not response:
+        return response
+
+    response = response.replace("## Technical Details", "## Technical Details (optional)")
+
+    if "## Summary" in response:
+        return response
+
+    summary = response
+    technical = ""
+
+    technical_marker = re.search(r"(?im)^technical details:\s*", response)
+    if technical_marker:
+        summary = response[:technical_marker.start()].strip()
+        technical = response[technical_marker.end():].strip()
+
+    summary = re.sub(r"(?im)^short summary:\s*", "", summary, count=1).strip()
+    summary = re.sub(r"(?im)^summary:\s*", "", summary, count=1).strip()
+
+    if not summary:
+        summary = response
+
+    normalized = f"## Summary\n{summary}"
+    if technical:
+        normalized += f"\n\n## Technical Details (optional)\n{technical}"
+    return normalized
 
 
 def _build_resume_state(result_payload: dict) -> dict:
@@ -1244,13 +1373,12 @@ async def _ensure_agent_cli(environment, backend_id: str, log) -> None:
         )
         return
 
-    # Try installation strategies in order:
-    # 1. Global install (works if user has write access to node_modules)
-    # 2. User-local prefix (avoids permission issues in sandboxes)
-    # 3. Sudo global install (if sudo is available)
+    # Prefer user-local installs first. They avoid noisy permission failures in
+    # sandboxed backends like E2B while still working for local and SSH homes.
+    # Fall back to global and sudo only if that path fails.
     strategies = [
-        ("global", install_cmd),
         ("user-local", install_cmd.replace("npm install -g", "npm install -g --prefix $HOME/.local")),
+        ("global", install_cmd),
         ("sudo", f"sudo {install_cmd}"),
     ]
 

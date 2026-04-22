@@ -26,6 +26,7 @@ export const tickets = pgTable(
       .array()
       .notNull()
       .default([]),
+    thread: jsonb("thread").notNull().default([]),
     threadId: varchar("thread_id", { length: 500 }),
     replyMetadata: jsonb("reply_metadata"),
     classification: varchar("classification", { length: 50 }),
@@ -79,6 +80,7 @@ export const repoProfiles = pgTable(
     profile: jsonb("profile").notNull().default({}),
     description: text("description").notNull().default(""),
     isActive: boolean("is_active").notNull().default(true),
+    isSelected: boolean("is_selected").notNull().default(true),
     lastSyncedAt: timestamp("last_synced_at", { withTimezone: true }),
     lastProfiledAt: timestamp("last_profiled_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })
@@ -94,6 +96,7 @@ export const repoProfiles = pgTable(
       table.repoFullName,
     ),
     index("repo_profiles_tenant_active_idx").on(table.tenantId, table.isActive),
+    index("repo_profiles_tenant_selected_idx").on(table.tenantId, table.isSelected),
   ],
 );
 
@@ -315,6 +318,43 @@ export const tenantRuntimeProfiles = pgTable(
       table.profileKey,
     ),
     index("tenant_runtime_profiles_tenant_idx").on(table.tenantId),
+  ],
+);
+
+export const tenantRuntimeBundles = pgTable(
+  "tenant_runtime_bundles",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 255 }).references(
+      () => tenants.tenantId,
+    ),
+    runtimeFamily: varchar("runtime_family", { length: 50 }).notNull().default("codex"),
+    bundleKind: varchar("bundle_kind", { length: 20 }).notNull(),
+    slug: varchar("slug", { length: 255 }).notNull(),
+    displayName: varchar("display_name", { length: 255 }).notNull(),
+    description: text("description"),
+    sourceType: varchar("source_type", { length: 50 }).notNull(),
+    sourceRef: text("source_ref"),
+    installPath: text("install_path").notNull(),
+    homepageUrl: text("homepage_url"),
+    metadata: jsonb("metadata").notNull().default({}),
+    isShared: boolean("is_shared").notNull().default(false),
+    isActive: boolean("is_active").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("tenant_runtime_bundles_runtime_kind_slug_idx").on(
+      table.runtimeFamily,
+      table.bundleKind,
+      table.slug,
+    ),
+    index("tenant_runtime_bundles_tenant_idx").on(table.tenantId, table.isActive),
+    index("tenant_runtime_bundles_shared_idx").on(table.runtimeFamily, table.bundleKind, table.isShared),
   ],
 );
 

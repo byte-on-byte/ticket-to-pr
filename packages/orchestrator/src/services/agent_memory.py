@@ -29,10 +29,10 @@ async def store_memory(
 ) -> str | None:
     """Store a resolution memory after a successful agent run.
 
-    Only stores for pr_created or resolved outcomes.
+    Only stores for successful outcomes that teach the agent something reusable.
     Returns the memory ID or None if skipped.
     """
-    if resolution_type not in ("pr_created", "resolved"):
+    if resolution_type not in ("pr_created", "resolved", "answered"):
         logger.debug("Skipping memory storage for non-success outcome", resolution_type=resolution_type)
         return None
 

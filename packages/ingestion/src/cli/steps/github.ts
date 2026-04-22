@@ -221,6 +221,7 @@ async function populateRepos(
           defaultBranch: repo.default_branch || "main",
           description: repo.description || "",
           isActive: true,
+          isSelected: true,
         });
         added++;
       }

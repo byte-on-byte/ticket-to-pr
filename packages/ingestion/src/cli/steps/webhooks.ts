@@ -12,6 +12,7 @@ import { runZendeskFlow } from "../flows/zendesk.js";
 import { runGChatFlow } from "../flows/gchat.js";
 import { heading, success, info, warn } from "../ui.js";
 import type { OnboardingState } from "../onboarding-state.js";
+import { resolveOperationalTenantId } from "../../services/tenant-context.js";
 
 export async function runWebhooksStep(
   state: OnboardingState,
@@ -23,7 +24,9 @@ export async function runWebhooksStep(
 ): Promise<void> {
   heading("Step 7 · Webhook Sources");
 
-  const tenantId = state.metadata.tenantId || "default";
+  const tenantId = await resolveOperationalTenantId(db, {
+    explicitTenantId: state.metadata.tenantId,
+  });
   const baseUrl = state.metadata.baseUrl || `http://localhost:${config.PORT}`;
 
   const wantSources = await confirm({

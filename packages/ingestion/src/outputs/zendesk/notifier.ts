@@ -70,10 +70,18 @@ export class ZendeskNotifierChannel implements OutputChannel {
 
   private formatMessage(payload: OutputPayload): string {
     switch (payload.type) {
-      case "resolved":
       case "answered":
         return [
-          "**[Ticket-to-PR Agent] Issue Resolved**",
+          "**[Ticket-to-PR Agent] Answered**",
+          "",
+          payload.agentResponse ?? payload.configResolution ?? "Resolution details not available.",
+          "",
+          `Classification: ${payload.classification}`,
+        ].join("\n");
+
+      case "resolved":
+        return [
+          "**[Ticket-to-PR Agent] Configuration Resolved**",
           "",
           payload.agentResponse ?? payload.configResolution ?? "Resolution details not available.",
           "",

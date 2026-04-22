@@ -12,6 +12,10 @@ import type { CredentialResolver } from "../../services/credential-resolver.js";
 import type { TenantResolver } from "../../services/tenant-resolver.js";
 import { setupSessions } from "../../db/schema.js";
 import { logger } from "../../shared/logger.js";
+import {
+  resolveConfiguredTenantId,
+  resolveOperationalTenantId,
+} from "../../services/tenant-context.js";
 
 export class ZendeskProvider implements IntegrationProvider {
   readonly manifest: IntegrationManifest = {
@@ -88,7 +92,10 @@ export class ZendeskProvider implements IntegrationProvider {
     app.post("/api/admin/integrations/zendesk/oauth/start", async (request, reply) => {
       const body = request.body as { subdomain?: string; tenantId?: string };
       const subdomain = body?.subdomain;
-      const tenantId = body?.tenantId ?? "default";
+      const tenantId = await resolveOperationalTenantId(this.db, {
+        explicitTenantId: body?.tenantId,
+        configuredTenantId: resolveConfiguredTenantId(this.config),
+      });
 
       if (!subdomain) {
         return reply.status(400).send({ error: "subdomain is required" });

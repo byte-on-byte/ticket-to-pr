@@ -16,6 +16,7 @@ import os
 import json
 
 import pytest
+pytest.importorskip("e2b_code_interpreter", reason="e2b SDK is required for live E2B integration tests")
 
 from src.environments.types import EnvironmentBackend, EnvironmentConfig
 from src.environments.e2b_backend import E2BEnvironment
@@ -23,6 +24,7 @@ from src.environments.e2b_backend import E2BEnvironment
 
 # ── Config ───────────────────────────────────────────────────────────
 
+RUN_LIVE_E2B_TESTS = os.environ.get("RUN_LIVE_E2B_TESTS") == "1"
 E2B_API_KEY = os.environ.get("E2B_API_KEY", "")
 
 # A small public repo for clone testing
@@ -45,8 +47,8 @@ def _make_config(**overrides) -> EnvironmentConfig:
 
 # Skip all tests if no API key
 pytestmark = pytest.mark.skipif(
-    not E2B_API_KEY,
-    reason="E2B_API_KEY not set — skipping E2B integration tests",
+    not RUN_LIVE_E2B_TESTS or not E2B_API_KEY,
+    reason="Set RUN_LIVE_E2B_TESTS=1 and E2B_API_KEY to run live E2B integration tests",
 )
 
 

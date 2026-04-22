@@ -86,3 +86,24 @@ class CredentialReader:
                 error=str(e),
             )
             return None
+
+    @staticmethod
+    async def get_openai_compatible_api_key(
+        tenant_id: str,
+        session: AsyncSession,
+    ) -> str:
+        """Resolve an OpenAI-compatible API key for tenant-scoped LLM helpers.
+
+        Phase 1 primarily onboards Codex, so repo selection/profile generation
+        should work even when the tenant only configured the `codex` integration.
+        """
+        for integration_id in ("openai", "codex"):
+            creds = await CredentialReader.get_credentials(
+                integration_id,
+                tenant_id,
+                session,
+            )
+            if creds and creds.get("apiKey"):
+                return creds["apiKey"]
+
+        return settings.openai_api_key or settings.codex_api_key or ""

@@ -1,20 +1,33 @@
+import { readFile } from "node:fs/promises";
 import { eq, desc, sql, inArray, and } from "drizzle-orm";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import Redis from "ioredis";
 import type { Config } from "../config.js";
 import type { IntegrationRegistry } from "../integrations/registry.js";
-import type { CredentialResolver } from "../services/credential-resolver.js";
+import {
+  isCredentialStoreUnavailableError,
+  isStoredCredentialsError,
+  type CredentialResolver,
+} from "../services/credential-resolver.js";
 import type { IntegrationId } from "../integrations/types.js";
+import { enqueueRepoSync } from "../queue/repo-sync-producer.js";
 import { tenants, environmentConfigs, agentSessions, tickets, agentRuns, repoProfiles, tenantRuntimeProfiles } from "../db/schema.js";
 import { logger } from "../shared/logger.js";
+import { resolveOperationalTenantId } from "../services/tenant-context.js";
 import {
   createProfile,
-  listAvailablePlugins,
-  listAvailableSkills,
   listProfiles,
   updateProfile,
 } from "./runtime-profile-service.js";
+import {
+  assertRuntimeBundlesExist,
+  createRuntimeSkill,
+  ensureManagedRuntimeBundlesInstalled,
+  getRuntimeCatalog,
+  installRuntimeBundle,
+} from "./runtime-bundle-service.js";
+import { installRuntimeMcpServer, searchRuntimeMcpRegistry } from "./runtime-mcp-service.js";
 import { projectRunDetail } from "./run-projections.js";
 import { workflowArtifacts, workflowEvents } from "../db/schema.js";
 
@@ -25,6 +38,26 @@ type RedisLike = {
   unsubscribe: () => Promise<unknown>;
   quit: () => Promise<unknown>;
 };
+
+function sendCredentialResolutionFailure(reply: FastifyReply, error: unknown) {
+  if (isStoredCredentialsError(error)) {
+    return reply.status(409).send({
+      error: error.message,
+      code: "stored_credentials_unreadable",
+    });
+  }
+
+  if (isCredentialStoreUnavailableError(error)) {
+    return reply.status(503).send({
+      error: error.message,
+      code: "credential_store_unavailable",
+    });
+  }
+
+  if (!isStoredCredentialsError(error) && !isCredentialStoreUnavailableError(error)) {
+    throw error;
+  }
+}
 
 function getMessageIdentity(message: string): string {
   try {
@@ -127,9 +160,9 @@ export function registerAdminRoutes(
   registry: IntegrationRegistry,
   credentialResolver: CredentialResolver,
   db: NodePgDatabase<any>,
+  repoSyncQueue?: { add: (...args: any[]) => Promise<any> },
 ): void {
-  // Resolve the default tenant dynamically — the CLI creates the tenant with
-  // the GitHub org name, so we look up the first active tenant from the DB.
+  // Resolve the default tenant dynamically and cache it briefly for the UI.
   let cachedDefaultTenantId: string | null = null;
   let cachedDefaultTenantIdAt = 0;
   const DEFAULT_TENANT_CACHE_TTL_MS = 30_000; // 30 seconds
@@ -138,25 +171,11 @@ export function registerAdminRoutes(
     if (cachedDefaultTenantId && Date.now() - cachedDefaultTenantIdAt < DEFAULT_TENANT_CACHE_TTL_MS) {
       return cachedDefaultTenantId;
     }
-    try {
-      const [first] = await db
-        .select({ tenantId: tenants.tenantId })
-        .from(tenants)
-        .where(eq(tenants.status, "active"))
-        .limit(1);
-      if (first) {
-        cachedDefaultTenantId = first.tenantId;
-        cachedDefaultTenantIdAt = Date.now();
-        return first.tenantId;
-      }
-    } catch {
-      // Table might not exist yet
-    }
-    return "default";
+    const tenantId = await resolveOperationalTenantId(db);
+    cachedDefaultTenantId = tenantId;
+    cachedDefaultTenantIdAt = Date.now();
+    return tenantId;
   }
-
-  // Legacy fallback for callers that don't pass tenantId
-  const defaultTenantId = "default";
 
   // GET /api/admin/config — public config for the admin UI
   app.get("/api/admin/config", async () => {
@@ -173,10 +192,24 @@ export function registerAdminRoutes(
   app.get("/api/admin/setup-progress", async () => {
     const tenantId = await getDefaultTenantId();
     const statuses = await registry.getAllStatuses(tenantId, credentialResolver);
+    const runtimeProfiles = config.ENABLE_PHASE1_RUNTIME_V2
+      ? await db
+          .select({
+            id: tenantRuntimeProfiles.id,
+            isDefault: tenantRuntimeProfiles.isDefault,
+            isActive: tenantRuntimeProfiles.isActive,
+          })
+          .from(tenantRuntimeProfiles)
+          .where(eq(tenantRuntimeProfiles.tenantId, tenantId))
+          .limit(100)
+      : [];
 
     // Step 1: GitHub App connected
     const github = statuses.find((s) => s.id === "github");
     const githubDone = !!github && github.status !== "not_configured";
+
+    const runtimeProfileDone = !config.ENABLE_PHASE1_RUNTIME_V2
+      || runtimeProfiles.some((profile) => profile.isActive && profile.isDefault);
 
     // Step 2: At least one coding agent configured
     const agents = statuses.filter((s) => s.manifest.category === "coding_agent");
@@ -190,6 +223,9 @@ export function registerAdminRoutes(
 
     const steps = [
       { key: "github", label: "Connect GitHub App", done: githubDone, tab: "github" },
+      ...(config.ENABLE_PHASE1_RUNTIME_V2
+        ? [{ key: "runtime", label: "Choose Codex skills & MCPs", done: runtimeProfileDone, tab: "agents" }]
+        : []),
       { key: "agent", label: "Configure a coding agent", done: agentDone, tab: "agents" },
       { key: "webhook", label: "Connect a ticket source", done: webhookDone, tab: "webhooks" },
     ];
@@ -387,10 +423,15 @@ export function registerAdminRoutes(
   app.post("/api/admin/integrations/:id/refresh-token", async (request, reply) => {
     const { id } = request.params as { id: IntegrationId };
     const body = request.body as { tenantId?: string } | undefined;
-    const tenantId = body?.tenantId ?? defaultTenantId;
+    const tenantId = body?.tenantId ?? await getDefaultTenantId();
 
     // Load current credentials
-    const creds = await credentialResolver.resolve(id, tenantId);
+    let creds: Record<string, string>;
+    try {
+      creds = await credentialResolver.resolve(id, tenantId);
+    } catch (err) {
+      return sendCredentialResolutionFailure(reply, err);
+    }
     if (!creds || Object.keys(creds).length === 0) {
       return reply.status(404).send({ error: "No credentials found" });
     }
@@ -487,7 +528,12 @@ export function registerAdminRoutes(
     }
 
     // Check that credentials still exist
-    const hasCreds = await credentialResolver.hasCredentials(id, tenantId);
+    let hasCreds: boolean;
+    try {
+      hasCreds = await credentialResolver.hasCredentials(id, tenantId);
+    } catch (err) {
+      return sendCredentialResolutionFailure(reply, err);
+    }
     if (!hasCreds) {
       return reply.status(400).send({ error: "No stored credentials. Use Connect to set up from scratch." });
     }
@@ -533,7 +579,12 @@ export function registerAdminRoutes(
     }
 
     // Verify credentials exist for the chosen agent
-    const hasCreds = await credentialResolver.hasCredentials(agentId as IntegrationId, tenantId);
+    let hasCreds: boolean;
+    try {
+      hasCreds = await credentialResolver.hasCredentials(agentId as IntegrationId, tenantId);
+    } catch (err) {
+      return sendCredentialResolutionFailure(reply, err);
+    }
     if (!hasCreds) {
       return reply.status(400).send({
         error: `No credentials configured for ${agentId}. Configure the agent first.`,
@@ -565,12 +616,101 @@ export function registerAdminRoutes(
   });
 
   // GET /api/admin/runtime/catalog — list runtime bundles available to the admin UI
-  app.get("/api/admin/runtime/catalog", async () => {
-    return {
-      runtimeFamily: "codex",
-      skills: listAvailableSkills(config),
-      plugins: listAvailablePlugins(config),
+  app.get("/api/admin/runtime/catalog", async (request) => {
+    const tenantId =
+      (request.query as Record<string, string>)?.tenantId ?? await getDefaultTenantId();
+    return getRuntimeCatalog(db, config, tenantId);
+  });
+
+  app.post("/api/admin/runtime/bundles/install", async (request, reply) => {
+    const body = request.body as {
+      tenantId?: string;
+      kind?: "skill";
+      sourceType?: "openai_curated" | "local_path" | "github_url";
+      sourceRef?: string;
     };
+    const tenantId = body?.tenantId ?? await getDefaultTenantId();
+
+    if (body?.kind !== "skill") {
+      return reply.status(400).send({ error: "kind must be skill" });
+    }
+    if (!body?.sourceRef?.trim()) {
+      return reply.status(400).send({ error: "sourceRef is required" });
+    }
+
+    try {
+      const installed = await installRuntimeBundle(db, config, {
+        tenantId,
+        kind: body.kind,
+        sourceType: body.sourceType,
+        sourceRef: body.sourceRef,
+      });
+      return reply.status(201).send(installed);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Failed to install runtime bundle";
+      return reply.status(400).send({ error: message });
+    }
+  });
+
+  app.post("/api/admin/runtime/skills/create", async (request, reply) => {
+    const body = request.body as {
+      tenantId?: string;
+      slug?: string;
+      displayName?: string;
+      description?: string;
+      instructions?: string;
+    };
+    const tenantId = body?.tenantId ?? await getDefaultTenantId();
+
+    try {
+      const created = await createRuntimeSkill(db, config, {
+        tenantId,
+        slug: body?.slug ?? "",
+        displayName: body?.displayName,
+        description: body?.description ?? "",
+        instructions: body?.instructions ?? "",
+      });
+      return reply.status(201).send(created);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Failed to create custom skill";
+      return reply.status(400).send({ error: message });
+    }
+  });
+
+  app.post("/api/admin/runtime/mcp/install", async (request, reply) => {
+    const body = request.body as {
+      tenantId?: string;
+      sourceType?: "openai_preset" | "custom";
+      presetSlug?: string;
+      definition?: {
+        slug?: string;
+        displayName?: string;
+        description?: string | null;
+        transport?: "http" | "stdio";
+        config?: Record<string, unknown>;
+        homepageUrl?: string | null;
+        metadata?: Record<string, unknown>;
+      };
+    };
+    const tenantId = body?.tenantId ?? await getDefaultTenantId();
+
+    try {
+      const installed = await installRuntimeMcpServer(db, config, {
+        tenantId,
+        sourceType: body?.sourceType ?? "custom",
+        presetSlug: body?.presetSlug,
+        definition: body?.definition as any,
+      });
+      return reply.status(201).send(installed);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Failed to install MCP server";
+      return reply.status(400).send({ error: message });
+    }
+  });
+
+  app.get("/api/admin/runtime/mcp/search", async (request) => {
+    const query = ((request.query as Record<string, string>)?.query ?? "").trim();
+    return searchRuntimeMcpRegistry(query);
   });
 
   // GET /api/admin/runtime/profiles — list runtime profiles for tenant
@@ -597,6 +737,18 @@ export function registerAdminRoutes(
     }
     if (body.content === undefined) {
       return reply.status(400).send({ error: "content is required" });
+    }
+
+    try {
+      await assertRuntimeBundlesExist(db, config, tenantId, body.content as any);
+      await ensureManagedRuntimeBundlesInstalled(db, config, {
+        tenantId,
+        skillBundles: (body.content as any)?.skillBundles,
+        mcpServers: (body.content as any)?.mcpServers,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Invalid runtime profile bundles";
+      return reply.status(400).send({ error: message });
     }
 
     if (body.isDefault) {
@@ -664,6 +816,18 @@ export function registerAdminRoutes(
 
     if (!nextProfileKey) {
       return reply.status(400).send({ error: "profileKey is required" });
+    }
+
+    try {
+      await assertRuntimeBundlesExist(db, config, tenantId, nextContent as any);
+      await ensureManagedRuntimeBundlesInstalled(db, config, {
+        tenantId,
+        skillBundles: (nextContent as any)?.skillBundles,
+        mcpServers: (nextContent as any)?.mcpServers,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Invalid runtime profile bundles";
+      return reply.status(400).send({ error: message });
     }
 
     if (nextIsDefault) {
@@ -922,12 +1086,12 @@ export function registerAdminRoutes(
     const limit = Math.min(parseInt(query?.limit ?? "20", 10), 100);
     const offset = parseInt(query?.offset ?? "0", 10);
     const search = query?.search?.trim() ?? "";
-    const status = query?.status; // "active" | "inactive" | undefined (all)
+    const status = query?.status; // "selected" | "unselected" | undefined (all)
 
     // Build where conditions
     const conditions = [eq(repoProfiles.tenantId, tenantId)];
-    if (status === "active") conditions.push(eq(repoProfiles.isActive, true));
-    if (status === "inactive") conditions.push(eq(repoProfiles.isActive, false));
+    if (status === "selected" || status === "active") conditions.push(eq(repoProfiles.isSelected, true));
+    if (status === "unselected" || status === "inactive") conditions.push(eq(repoProfiles.isSelected, false));
     if (search) {
       conditions.push(sql`${repoProfiles.repoFullName} ILIKE ${"%" + search + "%"}`);
     }
@@ -948,6 +1112,7 @@ export function registerAdminRoutes(
       .from(repoProfiles)
       .where(where)
       .orderBy(
+        sql`${repoProfiles.isSelected} DESC`,
         sql`${repoProfiles.isActive} DESC`,
         repoProfiles.repoFullName,
       )
@@ -959,6 +1124,7 @@ export function registerAdminRoutes(
       .select({
         totalCount: sql<number>`count(*)::int`,
         activeCount: sql<number>`count(*) FILTER (WHERE ${repoProfiles.isActive})::int`,
+        selectedCount: sql<number>`count(*) FILTER (WHERE ${repoProfiles.isSelected})::int`,
         profiledCount: sql<number>`count(*) FILTER (WHERE ${repoProfiles.lastProfiledAt} IS NOT NULL)::int`,
       })
       .from(repoProfiles)
@@ -971,6 +1137,7 @@ export function registerAdminRoutes(
         defaultBranch: r.defaultBranch,
         description: r.description,
         isActive: r.isActive,
+        isSelected: r.isSelected,
         profile: r.profile,
         lastSyncedAt: r.lastSyncedAt,
         lastProfiledAt: r.lastProfiledAt,
@@ -979,7 +1146,79 @@ export function registerAdminRoutes(
       filteredCount,
       totalCount: stats.totalCount,
       activeCount: stats.activeCount,
+      selectedCount: stats.selectedCount,
       profiledCount: stats.profiledCount,
+    };
+  });
+
+  app.post("/api/admin/repos/selection", async (request, reply) => {
+    const tenantId = await getDefaultTenantId();
+    const body = request.body as {
+      repoIds?: string[];
+      isSelected?: boolean;
+      profileSelected?: boolean;
+    };
+    const repoIds = Array.isArray(body?.repoIds) ? body.repoIds.filter(Boolean) : [];
+    const isSelected = body?.isSelected !== false;
+    const profileSelected = body?.profileSelected !== false;
+
+    if (repoIds.length === 0) {
+      return reply.status(400).send({ error: "repoIds is required" });
+    }
+
+    const repos = await db
+      .select()
+      .from(repoProfiles)
+      .where(
+        and(
+          eq(repoProfiles.tenantId, tenantId),
+          inArray(repoProfiles.id, repoIds),
+        ),
+      );
+
+    if (repos.length === 0) {
+      return reply.status(404).send({ error: "No matching repositories found" });
+    }
+
+    const now = new Date();
+    await db
+      .update(repoProfiles)
+      .set({ isSelected, updatedAt: now })
+      .where(
+        and(
+          eq(repoProfiles.tenantId, tenantId),
+          inArray(repoProfiles.id, repos.map((repo) => repo.id)),
+        ),
+      );
+
+    let profileQueued = false;
+    const reposToProfile = isSelected
+      ? repos.filter((repo) => repo.isActive)
+      : [];
+
+    if (profileSelected && reposToProfile.length > 0 && repoSyncQueue) {
+      await enqueueRepoSync(repoSyncQueue as any, {
+        tenantId,
+        trigger: "admin.repo_selection",
+        repos: reposToProfile.map((repo) => ({
+          fullName: repo.repoFullName,
+          defaultBranch: repo.defaultBranch,
+          action: "selected",
+        })),
+        enqueuedAt: now.toISOString(),
+      });
+      profileQueued = true;
+    }
+
+    return {
+      updatedCount: repos.length,
+      isSelected,
+      profileQueued,
+      repos: repos.map((repo) => ({
+        id: repo.id,
+        repoFullName: repo.repoFullName,
+        defaultBranch: repo.defaultBranch,
+      })),
     };
   });
 
@@ -1202,7 +1441,7 @@ export function registerAdminRoutes(
       stats: {
         total: totalCount,
         running: activeSessions,
-        completed: (statMap.pr_created ?? 0) + (statMap.resolved ?? 0),
+        completed: (statMap.pr_created ?? 0) + (statMap.resolved ?? 0) + (statMap.answered ?? 0),
         failed: statMap.failed ?? 0,
       },
     };
@@ -1258,6 +1497,9 @@ export function registerAdminRoutes(
           .map((event) => ({
             sequence: event.sequence,
             name: event.eventType,
+            createdAt: event.createdAt?.toISOString?.() ?? event.createdAt ?? null,
+            eventFamily: event.eventFamily,
+            sessionId: event.sessionId,
             payload: event.payload,
           }));
         const runArtifacts = artifacts
@@ -1279,6 +1521,43 @@ export function registerAdminRoutes(
     );
 
     return { ticket, runs: ticketRuns, sessions: ticketSessions, runProjections };
+  });
+
+  app.get("/api/admin/runs/:runId/artifacts/:artifactKey", async (request, reply) => {
+    const { runId, artifactKey } = request.params as { runId: string; artifactKey: string };
+
+    const [artifact] = await db
+      .select()
+      .from(workflowArtifacts)
+      .where(
+        and(
+          eq(workflowArtifacts.runId, runId),
+          eq(workflowArtifacts.artifactKey, artifactKey),
+        ),
+      )
+      .limit(1);
+
+    if (!artifact) {
+      return reply.status(404).send({ error: "Artifact not found" });
+    }
+
+    try {
+      const raw = await readFile(artifact.path);
+      const text = raw.toString("utf-8");
+      const maxChars = 200_000;
+      return {
+        artifactKey: artifact.artifactKey,
+        artifactType: artifact.artifactType,
+        contentType: artifact.contentType,
+        path: artifact.path,
+        sizeBytes: artifact.sizeBytes ?? raw.length,
+        truncated: text.length > maxChars,
+        content: text.length > maxChars ? `${text.slice(0, maxChars)}\n... [truncated]` : text,
+      };
+    } catch (error) {
+      logger.error({ runId, artifactKey, error }, "Failed to read workflow artifact");
+      return reply.status(500).send({ error: "Artifact content could not be loaded" });
+    }
   });
 
   // --- Live Output SSE ---
@@ -1357,7 +1636,7 @@ export function registerAdminRoutes(
             .orderBy(desc(agentSessions.createdAt))
             .limit(1);
 
-          const runTerminal = !!latestRun && ["pr_created", "resolved", "failed"].includes(latestRun.status);
+          const runTerminal = !!latestRun && ["pr_created", "resolved", "answered", "failed"].includes(latestRun.status);
           const sessionTerminal = !!latestSession && ["completed", "failed", "awaiting_input"].includes(latestSession.status);
           return runTerminal || sessionTerminal;
         },

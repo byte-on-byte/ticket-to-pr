@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shlex
 import time
 import uuid
 from typing import AsyncIterator
@@ -134,6 +135,8 @@ class DockerEnvironment(DevEnvironment):
         await self._exec(f'git config --global user.email "{git_user_email}"')
 
         # Set up credential helper for pushing
+        home_result = await self._exec('printf %s "$HOME"')
+        home_dir = home_result.stdout.strip() or "/root"
         if git_token:
             await self._exec(
                 f"git config --global credential.helper '!f() {{ echo \"protocol=https\"; echo \"host=github.com\"; echo \"username=x-access-token\"; echo \"password={git_token}\"; }}; f'"
@@ -141,24 +144,25 @@ class DockerEnvironment(DevEnvironment):
             # Authenticate gh CLI
             await self._exec(f"echo '{git_token}' | gh auth login --with-token 2>/dev/null || true")
 
-            # Write .env.agent for agent tools (sourced by run_command)
-            env_lines = [
-                'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"',
-                f"export GITHUB_TOKEN={git_token}",
-            ]
-            if env_vars:
-                for k, v in env_vars.items():
-                    env_lines.append(f"export {k}={v}")
-            env_content = "\n".join(env_lines) + "\n"
-            import base64
-            encoded = base64.b64encode(env_content.encode()).decode()
-            await self._exec(f"echo '{encoded}' | base64 -d > {self._work_dir}/.env.agent")
-        elif env_vars:
-            env_lines = [f"export {k}={v}" for k, v in env_vars.items()]
-            env_content = "\n".join(env_lines) + "\n"
-            import base64
-            encoded = base64.b64encode(env_content.encode()).decode()
-            await self._exec(f"echo '{encoded}' | base64 -d > {self._work_dir}/.env.agent")
+        # Write .env.agent for agent tools (sourced by run_command)
+        env_lines = [
+            f'export PATH="{home_dir}/.local/bin:/usr/local/bin:$PATH"',
+            f"export GIT_CONFIG_GLOBAL={shlex.quote(f'{home_dir}/.gitconfig')}",
+            f"export GIT_AUTHOR_NAME={shlex.quote(git_user_name)}",
+            f"export GIT_AUTHOR_EMAIL={shlex.quote(git_user_email)}",
+            f"export GIT_COMMITTER_NAME={shlex.quote(git_user_name)}",
+            f"export GIT_COMMITTER_EMAIL={shlex.quote(git_user_email)}",
+        ]
+        if git_token:
+            env_lines.append(f"export GITHUB_TOKEN={shlex.quote(git_token)}")
+            env_lines.append(f"export GH_TOKEN={shlex.quote(git_token)}")
+        if env_vars:
+            for k, v in env_vars.items():
+                env_lines.append(f"export {k}={shlex.quote(str(v))}")
+        env_content = "\n".join(env_lines) + "\n"
+        import base64
+        encoded = base64.b64encode(env_content.encode()).decode()
+        await self._exec(f"echo '{encoded}' | base64 -d > {self._work_dir}/.env.agent")
 
         # Clone repos
         for repo_url, branch in repos:
@@ -235,9 +239,10 @@ class DockerEnvironment(DevEnvironment):
             raise FileNotFoundError(f"File not found: {path}")
         return result.stdout
 
-    async def write_file(self, path: str, content: str) -> None:
+    async def write_file(self, path: str, content: str | bytes) -> None:
         import base64
-        encoded = base64.b64encode(content.encode()).decode()
+        raw = content if isinstance(content, bytes) else content.encode()
+        encoded = base64.b64encode(raw).decode()
         full_path = f"{self._work_dir}/{path}"
         await self._exec(f"mkdir -p $(dirname {full_path})")
         await self._exec(f"echo '{encoded}' | base64 -d > {full_path}")

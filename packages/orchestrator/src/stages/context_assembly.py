@@ -49,7 +49,6 @@ class ContextAssemblyStage(PipelineStage):
                 f"find {subdir} -type f -not -path '*/.git/*' | head -100"
             )
             if result.exit_code == 0:
-                context_parts.append(f"## File structure\n{result.stdout}")
                 all_files.extend(result.stdout.strip().split("\n"))
 
         ctx.assembled_context = "\n\n".join(context_parts)

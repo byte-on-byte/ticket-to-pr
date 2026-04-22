@@ -13,6 +13,86 @@ import type { CredentialResolver } from "../../services/credential-resolver.js";
 import type { TenantResolver } from "../../services/tenant-resolver.js";
 import { tenants } from "../../db/schema.js";
 import { logger, type Logger } from "../../shared/logger.js";
+import {
+  resolveConfiguredTenantId,
+  resolveOperationalTenantId,
+} from "../../services/tenant-context.js";
+
+const GCHAT_DRAFT_KEYS = [
+  "draftMode",
+  "draftStep",
+  "draftGcpProjectId",
+  "draftOauthClientId",
+  "draftOauthClientSecret",
+] as const;
+
+type GChatDraftKey = (typeof GCHAT_DRAFT_KEYS)[number];
+
+type GChatDraft = {
+  mode: string | null;
+  step: number;
+  gcpProjectId: string;
+  oauthClientId: string;
+  oauthClientSecret: string;
+};
+
+type ThreadHistoryMode = "none" | "session" | "offline";
+
+function stripDraftCredentials(
+  credentials: Record<string, string>,
+): Record<string, string> {
+  const next = { ...credentials };
+  for (const key of GCHAT_DRAFT_KEYS) {
+    delete next[key];
+  }
+  return next;
+}
+
+async function resolveStoredCredentials(
+  credentialResolver: CredentialResolver | null,
+  tenantId: string,
+): Promise<Record<string, string>> {
+  if (!credentialResolver) {
+    return {};
+  }
+  return credentialResolver.resolveStored("gchat", tenantId);
+}
+
+function extractDraft(
+  credentials: Record<string, string>,
+): GChatDraft | null {
+  const mode = credentials.draftMode ?? null;
+  const step = Number.parseInt(credentials.draftStep ?? "1", 10);
+  const gcpProjectId = credentials.draftGcpProjectId ?? "";
+  const oauthClientId = credentials.draftOauthClientId ?? "";
+  const oauthClientSecret = credentials.draftOauthClientSecret ?? "";
+
+  if (!mode && !gcpProjectId && !oauthClientId && !oauthClientSecret) {
+    return null;
+  }
+
+  return {
+    mode,
+    step: Number.isFinite(step) && step > 0 ? step : 1,
+    gcpProjectId,
+    oauthClientId,
+    oauthClientSecret,
+  };
+}
+
+function applyDraft(
+  credentials: Record<string, string>,
+  draft: GChatDraft,
+): Record<string, string> {
+  return {
+    ...stripDraftCredentials(credentials),
+    draftMode: draft.mode ?? "",
+    draftStep: String(draft.step),
+    draftGcpProjectId: draft.gcpProjectId,
+    draftOauthClientId: draft.oauthClientId,
+    draftOauthClientSecret: draft.oauthClientSecret,
+  };
+}
 
 export class GChatProvider implements IntegrationProvider {
   readonly manifest: IntegrationManifest = {
@@ -70,6 +150,46 @@ export class GChatProvider implements IntegrationProvider {
   }
 
   registerRoutes(app: FastifyInstance): void {
+    app.get("/api/admin/integrations/gchat/draft", async (request, reply) => {
+      const query = request.query as { tenantId?: string } | undefined;
+      const tenantId = query?.tenantId ?? await this.getDefaultTenantId();
+      const stored = await resolveStoredCredentials(this.credentialResolver, tenantId);
+
+      return reply.send({
+        draft: extractDraft(stored),
+      });
+    });
+
+    app.post("/api/admin/integrations/gchat/draft", async (request, reply) => {
+      const body = request.body as {
+        tenantId?: string;
+        mode?: string | null;
+        step?: number;
+        gcpProjectId?: string;
+        oauthClientId?: string;
+        oauthClientSecret?: string;
+      };
+      const tenantId = body?.tenantId ?? await this.getDefaultTenantId();
+      const draft: GChatDraft = {
+        mode: body?.mode ?? null,
+        step: body?.step ?? 1,
+        gcpProjectId: body?.gcpProjectId ?? "",
+        oauthClientId: body?.oauthClientId ?? "",
+        oauthClientSecret: body?.oauthClientSecret ?? "",
+      };
+
+      const stored = await resolveStoredCredentials(this.credentialResolver, tenantId);
+
+      if (this.credentialResolver) {
+        await this.credentialResolver.store("gchat", tenantId, applyDraft(stored, draft));
+      }
+
+      return reply.send({
+        success: true,
+        draft,
+      });
+    });
+
     // POST /api/admin/integrations/gchat/upload-service-account — file upload fallback
     app.post("/api/admin/integrations/gchat/upload-service-account", async (request, reply) => {
       const log = logger.child({ integration: "gchat", flow: "upload-sa" });
@@ -97,7 +217,9 @@ export class GChatProvider implements IntegrationProvider {
         // Auto-generate webhook token if not provided
         const webhookToken = randomBytes(32).toString("hex");
 
+        const stored = await resolveStoredCredentials(this.credentialResolver, tenantId);
         const credentials: Record<string, string> = {
+          ...stripDraftCredentials(stored),
           serviceAccountKey: keyJson,
           gcpProjectId: parsed.project_id,
           webhookToken,
@@ -135,12 +257,14 @@ export class GChatProvider implements IntegrationProvider {
         gcpProjectId?: string;
         oauthClientId?: string;
         oauthClientSecret?: string;
+        redirectUri?: string;
       };
       const log = logger.child({ integration: "gchat", flow: "oauth-exchange" });
 
       const code = body?.code;
       const tenantId = body?.tenantId ?? await this.getDefaultTenantId();
       const gcpProjectId = body?.gcpProjectId;
+      const redirectUri = body?.redirectUri || new URL(this.config.SERVICE_BASE_URL ?? `http://localhost:${this.config.PORT ?? 3000}`).origin;
 
       if (!code) {
         return reply.status(400).send({ error: "Authorization code is required" });
@@ -163,7 +287,7 @@ export class GChatProvider implements IntegrationProvider {
             code,
             client_id: clientId,
             client_secret: clientSecret,
-            redirect_uri: "postmessage",
+            redirect_uri: redirectUri,
             grant_type: "authorization_code",
           }).toString(),
         });
@@ -181,14 +305,17 @@ export class GChatProvider implements IntegrationProvider {
 
         const webhookToken = randomBytes(32).toString("hex");
 
+        const stored = await resolveStoredCredentials(this.credentialResolver, tenantId);
         const credentials: Record<string, string> = {
+          ...stripDraftCredentials(stored),
           googleAccessToken: tokenData.access_token,
           oauthClientId: clientId,
           oauthClientSecret: clientSecret,
-          webhookToken,
+          webhookToken: stored.webhookToken || webhookToken,
         };
-        if (tokenData.refresh_token) {
-          credentials.googleRefreshToken = tokenData.refresh_token;
+        const refreshToken = tokenData.refresh_token || stored.oauthRefreshToken || stored.googleRefreshToken;
+        if (refreshToken) {
+          credentials.oauthRefreshToken = refreshToken;
         }
 
         if (this.credentialResolver) {
@@ -209,31 +336,43 @@ export class GChatProvider implements IntegrationProvider {
 
             return reply.send({
               success: true,
-              message: automationResult.success
-                ? automationResult.message
-                : `OAuth succeeded but GCP setup failed: ${automationResult.message}`,
+              message: this.buildOauthSuccessMessage(
+                automationResult.success
+                  ? automationResult.message
+                  : `OAuth succeeded but GCP setup failed: ${automationResult.message}`,
+                refreshToken ? "offline" : "session",
+              ),
               webhookInfo: automationResult.credentials
                 ? {
-                    token: automationResult.credentials.webhookToken ?? webhookToken,
+                    token: automationResult.credentials.webhookToken ?? credentials.webhookToken,
                     projectId: gcpProjectId,
                   }
-                : { token: webhookToken, projectId: gcpProjectId },
+                : { token: credentials.webhookToken, projectId: gcpProjectId },
+              threadHistoryMode: refreshToken ? "offline" : "session",
               manualSteps: automationResult.manualSteps,
             });
           } catch (err) {
             log.error({ error: err }, "GCP automation failed after OAuth");
             return reply.send({
               success: true,
-              message: "OAuth succeeded but GCP automation failed. You can retry from the dashboard.",
-              webhookInfo: { token: webhookToken, projectId: gcpProjectId },
+              message: this.buildOauthSuccessMessage(
+                "OAuth succeeded but GCP automation failed. You can retry from the dashboard.",
+                refreshToken ? "offline" : "session",
+              ),
+              webhookInfo: { token: credentials.webhookToken, projectId: gcpProjectId },
+              threadHistoryMode: refreshToken ? "offline" : "session",
             });
           }
         }
 
         return reply.send({
           success: true,
-          message: "Google OAuth connected!",
-          webhookInfo: { token: webhookToken },
+          message: this.buildOauthSuccessMessage(
+            "Google OAuth connected!",
+            refreshToken ? "offline" : "session",
+          ),
+          webhookInfo: { token: credentials.webhookToken },
+          threadHistoryMode: refreshToken ? "offline" : "session",
         });
       } catch (err) {
         log.error({ error: err }, "GChat OAuth exchange error");
@@ -375,7 +514,9 @@ export class GChatProvider implements IntegrationProvider {
     const webhookToken = randomBytes(32).toString("hex");
 
     // Store credentials
+    const stored = await resolveStoredCredentials(this.credentialResolver, tenantId);
     const credentials: Record<string, string> = {
+      ...stripDraftCredentials(stored),
       serviceAccountKey,
       gcpProjectId: projectId,
       webhookToken,
@@ -414,6 +555,8 @@ export class GChatProvider implements IntegrationProvider {
       !!creds.serviceAccountKey || !!creds.serviceAccountKeyPath || !!this.config.GCHAT_SERVICE_ACCOUNT_KEY_PATH;
     const hasWebhookToken =
       !!creds.webhookToken || !!this.config.GCHAT_WEBHOOK_TOKEN;
+    const threadHistoryMode = this.getThreadHistoryMode(creds);
+    const hasThreadReadAuth = threadHistoryMode !== "none";
 
     if (!hasServiceAccount && !hasWebhookToken) {
       return {
@@ -429,8 +572,16 @@ export class GChatProvider implements IntegrationProvider {
         const parsed = JSON.parse(creds.serviceAccountKey);
         return {
           healthy: true,
-          message: `Connected with service account ${parsed.client_email ?? "unknown"}`,
-          details: { projectId: parsed.project_id },
+          message: hasThreadReadAuth
+            ? threadHistoryMode === "offline"
+              ? `Connected with service account ${parsed.client_email ?? "unknown"} and durable Google thread-read access`
+              : `Connected with service account ${parsed.client_email ?? "unknown"} and temporary Google thread-read access`
+            : `Connected with service account ${parsed.client_email ?? "unknown"}; thread history reads need Google user auth or admin-approved app read scope`,
+          details: {
+            projectId: parsed.project_id,
+            threadHistoryEnabled: hasThreadReadAuth,
+            threadHistoryMode,
+          },
           checkedAt: new Date().toISOString(),
         };
       } catch {
@@ -446,8 +597,13 @@ export class GChatProvider implements IntegrationProvider {
     return {
       healthy: hasServiceAccount && hasWebhookToken,
       message: hasServiceAccount && hasWebhookToken
-        ? "Google Chat configured via environment variables"
+        ? hasThreadReadAuth
+          ? threadHistoryMode === "offline"
+            ? "Google Chat configured via environment variables with durable thread-history access"
+            : "Google Chat configured via environment variables with temporary thread-history access"
+          : "Google Chat configured via environment variables; thread history reads need additional auth"
         : "Partial configuration — check service account and webhook token",
+      details: { threadHistoryEnabled: hasThreadReadAuth, threadHistoryMode },
       checkedAt: new Date().toISOString(),
     };
   }
@@ -480,18 +636,30 @@ export class GChatProvider implements IntegrationProvider {
     }
   }
 
-  /** Look up the first active tenant (the GitHub org) instead of falling back to "default". */
+  /** Resolve the current operational tenant for guided setup flows. */
   private async getDefaultTenantId(): Promise<string> {
-    try {
-      const [first] = await this.db
-        .select({ tenantId: tenants.tenantId })
-        .from(tenants)
-        .where(eq(tenants.status, "active"))
-        .limit(1);
-      if (first) return first.tenantId;
-    } catch {
-      // Table might not exist yet
+    return resolveOperationalTenantId(this.db, {
+      configuredTenantId: resolveConfiguredTenantId(this.config),
+    });
+  }
+
+  private getThreadHistoryMode(credentials: Record<string, string>): ThreadHistoryMode {
+    if (credentials.oauthRefreshToken || credentials.googleRefreshToken) {
+      return "offline";
     }
-    return "default";
+    if (credentials.googleAccessToken) {
+      return "session";
+    }
+    return "none";
+  }
+
+  private buildOauthSuccessMessage(baseMessage: string, mode: ThreadHistoryMode): string {
+    if (mode === "offline") {
+      return `${baseMessage} Thread history will keep working after the current browser session ends.`;
+    }
+    if (mode === "session") {
+      return `${baseMessage} Thread history is available for the current Google session, but reconnecting with fresh consent may still be needed for long-lived offline access.`;
+    }
+    return baseMessage;
   }
 }

@@ -87,10 +87,17 @@ export class SlackProvider implements IntegrationProvider {
         const client = new SlackClient(token);
         const result = await client.authTest();
         if (result.ok) {
+          const channelAccess = await client.checkChannelAccess();
           return {
             healthy: true,
-            message: `Connected to workspace: ${result.team ?? "unknown"}`,
-            details: { team: result.team },
+            message: channelAccess.ok
+              ? `Connected to workspace: ${result.team ?? "unknown"} with channel/thread access`
+              : `Connected to workspace: ${result.team ?? "unknown"}; thread history reads need additional scopes or channel membership (${channelAccess.error ?? "unknown_error"})`,
+            details: {
+              team: result.team,
+              threadHistoryEnabled: channelAccess.ok,
+              threadAccessError: channelAccess.ok ? null : (channelAccess.error ?? "unknown_error"),
+            },
             checkedAt: new Date().toISOString(),
           };
         }

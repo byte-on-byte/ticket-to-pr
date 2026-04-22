@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import AsyncIterator
 
+FileContent = str | bytes
+
 
 class EnvironmentBackend(str, Enum):
     LOCAL = "local"
@@ -130,7 +132,7 @@ class DevEnvironment(ABC):
         ...
 
     @abstractmethod
-    async def write_file(self, path: str, content: str) -> None:
+    async def write_file(self, path: str, content: FileContent) -> None:
         """Write a file to the environment workspace."""
         ...
 

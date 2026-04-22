@@ -30,7 +30,6 @@
         <button class="navbar-tab" :class="{ active: activeTab === 'webhooks' }" @click="setTab('webhooks')">Webhooks</button>
         <button class="navbar-tab" :class="{ active: activeTab === 'agents' }" @click="setTab('agents')">Agents</button>
         <button class="navbar-tab" :class="{ active: activeTab === 'environments' }" @click="setTab('environments')">Environments</button>
-        <button class="navbar-tab" :class="{ active: activeTab === 'sessions' }" @click="setTab('sessions')">Sessions</button>
         <a href="/admin/jobs/" class="navbar-tab">Jobs</a>
       </div>
 
@@ -212,7 +211,8 @@
           <div class="repos-header">
             <div style="display: flex; align-items: center; gap: 0.75rem;">
               <h2 style="font-size: 1.125rem; font-weight: 600;">Repositories</h2>
-              <span class="stat-pill" x-show="stats.totalCount > 0" x-text="stats.activeCount + ' active'"></span>
+              <span class="stat-pill" x-show="stats.totalCount > 0" x-text="stats.selectedCount + ' selected'"></span>
+              <span class="stat-pill stat-pill-muted" x-show="stats.totalCount > 0" x-text="stats.activeCount + ' accessible'"></span>
               <span class="stat-pill stat-pill-muted" x-show="stats.totalCount > 0" x-text="stats.profiledCount + ' profiled'"></span>
             </div>
             <a
@@ -227,6 +227,10 @@
             </a>
           </div>
 
+          <div class="alert alert-info" style="margin-bottom: 1rem;">
+            GitHub controls which repos the app can access. Your selection here controls which repos we index and use during ticket-to-PR resolution.
+          </div>
+
           <!-- Search + filter bar -->
           <div style="display: flex; gap: 0.75rem; margin-bottom: 1rem; align-items: center; flex-wrap: wrap;">
             <input
@@ -237,9 +241,15 @@
             >
             <div style="display: flex; gap: 0.25rem;">
               <button class="btn btn-sm" :class="statusFilter === 'all' ? 'btn-primary' : 'btn-secondary'" @click="statusFilter = 'all'">All</button>
-              <button class="btn btn-sm" :class="statusFilter === 'active' ? 'btn-primary' : 'btn-secondary'" @click="statusFilter = 'active'">Active</button>
-              <button class="btn btn-sm" :class="statusFilter === 'inactive' ? 'btn-primary' : 'btn-secondary'" @click="statusFilter = 'inactive'">Inactive</button>
+              <button class="btn btn-sm" :class="statusFilter === 'selected' ? 'btn-primary' : 'btn-secondary'" @click="statusFilter = 'selected'">Selected</button>
+              <button class="btn btn-sm" :class="statusFilter === 'unselected' ? 'btn-primary' : 'btn-secondary'" @click="statusFilter = 'unselected'">Unselected</button>
             </div>
+          </div>
+
+          <div style="display: flex; gap: 0.75rem; margin-bottom: 1rem; align-items: center; flex-wrap: wrap;">
+            <button class="btn btn-primary btn-sm" :disabled="selectionBusy || selectedRepoIds.length === 0" @click="updateSelection(true)">Enable + Index Selected</button>
+            <button class="btn btn-secondary btn-sm" :disabled="selectionBusy || selectedRepoIds.length === 0" @click="updateSelection(false)">Disable Selected</button>
+            <span class="card-description" x-text="selectedRepoIds.length ? selectedRepoIds.length + ' repos selected' : 'No repos selected'"></span>
           </div>
 
           <!-- Repos table -->
@@ -248,9 +258,13 @@
               <table class="repos-table">
                 <thead>
                   <tr>
+                    <th style="width: 40px;">
+                      <input type="checkbox" :checked="allVisibleSelected" @change="toggleSelectAllVisible()">
+                    </th>
                     <th>Repository</th>
                     <th>Branch</th>
-                    <th>Status</th>
+                    <th>Access</th>
+                    <th>Selected</th>
                     <th>Profiled</th>
                     <th>Description</th>
                   </tr>
@@ -258,6 +272,9 @@
                 <template x-for="repo in repos" :key="repo.id">
                   <tbody>
                     <tr class="repo-row" @click="toggleDetail(repo.id)" style="cursor: pointer;">
+                      <td @click.stop>
+                        <input type="checkbox" :checked="selectedRepoIds.includes(repo.id)" @change="toggleRepoSelection(repo.id)">
+                      </td>
                       <td>
                         <a
                           :href="'https://github.com/' + repo.repoFullName"
@@ -275,7 +292,16 @@
                           :class="repo.isActive ? 'status-connected' : 'status-not_configured'"
                         >
                           <span class="dot"></span>
-                          <span x-text="repo.isActive ? 'Active' : 'Inactive'"></span>
+                          <span x-text="repo.isActive ? 'Accessible' : 'Removed'"></span>
+                        </span>
+                      </td>
+                      <td>
+                        <span
+                          class="status-badge"
+                          :class="repo.isSelected ? 'status-connected' : 'status-configured'"
+                        >
+                          <span class="dot"></span>
+                          <span x-text="repo.isSelected ? 'Selected' : 'Not selected'"></span>
                         </span>
                       </td>
                       <td>
@@ -289,7 +315,7 @@
                       <td style="color: var(--text-muted); max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" x-text="repo.description || '-'"></td>
                     </tr>
                     <tr class="repo-row-detail" x-show="expandedRepoId === repo.id">
-                      <td colspan="5">
+                      <td colspan="7">
                         <div style="padding: 0.5rem 0;">
                           <strong style="font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted);">Profile JSON</strong>
                           <pre class="repo-profile-json" x-text="JSON.stringify(repo.profile, null, 2)"></pre>
@@ -456,6 +482,9 @@
                             <div>
                               <h4 style="margin-bottom: 0.5rem;">Step 2: OAuth Consent Screen</h4>
                               <p class="card-description" style="margin-bottom: 1rem;">If you haven't already, set up an OAuth consent screen for your project.</p>
+                              <div class="alert alert-info" style="margin-bottom: 1rem;">
+                                Working in project <strong x-text="gcpProjectId"></strong>.
+                              </div>
                               <ol style="margin: 0 0 1rem 1.25rem; line-height: 1.8; color: var(--text);">
                                 <li>Click the button below to open the consent screen page</li>
                                 <li>If prompted, select <strong>Internal</strong> (for Workspace) or <strong>External</strong></li>
@@ -511,6 +540,13 @@
                               </button>
                             </div>
                           </template>
+                          <div style="display: flex; align-items: center; gap: 0.75rem; margin-top: 1rem;">
+                            <button class="btn btn-secondary" @click="saveDraft(true)" :disabled="draftSaving">
+                              <span x-show="!draftSaving">Save Progress</span>
+                              <span x-show="draftSaving">Saving...</span>
+                            </button>
+                            <span x-show="draftSaved" class="help-text">Progress saved.</span>
+                          </div>
                         </div>
                       </template>
                     </div>
@@ -614,6 +650,11 @@
 
       <!-- ── Tab: Agents ──────────────────────────────── -->
       <div x-show="!loading && activeTab === 'agents'" class="tab-content">
+        <template x-if="phase1RuntimeV2 && codexOnlyOnboardingV1 && !defaultRuntimeProfile">
+          <div class="alert alert-info" style="margin-bottom: 1rem;">
+            Choose the default Codex runtime profile below before connecting Codex. The skills and MCP servers you select here are what the runtime mounts into each run.
+          </div>
+        </template>
         <div class="integration-grid">
           <template x-for="integration in codingAgentIntegrations" :key="integration.id">
             <div class="integration-card" :data-testid="integration.id === 'codex' ? 'agent-card-codex' : null">
@@ -847,62 +888,241 @@
             <div class="card-header" style="margin-bottom: 1rem;">
               <div>
                 <div class="card-title">Runtime Profiles</div>
-                <div class="card-description">Catalog and tenant profiles for the Codex runtime.</div>
+                <div class="card-description">Choose the skills and MCP servers that should be available to each Codex runtime profile.</div>
               </div>
-              <div style="display: flex; gap: 0.5rem; align-items: center;">
-                <span class="stat-pill" x-text="runtimeCatalog.skills.length + ' skills'"></span>
-                <span class="stat-pill stat-pill-muted" x-text="runtimeCatalog.plugins.length + ' plugins'"></span>
-              </div>
-            </div>
-
-            <div class="integration-grid" style="margin-bottom: 1rem;">
-              <div class="integration-card">
-                <div class="card-title" style="margin-bottom: 0.5rem;">Available Skills</div>
-                <div style="display: flex; flex-wrap: wrap; gap: 0.5rem;">
-                  <template x-for="skill in runtimeCatalog.skills" :key="skill.slug">
-                    <span class="stat-pill" x-text="skill.name"></span>
-                  </template>
-                </div>
-              </div>
-              <div class="integration-card">
-                <div class="card-title" style="margin-bottom: 0.5rem;">Available Plugins</div>
-                <div style="display: flex; flex-wrap: wrap; gap: 0.5rem;">
-                  <template x-for="plugin in runtimeCatalog.plugins" :key="plugin.slug">
-                    <span class="stat-pill" x-text="plugin.name"></span>
-                  </template>
-                </div>
+              <div class="runtime-badge-row">
+                <span class="stat-pill" x-text="installedRuntimeSkills.length + ' installed skills'"></span>
+                <span class="stat-pill stat-pill-muted" x-text="installedRuntimeMcpServers.length + ' installed MCPs'"></span>
               </div>
             </div>
+            <div class="runtime-panel-note">
+              Everything here is saved to the managed Codex runtime for this tenant. Your personal <code>~/.codex</code> config is left alone.
+            </div>
 
-            <div style="display: grid; gap: 0.75rem; margin-bottom: 1rem;">
-              <template x-for="profile in runtimeProfiles" :key="profile.id">
-                <div class="integration-card" :data-testid="profile.profileKey === 'default' ? 'runtime-profile-row-default' : null" @click="selectRuntimeProfile(profile)" style="cursor: pointer;">
-                  <div class="card-header">
-                    <div>
-                      <div class="card-title">
-                        <span x-text="profile.profileKey"></span>
-                        <span class="badge-active" x-show="profile.isDefault">Default</span>
-                      </div>
-                      <div class="card-description" x-text="profile.description || 'No description'"></div>
-                    </div>
-                    <button class="btn btn-secondary btn-sm" @click.stop="selectRuntimeProfile(profile)">Edit</button>
+            <div class="runtime-section-grid">
+              <div class="integration-card runtime-section-card" data-testid="runtime-skills-section">
+                <div class="runtime-section-header">
+                  <div>
+                    <div class="card-title">Skills</div>
+                    <div class="card-description">Add official Codex skills or create a custom skill directly from the UI.</div>
                   </div>
-                  <template x-if="profile.content">
-                    <div class="card-description" style="margin-top: 0.5rem;">
-                      <span x-text="profile.content.model || 'No model'"></span>
-                      <template x-if="(profile.content.skillBundles || []).length">
-                        <span x-text="' · Skills: ' + profile.content.skillBundles.join(', ')"></span>
-                      </template>
-                      <template x-if="(profile.content.pluginBundles || []).length">
-                        <span x-text="' · Plugins: ' + profile.content.pluginBundles.join(', ')"></span>
-                      </template>
+                </div>
+
+                <div class="form-group">
+                  <label>Installed Skills</label>
+                  <div class="runtime-chip-list">
+                    <template x-for="skill in installedRuntimeSkills" :key="skill.slug">
+                      <span class="stat-pill">
+                        <span x-text="skill.name"></span>
+                        <span style="opacity: 0.75;" x-text="' · ' + runtimeBundleSourceLabel(skill)"></span>
+                      </span>
+                    </template>
+                    <template x-if="installedRuntimeSkills.length === 0">
+                      <span class="runtime-empty-state">No skills installed yet.</span>
+                    </template>
+                  </div>
+                </div>
+
+                <div class="runtime-section-block">
+                  <div class="runtime-section-label">Official Skills</div>
+                  <div class="card-description">Search the free curated Codex skills catalog and add the ones you want to this tenant runtime.</div>
+                </div>
+
+                <div class="form-group">
+                  <label>Search Curated Skills</label>
+                  <input
+                    type="text"
+                    x-model="skillCatalogSearch"
+                    placeholder="Search curated skills"
+                    data-testid="skill-catalog-search"
+                  >
+                </div>
+
+                <div class="runtime-catalog-results">
+                  <template x-for="skill in filteredOpenAiSkills" :key="skill.slug">
+                    <div class="runtime-catalog-row">
+                      <div>
+                        <div class="runtime-catalog-title" x-text="skill.name"></div>
+                        <div class="card-description" x-text="skill.description || 'Official OpenAI skill'"></div>
+                      </div>
+                      <button
+                        class="btn btn-secondary btn-sm"
+                        type="button"
+                        :aria-label="'Add ' + skill.slug"
+                        @click="installOpenAiSkill(skill.slug)"
+                      >Add</button>
                     </div>
                   </template>
+                  <template x-if="filteredOpenAiSkills.length === 0">
+                    <span class="runtime-empty-state">No matching curated skills found.</span>
+                  </template>
                 </div>
-              </template>
+
+                <form class="runtime-section-block" data-testid="custom-runtime-skill-form" @submit.prevent="saveCustomSkill()">
+                  <div class="runtime-section-label">Custom Skill</div>
+                  <div class="card-description">Save a tenant-managed skill without touching any local config files.</div>
+                  <div class="form-group">
+                    <label>Skill Slug</label>
+                    <input type="text" x-model="runtimeSkillForm.slug" placeholder="incident-triage">
+                  </div>
+                  <div class="form-group">
+                    <label>Display Name (optional)</label>
+                    <input type="text" x-model="runtimeSkillForm.displayName" placeholder="Incident Triage">
+                  </div>
+                  <div class="form-group">
+                    <label>Description</label>
+                    <input type="text" x-model="runtimeSkillForm.description" placeholder="When this skill should be used">
+                  </div>
+                  <div class="form-group">
+                    <label>Instructions</label>
+                    <textarea x-model="runtimeSkillForm.instructions" rows="6" placeholder="Describe the workflow, checks, and expected output for this skill."></textarea>
+                  </div>
+                  <button class="btn btn-primary" type="submit">Save Skill</button>
+                </form>
+              </div>
+
+              <div class="integration-card runtime-section-card" data-testid="runtime-mcp-section">
+                <div class="runtime-section-header">
+                  <div>
+                    <div class="card-title">MCP</div>
+                    <div class="card-description">Search the official MCP registry or configure a custom MCP server directly from the UI.</div>
+                  </div>
+                </div>
+
+                <div class="form-group">
+                  <label>Installed MCP Servers</label>
+                  <div class="runtime-chip-list">
+                    <template x-for="server in installedRuntimeMcpServers" :key="server.slug">
+                      <span class="stat-pill">
+                        <span x-text="server.name"></span>
+                        <span style="opacity: 0.75;" x-text="' · ' + runtimeBundleSourceLabel(server)"></span>
+                      </span>
+                    </template>
+                    <template x-if="installedRuntimeMcpServers.length === 0">
+                      <span class="runtime-empty-state">No MCP servers installed yet.</span>
+                    </template>
+                  </div>
+                </div>
+
+                <div class="runtime-section-block">
+                  <div class="runtime-section-label">Registry Search</div>
+                  <div class="card-description">Search the free MCP Registry and add servers to this tenant runtime.</div>
+                </div>
+
+                <div class="form-group">
+                  <label>Search MCP Registry</label>
+                  <input
+                    type="text"
+                    x-model="mcpCatalogSearch"
+                    @input.debounce.300ms="searchRuntimeCapabilities()"
+                    placeholder="Search the official MCP registry"
+                    data-testid="mcp-catalog-search"
+                  >
+                </div>
+
+                <div class="runtime-catalog-results" data-testid="runtime-mcp-registry-results">
+                  <div class="runtime-empty-state" x-show="runtimeMcpRegistryLoading">Searching registry…</div>
+                  <template x-for="server in runtimeMcpRegistryResults" :key="server.slug + '-' + (server.sourceRef || '')">
+                    <div class="runtime-catalog-row">
+                      <div>
+                        <div class="runtime-catalog-title" x-text="server.name"></div>
+                        <div class="card-description" x-text="server.description || 'Official MCP registry result'"></div>
+                      </div>
+                      <button
+                        class="btn btn-secondary btn-sm"
+                        type="button"
+                        :aria-label="'Add registry server ' + server.slug"
+                        @click="installRegistryMcpServer(server)"
+                      >Add</button>
+                    </div>
+                  </template>
+                  <template x-if="!runtimeMcpRegistryLoading && mcpCatalogSearch.trim().length >= 2 && runtimeMcpRegistryResults.length === 0">
+                    <span class="runtime-empty-state">No installable MCP registry results yet. Try a broader search or add a custom MCP server below.</span>
+                  </template>
+                  <template x-if="mcpCatalogSearch.trim().length < 2">
+                    <span class="runtime-empty-state">Type at least 2 characters to search the official MCP registry.</span>
+                  </template>
+                </div>
+
+                <form class="runtime-section-block" data-testid="custom-runtime-mcp-form" @submit.prevent="saveCustomMcpServer()">
+                  <div class="runtime-section-label">Custom MCP Server</div>
+                  <div class="card-description">Configure a Codex MCP server directly from the UI. Use the advanced JSON field for extra keys like headers or env.</div>
+                  <div class="form-group">
+                    <label>MCP Slug</label>
+                    <input type="text" x-model="runtimeMcpForm.slug" placeholder="internal-docs">
+                  </div>
+                  <div class="form-group">
+                    <label>Display Name</label>
+                    <input type="text" x-model="runtimeMcpForm.displayName" placeholder="Internal Docs">
+                  </div>
+                  <div class="form-group">
+                    <label>Description</label>
+                    <input type="text" x-model="runtimeMcpForm.description" placeholder="What this server is for">
+                  </div>
+                  <div class="form-group">
+                    <label>Transport</label>
+                    <select x-model="runtimeMcpForm.transport" style="color: var(--text);">
+                      <option value="http">HTTP</option>
+                      <option value="stdio">stdio</option>
+                    </select>
+                  </div>
+                  <template x-if="runtimeMcpForm.transport === 'http'">
+                    <div class="form-group">
+                      <label>Server URL</label>
+                      <input type="text" x-model="runtimeMcpForm.url" placeholder="https://example.com/mcp">
+                    </div>
+                  </template>
+                  <template x-if="runtimeMcpForm.transport === 'stdio'">
+                    <div>
+                      <div class="form-group">
+                        <label>Command</label>
+                        <input type="text" x-model="runtimeMcpForm.command" placeholder="npx">
+                      </div>
+                      <div class="form-group">
+                        <label>Args</label>
+                        <input type="text" x-model="runtimeMcpForm.args" placeholder="-y, @playwright/mcp, --headless">
+                      </div>
+                    </div>
+                  </template>
+                  <div class="form-group">
+                    <label>Advanced JSON (optional)</label>
+                    <textarea x-model="runtimeMcpForm.advancedJson" rows="4" placeholder='{"headers":{"Authorization":"Bearer ..."}}'></textarea>
+                  </div>
+                  <button class="btn btn-primary" type="submit">Save MCP Server</button>
+                </form>
+              </div>
             </div>
 
-            <form class="integration-card" data-testid="runtime-profile-form" @submit.prevent="saveRuntimeProfile()">
+            <div class="runtime-profile-stack">
+              <div style="display: grid; gap: 0.75rem; margin-bottom: 1rem;">
+                <template x-for="profile in runtimeProfiles" :key="profile.id">
+                  <div class="integration-card runtime-profile-card" :data-testid="profile.profileKey === 'default' ? 'runtime-profile-row-default' : null" @click="selectRuntimeProfile(profile)" style="cursor: pointer;">
+                    <div class="card-header">
+                      <div>
+                        <div class="card-title">
+                          <span x-text="profile.profileKey"></span>
+                          <span class="badge-active" x-show="profile.isDefault">Default</span>
+                        </div>
+                        <div class="card-description" x-text="profile.description || 'No description'"></div>
+                      </div>
+                      <button class="btn btn-secondary btn-sm" @click.stop="selectRuntimeProfile(profile)">Edit</button>
+                    </div>
+                    <template x-if="profile.content">
+                      <div class="card-description runtime-profile-summary">
+                        <span x-text="profile.content.model || 'No model'"></span>
+                        <template x-if="(profile.content.skillBundles || []).length">
+                          <span x-text="' · Skills: ' + profile.content.skillBundles.join(', ')"></span>
+                        </template>
+                        <template x-if="(profile.content.mcpServers || []).length">
+                          <span x-text="' · MCP: ' + profile.content.mcpServers.join(', ')"></span>
+                        </template>
+                      </div>
+                    </template>
+                  </div>
+                </template>
+              </div>
+
+              <form class="integration-card runtime-profile-card" data-testid="runtime-profile-form" @submit.prevent="saveRuntimeProfile()">
               <div class="card-title" style="margin-bottom: 1rem;">
                 <span x-text="runtimeProfileForm && runtimeProfileForm.id ? 'Edit Runtime Profile' : 'New Runtime Profile'"></span>
               </div>
@@ -924,12 +1144,36 @@
 
               <div class="form-group">
                 <label>Skill Bundles</label>
-                <input type="text" x-model="runtimeProfileForm.skillBundles" placeholder="using-superpowers, browser-specs">
+                <div style="display: flex; flex-wrap: wrap; gap: 0.5rem;">
+                  <template x-for="skill in installedRuntimeSkills" :key="skill.slug">
+                    <label class="file-chip" style="cursor: pointer;">
+                      <input
+                        type="checkbox"
+                        :checked="runtimeProfileBundleSelected('skillBundles', skill.slug)"
+                        @change="toggleRuntimeProfileBundle('skillBundles', skill.slug)"
+                        style="margin-right: 0.35rem;"
+                      >
+                      <span x-text="skill.name"></span>
+                    </label>
+                  </template>
+                </div>
               </div>
 
               <div class="form-group">
-                <label>Plugin Bundles</label>
-                <input type="text" x-model="runtimeProfileForm.pluginBundles" placeholder="github, google-drive">
+                <label>MCP Servers</label>
+                <div style="display: flex; flex-wrap: wrap; gap: 0.5rem;">
+                  <template x-for="server in installedRuntimeMcpServers" :key="server.slug">
+                    <label class="file-chip" style="cursor: pointer;">
+                      <input
+                        type="checkbox"
+                        :checked="runtimeProfileBundleSelected('mcpServers', server.slug)"
+                        @change="toggleRuntimeProfileBundle('mcpServers', server.slug)"
+                        style="margin-right: 0.35rem;"
+                      >
+                      <span x-text="server.name"></span>
+                    </label>
+                  </template>
+                </div>
               </div>
 
               <div class="form-group">

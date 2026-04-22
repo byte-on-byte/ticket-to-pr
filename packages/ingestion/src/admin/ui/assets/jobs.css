@@ -272,8 +272,8 @@
 .pill-running, .pill-setup { color: var(--accent); background: rgba(99, 102, 241, 0.1); }
 .pill-running .pill-dot, .pill-setup .pill-dot { background: var(--accent); }
 
-.pill-pr_created, .pill-resolved { color: var(--success); background: rgba(34, 197, 94, 0.1); }
-.pill-pr_created .pill-dot, .pill-resolved .pill-dot { background: var(--success); }
+.pill-pr_created, .pill-resolved, .pill-answered { color: var(--success); background: rgba(34, 197, 94, 0.1); }
+.pill-pr_created .pill-dot, .pill-resolved .pill-dot, .pill-answered .pill-dot { background: var(--success); }
 
 .pill-failed { color: var(--error); background: rgba(239, 68, 68, 0.1); }
 .pill-failed .pill-dot { background: var(--error); }
@@ -557,6 +557,119 @@
   justify-content: space-between;
 }
 
+.transcript-viewer {
+  background: var(--stream-bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  max-height: 720px;
+  overflow-y: auto;
+  padding: 0.75rem;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.transcript-entry {
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02);
+  padding: 0.75rem;
+}
+
+[data-theme="light"] .transcript-entry {
+  border-color: rgba(9, 30, 66, 0.08);
+  background: rgba(9, 30, 66, 0.02);
+}
+
+.transcript-entry.transcript-prompt {
+  border-color: rgba(99, 102, 241, 0.24);
+  background: rgba(99, 102, 241, 0.08);
+}
+
+.transcript-entry.transcript-result {
+  border-color: rgba(34, 197, 94, 0.24);
+  background: rgba(34, 197, 94, 0.08);
+}
+
+.transcript-entry.transcript-error,
+.transcript-entry.transcript-stderr {
+  border-color: rgba(239, 68, 68, 0.24);
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.transcript-entry.transcript-command,
+.transcript-entry.transcript-mcp,
+.transcript-entry.transcript-tool {
+  border-color: rgba(148, 163, 184, 0.18);
+}
+
+.transcript-entry-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.5rem;
+}
+
+.transcript-entry-title-group {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.transcript-entry-label {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--stream-narration);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+[data-theme="light"] .transcript-entry-label {
+  background: rgba(9, 30, 66, 0.08);
+}
+
+.transcript-entry-meta,
+.transcript-entry-time {
+  color: var(--stream-ts);
+  font-size: 0.6875rem;
+}
+
+.transcript-command,
+.transcript-body,
+.transcript-output {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: "SF Mono", "Fira Code", "Cascadia Code", monospace;
+  line-height: 1.6;
+  font-size: 0.75rem;
+}
+
+.transcript-command {
+  color: var(--stream-cmd-text);
+}
+
+.transcript-body {
+  color: var(--stream-narration);
+}
+
+.transcript-output {
+  margin-top: 0.625rem;
+  padding-top: 0.625rem;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--stream-output-text);
+}
+
+[data-theme="light"] .transcript-output {
+  border-top-color: rgba(9, 30, 66, 0.08);
+}
+
 .log-viewer {
   background: var(--log-bg);
   border: 1px solid var(--border);
@@ -570,6 +683,23 @@
   white-space: pre-wrap;
   word-break: break-all;
   color: var(--text);
+}
+
+.log-summary {
+  background: color-mix(in srgb, var(--panel) 82%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.625rem 0.75rem;
+  margin-bottom: 0.75rem;
+  display: grid;
+  gap: 0.25rem;
+}
+
+.log-summary-row {
+  font-size: 0.6875rem;
+  color: var(--text-muted);
+  font-family: "SF Mono", "Fira Code", "Cascadia Code", monospace;
+  word-break: break-word;
 }
 
 /* Files changed */
@@ -603,6 +733,101 @@
   color: var(--text);
 }
 
+.file-chip-button {
+  cursor: pointer;
+}
+
+.command-list {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.timeline-list {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.timeline-row {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.75rem;
+  background: var(--bg-card);
+}
+
+.timeline-row-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.5rem;
+}
+
+.timeline-row-time {
+  font-size: 0.6875rem;
+  color: var(--text-muted);
+}
+
+.timeline-row-summary {
+  font-size: 0.8125rem;
+  color: var(--text);
+  line-height: 1.5;
+}
+
+.timeline-row-meta {
+  margin-top: 0.5rem;
+  color: var(--text-muted);
+}
+
+.command-card,
+.artifact-viewer {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.75rem;
+  background: var(--bg-card);
+}
+
+.command-card-header,
+.artifact-viewer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.5rem;
+}
+
+.command-status {
+  font-size: 0.6875rem;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.command-text,
+.artifact-viewer-body,
+.command-output-preview {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  font-family: "SF Mono", "Fira Code", monospace;
+}
+
+.command-text {
+  color: var(--stream-cmd-text);
+}
+
+.command-output-preview {
+  color: var(--text-muted);
+  border-top: 1px solid var(--border);
+  margin-top: 0.5rem;
+  padding-top: 0.5rem;
+}
+
+.artifact-viewer {
+  margin-top: 0.75rem;
+}
+
 /* Description */
 .desc-section {
   margin-bottom: 1.5rem;
@@ -626,6 +851,46 @@
   border-radius: 6px;
   padding: 0.75rem;
   white-space: pre-wrap;
+}
+
+.thread-list {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.thread-message {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.75rem;
+}
+
+.thread-message-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.5rem;
+}
+
+.thread-author {
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.thread-timestamp {
+  font-size: 0.6875rem;
+  color: var(--text-muted);
+}
+
+.thread-message-body {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  font-family: "SF Mono", "Fira Code", monospace;
+  color: var(--text);
 }
 
 /* Pagination */
@@ -744,6 +1009,7 @@
 .activity-failed { background: rgba(239, 68, 68, 0.05); color: var(--error); }
 .activity-completed { background: rgba(34, 197, 94, 0.05); color: var(--success); }
 .activity-resolved { background: rgba(56, 189, 248, 0.05); color: #38bdf8; }
+.activity-answered { background: rgba(34, 197, 94, 0.05); color: var(--success); }
 
 /* Log tab switcher */
 .log-tabs {
@@ -851,7 +1117,7 @@
 /* Tool marker — badge showing which tool is being called */
 .stream-line.sl-tool-marker {
   padding: 0;
-  margin-top: 0.375rem;
+  margin-top: 0.5rem;
 }
 
 .sl-tool-badge {
@@ -859,7 +1125,7 @@
   align-items: center;
   gap: 4px;
   padding: 2px 8px 2px 4px;
-  margin: 0.25rem 0.75rem;
+  margin: 0.125rem 0.75rem;
   background: var(--stream-tool-bg);
   border: 1px solid var(--stream-tool-border);
   border-radius: 4px;
@@ -885,7 +1151,7 @@
 
 /* Tool command line — shows what command/file is being used */
 .stream-line.sl-tool-cmd {
-  padding: 0 0.75rem 0 1.5rem;
+  padding: 0 0.75rem 0.125rem 1.5rem;
 }
 
 .sl-cmd-line {
@@ -905,9 +1171,16 @@
 
 /* Tool output — dimmer, indented result text */
 .stream-line.sl-tool-output {
-  padding: 0 0.75rem 0 1.5rem;
+  padding: 0 0.75rem 0.125rem 1.5rem;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.command-meta {
+  font-size: 0.625rem;
+  color: var(--text-muted);
+  margin: 0.125rem 0 0.375rem;
+  font-family: "SF Mono", "Fira Code", "Cascadia Code", monospace;
 }
 
 .sl-output-text {

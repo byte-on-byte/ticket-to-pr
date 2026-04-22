@@ -45,6 +45,32 @@ def _make_mock_registry(repos=None):
     return mock
 
 
+GENERIC_UI_REPOS = [
+    {
+        "name": "acme/zeroish-landing-page",
+        "description": "A marketing website for Zeroish that features waitlist registration and contact forms.",
+        "default_branch": "main",
+        "profile": {
+            "purpose": "A marketing website for Zeroish.",
+            "common_issue_types": ["Form data not persisted"],
+        },
+        "lint_command": "npm run lint",
+        "test_command": None,
+    },
+    {
+        "name": "acme/mock-visa-interview",
+        "description": "A full-stack mock interview coach web application.",
+        "default_branch": "main",
+        "profile": {
+            "purpose": "A mock interview product.",
+            "common_issue_types": ["Speech transcription latency"],
+        },
+        "lint_command": "npm run lint",
+        "test_command": None,
+    },
+]
+
+
 class TestRepoResolverStage:
     @pytest.mark.asyncio
     async def test_always_runs(self):
@@ -102,6 +128,77 @@ class TestRepoResolverStage:
 
         assert result.needs_input is True
         assert "acme/web-app" in result.pending_question
+        assert result.target_repos == []
+
+    @pytest.mark.asyncio
+    async def test_generic_ticket_needs_input_when_high_confidence_has_no_repo_evidence(self):
+        """High confidence alone should not auto-route a generic ticket across many repos."""
+        stage = RepoResolverStage()
+        ctx = PipelineContext(
+            ticket_id="test-generic-ui",
+            tenant_id="acme",
+            classification=TicketClassification.UNKNOWN,
+            title="How does the mobile CTA behave?",
+            description="Answer from the codebase and explain what happens on small screens.",
+        )
+
+        mock_registry = _make_mock_registry()
+        mock_registry.llm_resolve_multi.return_value = [
+            ("acme/web-app", 0.95),
+        ]
+
+        with patch("src.stages.repo_resolver.RepoRegistry") as MockRegistry:
+            MockRegistry.return_value = mock_registry
+            result = await stage.execute(ctx)
+
+        assert result.needs_input is True
+        assert "which repo" in result.pending_question.lower()
+        assert result.target_repos == []
+
+    @pytest.mark.asyncio
+    async def test_explicit_repo_mention_bypasses_generic_repo_evidence_guard(self):
+        stage = RepoResolverStage()
+        ctx = PipelineContext(
+            ticket_id="test-explicit-ui",
+            tenant_id="acme",
+            classification=TicketClassification.UNKNOWN,
+            title="acme/web-app mobile CTA behavior",
+            description="Please explain the current behavior.",
+        )
+
+        mock_registry = _make_mock_registry()
+        mock_registry.llm_resolve_multi.return_value = [
+            ("acme/web-app", 0.95),
+        ]
+
+        with patch("src.stages.repo_resolver.RepoRegistry") as MockRegistry:
+            MockRegistry.return_value = mock_registry
+            result = await stage.execute(ctx)
+
+        assert result.needs_input is False
+        assert result.target_repos == ["acme/web-app"]
+
+    @pytest.mark.asyncio
+    async def test_generic_ticket_ignores_false_overlap_from_common_issue_stopwords(self):
+        stage = RepoResolverStage()
+        ctx = PipelineContext(
+            ticket_id="test-generic-stopwords",
+            tenant_id="acme",
+            classification=TicketClassification.UNKNOWN,
+            title="Phase1 generic repo-routing check",
+            description="How does the mobile CTA behave on small screens? Please answer from the codebase and do not open a PR unless a code change is actually needed.",
+        )
+
+        mock_registry = _make_mock_registry(repos=GENERIC_UI_REPOS)
+        mock_registry.llm_resolve_multi.return_value = [
+            ("acme/zeroish-landing-page", 0.8),
+        ]
+
+        with patch("src.stages.repo_resolver.RepoRegistry") as MockRegistry:
+            MockRegistry.return_value = mock_registry
+            result = await stage.execute(ctx)
+
+        assert result.needs_input is True
         assert result.target_repos == []
 
     @pytest.mark.asyncio
@@ -235,6 +332,42 @@ class TestRepoResolverStage:
         # Still below threshold even with hint
         assert result.needs_input is True
         assert result.target_repos == []
+
+    @pytest.mark.asyncio
+    async def test_uses_codex_api_key_when_openai_credentials_are_missing(self):
+        stage = RepoResolverStage()
+        ctx = PipelineContext(
+            ticket_id="test-codex-fallback",
+            tenant_id="acme",
+            classification=TicketClassification.BUG,
+        )
+
+        mock_registry = _make_mock_registry()
+        mock_registry.llm_resolve_multi.return_value = [
+            ("acme/web-app", 0.95),
+        ]
+
+        mock_db_session = AsyncMock()
+        mock_session_ctx = AsyncMock()
+        mock_session_ctx.__aenter__.return_value = mock_db_session
+        mock_session_ctx.__aexit__.return_value = False
+
+        with patch("src.stages.repo_resolver.RepoRegistry") as MockRegistry, \
+             patch("src.db.session.async_session_factory", return_value=mock_session_ctx), \
+             patch(
+                 "src.services.credential_reader.CredentialReader.get_credentials",
+                 new_callable=AsyncMock,
+             ) as mock_get_credentials:
+            MockRegistry.return_value = mock_registry
+            mock_get_credentials.side_effect = [
+                None,
+                {"apiKey": "sk-codex-tenant"},
+            ]
+
+            result = await stage.execute(ctx)
+
+        assert result.target_repos == ["acme/web-app"]
+        assert mock_registry.llm_resolve_multi.call_args.kwargs["openai_api_key"] == "sk-codex-tenant"
 
     @pytest.mark.asyncio
     async def test_empty_registry_raises(self):

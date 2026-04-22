@@ -1,4 +1,8 @@
-import type { OutputChannel, OutputPayload } from "./types.js";
+import type {
+  OutputChannel,
+  OutputDispatchResult,
+  OutputPayload,
+} from "./types.js";
 import { logger } from "../shared/logger.js";
 
 export class OutputRegistry {
@@ -13,10 +17,15 @@ export class OutputRegistry {
     return [...this.channels];
   }
 
-  async dispatch(payload: OutputPayload): Promise<void> {
+  async dispatch(payload: OutputPayload): Promise<OutputDispatchResult> {
     const applicableChannels = this.channels.filter((ch) =>
       ch.canHandle(payload),
     );
+    const dispatchResult: OutputDispatchResult = {
+      attemptedChannels: applicableChannels.map((channel) => channel.channelId),
+      successfulChannels: [],
+      failures: [],
+    };
 
     logger.info(
       {
@@ -40,11 +49,16 @@ export class OutputRegistry {
     for (const ch of actionChannels) {
       try {
         await ch.deliver(payload);
+        dispatchResult.successfulChannels.push(ch.channelId);
       } catch (err) {
         logger.error(
           { channelId: ch.channelId, error: err, ticketId: payload.ticketId },
           "Output channel delivery failed",
         );
+        dispatchResult.failures.push({
+          channelId: ch.channelId,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     }
 
@@ -65,7 +79,15 @@ export class OutputRegistry {
           },
           "Output channel delivery failed",
         );
+        dispatchResult.failures.push({
+          channelId: channel.channelId,
+          error: result.reason instanceof Error ? result.reason.message : String(result.reason),
+        });
+      } else {
+        dispatchResult.successfulChannels.push(channel.channelId);
       }
     }
+
+    return dispatchResult;
   }
 }

@@ -13,6 +13,7 @@ import { runBaseUrlStep } from "./steps/base-url.js";
 import { runOpenAiKeyStep } from "./steps/orchestrator.js";
 import { runCompleteStep } from "./steps/complete.js";
 import { tenants, environmentConfigs } from "../db/schema.js";
+import { resolveOperationalTenantId } from "../services/tenant-context.js";
 
 export interface SetupOptions {
   nonInteractive?: boolean;
@@ -126,17 +127,7 @@ export async function runSetup(
     await stateManager.save(state);
 
     // Resolve tenant ID for storing the key in the DB
-    let openaiTenantId: string | undefined;
-    try {
-      const [first] = await db
-        .select({ tenantId: tenants.tenantId })
-        .from(tenants)
-        .where(eq(tenants.status, "active"))
-        .limit(1);
-      openaiTenantId = first?.tenantId ?? "default";
-    } catch {
-      openaiTenantId = "default";
-    }
+    const openaiTenantId = await resolveOperationalTenantId(db);
 
     await runOpenAiKeyStep(state, credentialResolver, openaiTenantId);
     state.completedSteps.push(4);
@@ -156,12 +147,15 @@ export async function runSetup(
  * Kept as-is for backwards compatibility.
  */
 async function runNonInteractiveSetup(
-  _db: NodePgDatabase<any>,
+  db: NodePgDatabase<any>,
   config: Config,
   registry: IntegrationRegistry,
   credentialResolver: CredentialResolver,
 ): Promise<void> {
-  const tenantId = config.ZENDESK_TENANT_ID ?? config.GCHAT_TENANT_ID ?? config.SLACK_TENANT_ID ?? "default";
+  const { resolveConfiguredTenantId, resolveOperationalTenantId } = await import("../services/tenant-context.js");
+  const tenantId = await resolveOperationalTenantId(db, {
+    configuredTenantId: resolveConfiguredTenantId(config),
+  });
 
   info("Running in non-interactive mode");
   info(`Tenant ID: ${tenantId}`);
@@ -292,7 +286,7 @@ async function runNonInteractiveSetup(
       await credentialResolver.store(agent.id, tenantId, credentials);
 
       // Set active coding agent
-      await _db
+      await db
         .update(tenants)
         .set({ activeCodingAgent: agent.id, updatedAt: new Date() })
         .where(eq(tenants.tenantId, tenantId));
@@ -356,20 +350,20 @@ async function runNonInteractiveSetup(
 
       if (hasRequiredFields) {
         // Unset existing defaults
-        const existing = await _db
+        const existing = await db
           .select()
           .from(environmentConfigs)
           .where(eq(environmentConfigs.tenantId, tenantId));
         for (const cfg of existing) {
           if (cfg.isDefault) {
-            await _db
+            await db
               .update(environmentConfigs)
               .set({ isDefault: false, updatedAt: new Date() })
               .where(eq(environmentConfigs.id, cfg.id));
           }
         }
 
-        await _db.insert(environmentConfigs).values({
+        await db.insert(environmentConfigs).values({
           tenantId,
           backend: envBackend,
           name: nameMap[envBackend] || envBackend,

@@ -14,19 +14,22 @@ from src.runtime.catalog import RuntimeCatalog
 class FakePhase1Environment:
     def __init__(self, working_dir: str) -> None:
         self._working_dir = working_dir
-        self.write_calls: list[tuple[str, str]] = []
+        self.write_calls: list[tuple[str, str | bytes]] = []
+        self.result_files: dict[str, str] = {}
 
     @property
     def working_dir(self) -> str:
         return self._working_dir
 
-    async def write_file(self, path: str, content: str) -> None:
+    async def write_file(self, path: str, content: str | bytes) -> None:
         self.write_calls.append((path, content))
 
     async def read_file(self, path: str) -> str:
-        if path == "_result.json":
+        if path in self.result_files:
+            return self.result_files[path]
+        if path.endswith("/artifacts/result.json"):
             return json.dumps({"outcome": "resolved", "response": "done"})
-        raise FileNotFoundError(path)
+        raise RuntimeError(f"path '{self._working_dir}/{path}' does not exist")
 
     async def run_command(self, _cmd: str, timeout: int = 300) -> CommandResult:
         return CommandResult(stdout="", stderr="", exit_code=0)
@@ -45,14 +48,10 @@ async def test_run_phase1_runtime_persists_runtime_spec_and_events(
 
     codex_home = tmp_path / "codex-home-template"
     (codex_home / "skills").mkdir(parents=True, exist_ok=True)
-    (codex_home / "plugins").mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr("src.workflows.control_plane.settings.codex_home_template", str(codex_home))
 
     db_session = AsyncMock()
-    catalog = RuntimeCatalog.from_paths(
-        skills_dir=codex_home / "skills",
-        plugins_dir=codex_home / "plugins",
-    )
+    catalog = RuntimeCatalog.from_paths(skills_dir=codex_home / "skills")
     environment = FakePhase1Environment(str(tmp_path / "workspace"))
 
     async def fake_load_runtime_profile(_db_session, *, tenant_id: str, runtime_profile_id: str | None):
@@ -63,13 +62,17 @@ async def test_run_phase1_runtime_persists_runtime_spec_and_events(
             "runtimeProfileId": "profile-1",
             "model": "gpt-5-codex",
             "skillBundles": [],
-            "pluginBundles": [],
         }
 
     monkeypatch.setattr(
         "src.workflows.control_plane.load_runtime_profile",
         fake_load_runtime_profile,
     )
+
+    streamed_chunks: list[StreamChunk] = []
+
+    async def capture_chunk(chunk: StreamChunk) -> None:
+        streamed_chunks.append(chunk)
 
     result = await run_phase1_runtime(
         job_data={
@@ -85,11 +88,140 @@ async def test_run_phase1_runtime_persists_runtime_spec_and_events(
         catalog=catalog,
         prompt="Implement the fix and write _result.json",
         attempt=0,
+        on_chunk=capture_chunk,
     )
 
     assert result.runtime_spec.id
-    assert result.event_stats["captured"] == 2
-    assert result.event_stats["persisted"] == 2
-    assert result.event_stats["lastSequence"] == 2
+    assert result.event_stats["captured"] == 3
+    assert result.event_stats["persisted"] == 3
+    assert result.event_stats["lastSequence"] == 3
     assert "runtime-spec" in result.artifact_keys
     assert "codex-output" in result.artifact_keys
+    assert "outcome" in result.artifact_keys
+    assert "result" in result.artifact_keys
+    assert streamed_chunks[0].text == "[Agent]"
+    assert "codex exec" in streamed_chunks[1].text
+
+
+@pytest.mark.asyncio
+async def test_run_phase1_runtime_surfaces_result_detection_events(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from src.workflows.control_plane import run_phase1_runtime
+
+    codex_home = tmp_path / "codex-home-template"
+    (codex_home / "skills").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("src.workflows.control_plane.settings.codex_home_template", str(codex_home))
+
+    class ResultAwareEnvironment(FakePhase1Environment):
+        async def run_command_streaming(self, _cmd: str, timeout: int = 1800):
+            yield StreamChunk(text='{"type":"result.file.detected","path":"/remote/workspace/.ttpr/runtime-123/artifacts/result.json"}\n', stream="stdout")
+            yield StreamChunk(text='{"type":"codex.process.terminated_after_result","signal":"TERM","path":"/remote/workspace/.ttpr/runtime-123/artifacts/result.json"}\n', stream="stdout")
+            yield StreamChunk(text='{"type":"codex.exit","exit_code":0}\n', stream="stdout")
+
+    db_session = AsyncMock()
+    catalog = RuntimeCatalog.from_paths(skills_dir=codex_home / "skills")
+    environment = ResultAwareEnvironment(str(tmp_path / "workspace"))
+
+    async def fake_load_runtime_profile(_db_session, *, tenant_id: str, runtime_profile_id: str | None):
+        assert tenant_id == "tenant-1"
+        assert runtime_profile_id is None
+        return {
+            "id": "profile-1",
+            "runtimeProfileId": "profile-1",
+            "model": "gpt-5-codex",
+            "skillBundles": [],
+        }
+
+    monkeypatch.setattr(
+        "src.workflows.control_plane.load_runtime_profile",
+        fake_load_runtime_profile,
+    )
+
+    streamed_chunks: list[StreamChunk] = []
+
+    async def capture_chunk(chunk: StreamChunk) -> None:
+        streamed_chunks.append(chunk)
+
+    await run_phase1_runtime(
+        job_data={
+            "runId": "55555555-5555-5555-5555-555555555555",
+            "sessionId": "66666666-6666-6666-6666-666666666666",
+            "tenantId": "tenant-1",
+            "environmentBackend": "local",
+            "environmentConfig": {},
+            "agentCredentials": {},
+        },
+        environment=environment,
+        db_session=db_session,
+        catalog=catalog,
+        prompt="Answer the question and write _result.json",
+        attempt=0,
+        on_chunk=capture_chunk,
+    )
+
+    assert streamed_chunks[0].text == "[Agent]"
+    assert "codex exec" in streamed_chunks[1].text
+    assert [chunk.text for chunk in streamed_chunks[2:]] == [
+        "[Agent]",
+        "  result file detected at /remote/workspace/.ttpr/runtime-123/artifacts/result.json",
+        "[Agent]",
+        "  Codex process terminated after result was written (TERM)",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_phase1_runtime_cleans_up_ephemeral_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from src.workflows.control_plane import run_phase1_runtime
+
+    codex_home = tmp_path / "codex-home-template"
+    (codex_home / "skills").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("src.workflows.control_plane.settings.codex_home_template", str(codex_home))
+
+    ephemeral_workspace = tmp_path / "phase1-workspace"
+    monkeypatch.setattr(
+        "src.workflows.control_plane.tempfile.mkdtemp",
+        lambda prefix: str(ephemeral_workspace),
+    )
+
+    db_session = AsyncMock()
+    catalog = RuntimeCatalog.from_paths(skills_dir=codex_home / "skills")
+    environment = FakePhase1Environment(str(tmp_path / "remote-workspace"))
+
+    async def fake_load_runtime_profile(_db_session, *, tenant_id: str, runtime_profile_id: str | None):
+        assert tenant_id == "tenant-1"
+        assert runtime_profile_id is None
+        return {
+            "id": "profile-1",
+            "runtimeProfileId": "profile-1",
+            "model": "gpt-5-codex",
+            "skillBundles": [],
+        }
+
+    monkeypatch.setattr(
+        "src.workflows.control_plane.load_runtime_profile",
+        fake_load_runtime_profile,
+    )
+
+    assert not ephemeral_workspace.exists()
+    await run_phase1_runtime(
+        job_data={
+            "runId": "33333333-3333-3333-3333-333333333333",
+            "sessionId": "44444444-4444-4444-4444-444444444444",
+            "tenantId": "tenant-1",
+            "environmentBackend": "local",
+            "environmentConfig": {},
+            "agentCredentials": {},
+        },
+        environment=environment,
+        db_session=db_session,
+        catalog=catalog,
+        prompt="Implement the fix and write _result.json",
+        attempt=0,
+    )
+
+    assert not ephemeral_workspace.exists()

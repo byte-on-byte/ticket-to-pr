@@ -15,10 +15,21 @@ import {
   isUrlVerification,
   mapSlackToNormalized,
 } from "./mapper.js";
-import { SlackClient } from "./client.js";
+import { SlackClient, type SlackThreadMessage } from "./client.js";
 import { detectFollowUp } from "../../services/follow-up-detector.js";
 import type { TenantResolver } from "../../services/tenant-resolver.js";
 import type { CredentialResolver } from "../../services/credential-resolver.js";
+import { resolveWebhookTenantId } from "../../services/tenant-context.js";
+import { describeImage } from "../shared/image-describer.js";
+import {
+  firstMeaningfulThreadMessage,
+  latestHumanReplyBody,
+  sourceCreatedAtOrNow,
+} from "../shared/thread-context.js";
+import {
+  combineThreadContext,
+  loadLatestStoredThreadSnapshot,
+} from "../shared/thread-snapshot.js";
 
 /**
  * Verify Slack request signature (HMAC-SHA256).
@@ -49,6 +60,37 @@ export function verifySlackSignature(
   }
 }
 
+export async function resolveSlackSigningSecretForRequest(
+  config: Config,
+  db: NodePgDatabase<any>,
+  credentialResolver: CredentialResolver | null,
+  options: {
+    teamId?: string;
+    requestTenantId?: string;
+  },
+): Promise<string | null> {
+  if (config.SLACK_SIGNING_SECRET) {
+    return config.SLACK_SIGNING_SECRET;
+  }
+  if (!credentialResolver) {
+    return null;
+  }
+
+  const tenantId = await resolveWebhookTenantId(db, {
+    explicitTenantId: config.SLACK_TENANT_ID,
+    requestTenantId: options.requestTenantId,
+    sourceType: "slack",
+    sourceIdentifier: options.teamId,
+  });
+
+  if (!tenantId) {
+    return null;
+  }
+
+  const creds = await credentialResolver.resolve("slack", tenantId);
+  return creds.signingSecret || null;
+}
+
 export class SlackSource implements TicketSource {
   readonly sourceType = "slack" as const;
   private client: SlackClient | null;
@@ -69,45 +111,17 @@ export class SlackSource implements TicketSource {
 
   /**
    * Resolve the signing secret — from env var first, then from DB credentials.
-   * Uses source_connections to map Slack team_id → tenant before looking up creds.
    */
-  private async resolveSigningSecret(teamId?: string): Promise<string | null> {
-    if (this.config.SLACK_SIGNING_SECRET) {
-      return this.config.SLACK_SIGNING_SECRET;
-    }
-    if (!this.credentialResolver) return null;
-
-    // Resolve the tenant for this Slack workspace via source_connections
-    let tenantId = this.config.SLACK_TENANT_ID;
-    if (!tenantId && teamId) {
-      const { sourceConnections } = await import("../../db/schema.js");
-      const [conn] = await this.db
-        .select({ tenantId: sourceConnections.tenantId })
-        .from(sourceConnections)
-        .where(
-          and(
-            eq(sourceConnections.sourceType, "slack"),
-            eq(sourceConnections.sourceIdentifier, teamId),
-          ),
-        )
-        .limit(1);
-      if (conn) tenantId = conn.tenantId;
-    }
-
-    if (!tenantId) {
-      // Fall back to first active tenant
-      const { tenants: tenantsTable } = await import("../../db/schema.js");
-      const [first] = await this.db
-        .select({ tenantId: tenantsTable.tenantId })
-        .from(tenantsTable)
-        .where(eq(tenantsTable.status, "active"))
-        .limit(1);
-      if (!first) return null;
-      tenantId = first.tenantId;
-    }
-
-    const creds = await this.credentialResolver.resolve("slack", tenantId);
-    return creds.signingSecret || null;
+  private async resolveSigningSecret(
+    teamId?: string,
+    requestTenantId?: string,
+  ): Promise<string | null> {
+    return resolveSlackSigningSecretForRequest(
+      this.config,
+      this.db,
+      this.credentialResolver,
+      { teamId, requestTenantId },
+    );
   }
 
   /**
@@ -138,7 +152,12 @@ export class SlackSource implements TicketSource {
       }
 
       // Verify HMAC-SHA256 signature — resolve secret from env or DB
-      const signingSecret = await this.resolveSigningSecret();
+      const teamId =
+        typeof request.body === "object" && request.body
+          ? (request.body as { team_id?: string }).team_id
+          : undefined;
+      const requestTenantId = (request.query as Record<string, string>)?.tenantId;
+      const signingSecret = await this.resolveSigningSecret(teamId, requestTenantId);
       if (!signingSecret) {
         throw new WebhookVerificationError("Slack signing secret not configured");
       }
@@ -168,7 +187,7 @@ export class SlackSource implements TicketSource {
 
       // Resolve tenant via TenantResolver using team_id
       const resolved = await this.tenantResolver.resolve("slack", envelope.team_id, {
-        explicitTenantId: this.config.SLACK_TENANT_ID,
+        explicitTenantId: this.config.SLACK_TENANT_ID ?? requestTenantId,
         metadata: { slack_team: envelope.team_id },
       });
 
@@ -200,6 +219,12 @@ export class SlackSource implements TicketSource {
       // Fetch thread context
       const channel = normalized.replyMetadata?.slack_channel as string | undefined;
       const threadTs = normalized.replyMetadata?.slack_thread_ts as string | undefined;
+      const storedThread = await loadLatestStoredThreadSnapshot(this.db, {
+        tenantId: normalized.tenantId,
+        source: normalized.source,
+        threadId: normalized.threadId,
+      });
+      let threadContextSource = storedThread.length > 0 ? "stored_snapshot" : "message_only";
 
       if (client && channel && threadTs) {
         try {
@@ -211,14 +236,19 @@ export class SlackSource implements TicketSource {
               "Fetched Slack thread messages",
             );
 
-            // Replace thread with full context
-            normalized.thread = threadMessages;
-
-            // Use first message for title/description
-            const firstMessage = threadMessages[0];
-            const lines = firstMessage.body.split("\n");
-            normalized.title = lines[0].substring(0, 200);
-            normalized.description = firstMessage.body;
+            // Preserve media and attachment context in thread bodies.
+            const enrichedThread = await this.enrichWithAttachmentContext(
+              threadMessages,
+              client,
+              resolved.tenantId,
+            );
+            const combined = combineThreadContext({
+              currentThread: normalized.thread,
+              providerThread: enrichedThread,
+              storedThread,
+            });
+            normalized.thread = combined.thread;
+            threadContextSource = combined.source;
           }
         } catch (err) {
           logger.warn(
@@ -227,6 +257,28 @@ export class SlackSource implements TicketSource {
           );
         }
       }
+
+      if (threadContextSource === "stored_snapshot") {
+        const combined = combineThreadContext({
+          currentThread: normalized.thread,
+          storedThread,
+        });
+        normalized.thread = combined.thread;
+        threadContextSource = combined.source;
+      }
+
+      const firstMessage = firstMeaningfulThreadMessage(normalized.thread);
+      const latestReply = latestHumanReplyBody(normalized.thread, normalized.description);
+
+      if (firstMessage) {
+        const lines = firstMessage.body.split("\n");
+        normalized.title = lines[0].substring(0, 200);
+      }
+      normalized.description = latestReply;
+      normalized.replyMetadata = {
+        ...(normalized.replyMetadata ?? {}),
+        thread_context_source: threadContextSource,
+      };
 
       // Persist
       await this.db.insert(tickets).values({
@@ -237,8 +289,10 @@ export class SlackSource implements TicketSource {
         title: normalized.title,
         description: normalized.description,
         tags: normalized.tags,
+        thread: normalized.thread,
         threadId: normalized.threadId,
         replyMetadata: normalized.replyMetadata,
+        createdAt: sourceCreatedAtOrNow(normalized.createdAt),
       }).onConflictDoNothing();
 
       // Check for awaiting_input session (resume flow)
@@ -250,7 +304,7 @@ export class SlackSource implements TicketSource {
           });
           await resumeQueue.add("resume", {
             sessionId: awaitingSession.sessionId,
-            userAnswer: normalized.description,
+            userAnswer: latestHumanReplyBody(normalized.thread, normalized.description),
             ticketId: awaitingSession.ticketId,
             tenantId: normalized.tenantId,
             agentBackend: awaitingSession.agentBackend,
@@ -296,6 +350,62 @@ export class SlackSource implements TicketSource {
     }
 
     return this.client.fetchThreadReplies(channel, threadTs);
+  }
+
+  private async enrichWithAttachmentContext(
+    messages: SlackThreadMessage[],
+    client: SlackClient,
+    tenantId?: string,
+  ): Promise<ThreadMessage[]> {
+    const enriched: ThreadMessage[] = [];
+
+    for (const msg of messages) {
+      let body = msg.body;
+
+      if (msg.attachments?.length) {
+        for (const att of msg.attachments) {
+          const label = att.contentName ?? att.name ?? "attachment";
+          const isImage = att.contentType?.startsWith("image/");
+
+          if (!isImage) {
+            body += `\n[Attachment: ${label}${att.contentType ? ` (${att.contentType})` : ""}]`;
+            continue;
+          }
+
+          if (!att.downloadUrl || !att.contentType) {
+            body += `\n[Image attachment: ${label}]`;
+            continue;
+          }
+
+          try {
+            const imageBuffer = await client.downloadAttachment(att.downloadUrl);
+            const description = await describeImage(
+              imageBuffer,
+              att.contentType,
+              this.config,
+              this.credentialResolver,
+              tenantId,
+            );
+            body += `\n[Image: ${description}]`;
+          } catch (err) {
+            logger.warn(
+              { attachment: label, error: err },
+              "Failed to process Slack image attachment",
+            );
+            body += `\n[Image attachment: ${label} — description unavailable]`;
+          }
+        }
+      }
+
+      enriched.push({
+        author: msg.author,
+        body,
+        timestamp: msg.timestamp,
+        isAgent: msg.isAgent,
+      });
+    }
+
+    return enriched;
   }
 
   private async checkAwaitingInput(

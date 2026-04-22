@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
+import textwrap
 import time
 import uuid
 from typing import AsyncIterator
@@ -27,6 +29,7 @@ class E2BEnvironment(DevEnvironment):
 
     def __init__(self) -> None:
         self._sandbox: Sandbox | None = None
+        self._home_dir: str = "/home/user"
         self._work_dir: str = "/home/user/workspace"
         self._environment_id: str = ""
         self._config: dict = {}
@@ -146,6 +149,7 @@ class E2BEnvironment(DevEnvironment):
         # Configure git
         self._exec(f'git config --global user.name "{git_user_name}"')
         self._exec(f'git config --global user.email "{git_user_email}"')
+        self._exec(f"mkdir -p {self._home_dir}/.local/bin")
 
         if git_token:
             self._exec(
@@ -153,22 +157,31 @@ class E2BEnvironment(DevEnvironment):
                 f"'!f() {{ echo \"protocol=https\"; echo \"host=github.com\"; "
                 f"echo \"username=x-access-token\"; echo \"password={git_token}\"; }}; f'"
             )
+            self._install_github_cli_shim()
             self._exec(
+                f'PATH="{self._home_dir}/.local/bin:/usr/local/bin:$PATH" '
                 f"echo '{git_token}' | gh auth login --with-token 2>/dev/null || true"
             )
 
-            # Write .env.agent for agent tools (include user-local bin for CLI installs)
-            env_lines = [
-                'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"',
-                f"export GITHUB_TOKEN={git_token}",
-            ]
-            if env_vars:
-                for k, v in env_vars.items():
-                    env_lines.append(f"export {k}={v}")
-            self._sandbox.files.write(
-                f"{self._work_dir}/.env.agent",
-                "\n".join(env_lines) + "\n",
-            )
+        # Write .env.agent for agent tools (include absolute paths so HOME remapping is safe)
+        env_lines = [
+            f'export PATH="{self._home_dir}/.local/bin:/usr/local/bin:$PATH"',
+            f"export GIT_CONFIG_GLOBAL={shlex.quote(f'{self._home_dir}/.gitconfig')}",
+            f"export GIT_AUTHOR_NAME={shlex.quote(git_user_name)}",
+            f"export GIT_AUTHOR_EMAIL={shlex.quote(git_user_email)}",
+            f"export GIT_COMMITTER_NAME={shlex.quote(git_user_name)}",
+            f"export GIT_COMMITTER_EMAIL={shlex.quote(git_user_email)}",
+        ]
+        if git_token:
+            env_lines.append(f"export GITHUB_TOKEN={shlex.quote(git_token)}")
+            env_lines.append(f"export GH_TOKEN={shlex.quote(git_token)}")
+        if env_vars:
+            for k, v in env_vars.items():
+                env_lines.append(f"export {k}={shlex.quote(str(v))}")
+        self._sandbox.files.write(
+            f"{self._work_dir}/.env.agent",
+            "\n".join(env_lines) + "\n",
+        )
 
         # Clone repos
         for repo_url, branch in repos:
@@ -276,11 +289,15 @@ class E2BEnvironment(DevEnvironment):
             content = self._sandbox.files.read(f"{self._work_dir}/{path}")
             return content
         except Exception as e:
-            if "not found" in str(e).lower() or "no such file" in str(e).lower():
+            if (
+                "not found" in str(e).lower()
+                or "no such file" in str(e).lower()
+                or "does not exist" in str(e).lower()
+            ):
                 raise FileNotFoundError(f"File not found: {path}")
             raise
 
-    async def write_file(self, path: str, content: str) -> None:
+    async def write_file(self, path: str, content: str | bytes) -> None:
         if not self._sandbox:
             raise RuntimeError("E2B sandbox not provisioned")
         # Ensure parent directory exists
@@ -322,3 +339,164 @@ class E2BEnvironment(DevEnvironment):
                 stderr=e.stderr or "",
                 exit_code=e.exit_code,
             )
+
+    def _install_github_cli_shim(self) -> None:
+        if not self._sandbox:
+            raise RuntimeError("E2B sandbox not provisioned")
+
+        shim_paths = [
+            f"{self._home_dir}/.local/bin/gh",
+            "/usr/local/bin/gh",
+        ]
+        shim = textwrap.dedent(
+            """\
+            #!/usr/bin/env bash
+            set -euo pipefail
+
+            cmd="${1:-}"
+            if [ $# -gt 0 ]; then
+              shift
+            fi
+
+            token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+            if [ -z "$token" ]; then
+              echo "GH_TOKEN or GITHUB_TOKEN is required" >&2
+              exit 1
+            fi
+
+            resolve_repo() {
+              python3 - <<'PY'
+            import re
+            import subprocess
+            import sys
+
+            origin = subprocess.check_output(
+                ["git", "config", "--get", "remote.origin.url"],
+                text=True,
+            ).strip()
+            origin = re.sub(r"^https://x-access-token:[^@]+@github\\.com/", "https://github.com/", origin)
+            match = re.search(r"github\\.com[:/]+([^/]+/[^/.]+?)(?:\\.git)?$", origin)
+            if not match:
+                raise SystemExit("Unable to resolve GitHub repository from remote.origin.url")
+            print(match.group(1))
+            PY
+            }
+
+            github_api() {
+              local method="$1"
+              local url="$2"
+              local payload="${3:-}"
+              if [ -n "$payload" ]; then
+                curl -fsSL -X "$method" \
+                  -H "Authorization: token $token" \
+                  -H "Accept: application/vnd.github+json" \
+                  "$url" \
+                  -d "$payload"
+              else
+                curl -fsSL -X "$method" \
+                  -H "Authorization: token $token" \
+                  -H "Accept: application/vnd.github+json" \
+                  "$url"
+              fi
+            }
+
+            if [ "$cmd" = "auth" ] && [ "${1:-}" = "login" ]; then
+              cat >/dev/null || true
+              exit 0
+            fi
+
+            if [ "$cmd" = "pr" ] && [ "${1:-}" = "create" ]; then
+              shift
+              title=""
+              body=""
+              draft="false"
+              base=""
+              head=""
+              while [ $# -gt 0 ]; do
+                case "$1" in
+                  --title)
+                    title="${2:-}"
+                    shift 2
+                    ;;
+                  --body)
+                    body="${2:-}"
+                    shift 2
+                    ;;
+                  --base)
+                    base="${2:-}"
+                    shift 2
+                    ;;
+                  --head)
+                    head="${2:-}"
+                    shift 2
+                    ;;
+                  --draft)
+                    draft="true"
+                    shift
+                    ;;
+                  *)
+                    shift
+                    ;;
+                esac
+              done
+              repo="$(resolve_repo)"
+              if [ -z "$head" ]; then
+                head="$(git rev-parse --abbrev-ref HEAD)"
+              fi
+              if [ -z "$base" ]; then
+                base="$(git remote show origin | awk '/HEAD branch/ {print $NF}' | head -n1)"
+              fi
+              if [ -z "$base" ]; then
+                base="main"
+              fi
+              payload="$(python3 - "$title" "$head" "$base" "$body" "$draft" <<'PY'
+            import json
+            import sys
+
+            title, head, base, body, draft = sys.argv[1:]
+            print(json.dumps({
+                "title": title,
+                "head": head,
+                "base": base,
+                "body": body,
+                "draft": draft.lower() == "true",
+            }))
+            PY
+              )"
+              github_api POST "https://api.github.com/repos/${repo}/pulls" "$payload"
+              exit 0
+            fi
+
+            if [ "$cmd" = "pr" ] && [ "${1:-}" = "view" ]; then
+              shift
+              branch="${1:-}"
+              if [ -n "$branch" ]; then
+                shift
+              fi
+              repo="$(resolve_repo)"
+              owner="${repo%%/*}"
+              response="$(github_api GET "https://api.github.com/repos/${repo}/pulls?head=${owner}:${branch}&state=open")"
+              python3 - "$response" <<'PY'
+            import json
+            import sys
+
+            pulls = json.loads(sys.argv[1])
+            if not pulls:
+                raise SystemExit(1)
+            pr = pulls[0]
+            print(json.dumps({
+                "url": pr.get("html_url"),
+                "number": pr.get("number"),
+            }))
+            PY
+              exit 0
+            fi
+
+            echo "gh shim does not support: $cmd $*" >&2
+            exit 127
+            """
+        )
+        self._exec("mkdir -p /usr/local/bin")
+        for shim_path in shim_paths:
+            self._sandbox.files.write(shim_path, shim)
+            self._exec(f"chmod 755 {shim_path}")
