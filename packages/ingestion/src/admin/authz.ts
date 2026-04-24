@@ -77,3 +77,30 @@ export function resolveTenantForActor(options: {
 
   throw new ForbiddenTenantAccessError("You are not assigned to any tenant.");
 }
+
+export function resolveOptionalTenantForActor(options: {
+  actor: AdminActor;
+  requestedTenantId?: string | null;
+  accessibleTenantIds: string[];
+}): string | null {
+  const { actor, requestedTenantId, accessibleTenantIds } = options;
+  const normalizedRequestedTenantId = requestedTenantId?.trim() || null;
+
+  if (normalizedRequestedTenantId) {
+    if (!accessibleTenantIds.includes(normalizedRequestedTenantId) && !actor.isPlatformAdmin) {
+      throw new ForbiddenTenantAccessError();
+    }
+    return normalizedRequestedTenantId;
+  }
+
+  const [firstTenantId] = accessibleTenantIds;
+  if (firstTenantId) {
+    return firstTenantId;
+  }
+
+  if (actor.isPlatformAdmin) {
+    return null;
+  }
+
+  throw new ForbiddenTenantAccessError("You are not assigned to any tenant.");
+}

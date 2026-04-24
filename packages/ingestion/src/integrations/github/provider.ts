@@ -13,7 +13,7 @@ import type { CredentialResolver } from "../../services/credential-resolver.js";
 import { setupSessions, tenants } from "../../db/schema.js";
 import { buildGitHubAppManifest } from "./manifest.js";
 import { logger } from "../../shared/logger.js";
-import { resolveAuthorizedTenantId } from "../../admin/security.js";
+import { requireAdminActor, resolveAuthorizedTenantId, resolveAuthorizedTenantIdOrNull } from "../../admin/security.js";
 
 export class GitHubProvider implements IntegrationProvider {
   readonly manifest: IntegrationManifest = {
@@ -157,21 +157,28 @@ export class GitHubProvider implements IntegrationProvider {
         ownerType?: "user" | "org";
         ownerName?: string;
       } | undefined;
-      const tenantId = await resolveAuthorizedTenantId(request, this.db, body?.tenantId ?? null);
       const ownerType = body?.ownerType ?? "user";
-      const ownerName = body?.ownerName;
+      const ownerName = body?.ownerName?.trim() || undefined;
 
       const manifest = buildGitHubAppManifest(baseUrl);
 
       // Create a setup session to track the flow
       const state = randomBytes(16).toString("hex");
+      const resolvedTenantId = await resolveAuthorizedTenantIdOrNull(request, this.db, body?.tenantId ?? null);
+      const bootstrapTenantId = resolvedTenantId
+        ?? ownerName
+        ?? `github-bootstrap-${state}`;
 
       try {
         await this.db.insert(setupSessions).values({
           integrationId: "github",
-          tenantId,
+          tenantId: bootstrapTenantId,
           state,
-          metadata: { ownerType, ownerName },
+          metadata: {
+            ownerType,
+            ownerName,
+            bootstrap: resolvedTenantId == null,
+          },
           redirectUri: `${baseUrl}/api/admin/integrations/github/callback`,
           expiresAt: new Date(Date.now() + 15 * 60 * 1000), // 15 min
         });
@@ -222,8 +229,10 @@ export class GitHubProvider implements IntegrationProvider {
         return reply.status(400).send({ error: "Invalid or expired setup state" });
       }
 
-      const sessionTenantId = await resolveAuthorizedTenantId(request, this.db, session.tenantId);
-      const sessionMetadata = (session.metadata as { ownerType?: string; ownerName?: string } | null) ?? null;
+      requireAdminActor(request);
+      const sessionMetadata = (
+        session.metadata as { ownerType?: string; ownerName?: string; bootstrap?: boolean } | null
+      ) ?? null;
 
       try {
         // Exchange code for app credentials
@@ -264,6 +273,10 @@ export class GitHubProvider implements IntegrationProvider {
           ownerLogin: appData.owner.login,
           ownerType: appData.owner.type, // "User" or "Organization"
         };
+
+        const sessionTenantId = sessionMetadata?.bootstrap
+          ? appData.owner.login
+          : await resolveAuthorizedTenantId(request, this.db, session.tenantId);
 
         if (
           sessionMetadata?.ownerName
@@ -338,7 +351,10 @@ export class GitHubProvider implements IntegrationProvider {
     // GET /api/admin/integrations/github/installation-status — check if app is installed
     app.get("/api/admin/integrations/github/installation-status", async (request, reply) => {
       const query = request.query as Record<string, string>;
-      const tenantId = await resolveAuthorizedTenantId(request, this.db, query?.tenantId ?? null);
+      const tenantId = await resolveAuthorizedTenantIdOrNull(request, this.db, query?.tenantId ?? null);
+      if (!tenantId) {
+        return { installed: false, tenantId: null, message: "No tenant configured yet" };
+      }
 
       const [tenant] = await this.db
         .select({

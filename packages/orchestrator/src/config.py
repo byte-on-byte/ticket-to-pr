@@ -1,7 +1,72 @@
+from pathlib import Path
 from urllib.parse import urlparse
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings
+
+
+def _resolve_repo_root(start_dir: Path) -> Path:
+    for candidate in (start_dir, *start_dir.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return start_dir
+
+
+def _resolve_owner_checkout_root(repo_root: Path) -> Path | None:
+    git_pointer = repo_root / ".git"
+    if not git_pointer.is_file():
+        return None
+
+    try:
+        raw = git_pointer.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+    if not raw.startswith("gitdir:"):
+        return None
+
+    git_dir_text = raw.split(":", 1)[1].strip()
+    git_dir = Path(git_dir_text)
+    if not git_dir.is_absolute():
+        git_dir = (repo_root / git_dir).resolve()
+
+    for parent in git_dir.parents:
+        if parent.name == ".git":
+            return parent.parent
+    return None
+
+
+def _discover_env_files(package_root: Path | None = None) -> tuple[Path, ...]:
+    orchestrator_root = (package_root or Path(__file__).resolve().parents[1]).resolve()
+    repo_root = _resolve_repo_root(orchestrator_root)
+    owner_root = _resolve_owner_checkout_root(repo_root)
+
+    candidates = [
+        orchestrator_root / ".env",
+        repo_root / ".env",
+        repo_root / "packages" / "orchestrator" / ".env",
+        repo_root / "packages" / "ingestion" / ".env",
+    ]
+
+    if owner_root and owner_root != repo_root:
+        candidates.extend(
+            [
+                owner_root / ".env",
+                owner_root / "packages" / "orchestrator" / ".env",
+                owner_root / "packages" / "ingestion" / ".env",
+            ]
+        )
+
+    discovered: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved in seen or not resolved.is_file():
+            continue
+        seen.add(resolved)
+        discovered.append(resolved)
+
+    return tuple(discovered)
 
 
 class Settings(BaseSettings):
@@ -86,7 +151,11 @@ class Settings(BaseSettings):
     github_app_id: str = ""
     github_app_private_key_path: str = ""
 
-    model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
+    model_config = {
+        "env_file": tuple(str(path) for path in _discover_env_files()),
+        "env_file_encoding": "utf-8",
+        "extra": "ignore",
+    }
 
 
 settings = Settings()

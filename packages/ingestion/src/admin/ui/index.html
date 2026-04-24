@@ -515,7 +515,17 @@
                                 </div>
                               </div>
                               <ol start="4" style="margin: 0 0 1rem 1.25rem; line-height: 1.8; color: var(--text);">
-                                <li>Leave <strong>Authorized redirect URIs</strong> empty</li>
+                                <li>Under <strong>Authorized redirect URIs</strong>, add this fallback callback URL:</li>
+                              </ol>
+                              <div class="form-group" style="margin: 0 0 1rem 1.25rem;">
+                                <div class="copy-field">
+                                  <input type="text" :value="oauthRedirectUri" readonly>
+                                  <button class="btn btn-secondary" @click="copyToClipboard(oauthRedirectUri, 'redirect-uri')">
+                                    <span x-text="copied === 'redirect-uri' ? 'Copied!' : 'Copy'"></span>
+                                  </button>
+                                </div>
+                              </div>
+                              <ol start="5" style="margin: 0 0 1rem 1.25rem; line-height: 1.8; color: var(--text);">
                                 <li>Click <strong>Create</strong> and copy the Client ID and Client Secret below</li>
                               </ol>
                               <a :href="createCredentialUrl" target="_blank" class="btn btn-secondary" style="margin-bottom: 1rem;">Create OAuth Client &nearr;</a>
@@ -535,10 +545,16 @@
                               <h4 style="margin-bottom: 0.5rem;">Step 4: Connect & Automate</h4>
                               <p class="card-description" style="margin-bottom: 1rem;">Click below to sign in with Google. We'll automatically enable the Chat API, create a service account, and configure everything for you.</p>
                               <div class="alert alert-info" style="margin-bottom: 1rem;">A Google sign-in popup will appear. Grant access to your GCP project <strong x-text="gcpProjectId"></strong>.</div>
-                              <button class="btn btn-primary" @click="connectWithGoogle()" :disabled="loading">
-                                <span x-show="!loading">Connect with Google</span>
-                                <span x-show="loading">Setting up...</span>
-                              </button>
+                              <div style="display: flex; gap: 0.75rem; flex-wrap: wrap;">
+                                <button class="btn btn-primary" @click="connectWithGoogle()" :disabled="loading">
+                                  <span x-show="!loading">Connect with Google</span>
+                                  <span x-show="loading">Setting up...</span>
+                                </button>
+                                <button class="btn btn-secondary" @click="connectWithGoogleInCurrentTab()" :disabled="loading">
+                                  Continue in this tab
+                                </button>
+                              </div>
+                              <p class="help-text" style="margin-top: 0.75rem;">Use the same-tab option if your browser closes or blocks the popup.</p>
                             </div>
                           </template>
                           <div style="display: flex; align-items: center; gap: 0.75rem; margin-top: 1rem;">

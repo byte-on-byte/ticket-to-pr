@@ -137,7 +137,7 @@ async def process_ticket_job(job, token):
                     db_session, session_id, ctx.pending_question,
                 )
                 # Store original ticket data for re-enqueue on resume
-                await local_session_mgr.set_result(db_session, session_id, {
+                await local_session_mgr.store_result(db_session, session_id, {
                     "agentPhase": "repo_selection",
                     "originalTicket": ticket_data,
                     "tenantId": ctx.tenant_id,

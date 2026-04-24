@@ -11,12 +11,12 @@ import type {
 import type { Config } from "../../config.js";
 import type { CredentialResolver } from "../../services/credential-resolver.js";
 import type { TenantResolver } from "../../services/tenant-resolver.js";
-import { tenants } from "../../db/schema.js";
+import { setupSessions, tenants } from "../../db/schema.js";
 import { logger, type Logger } from "../../shared/logger.js";
 import {
   resolveConfiguredTenantId,
 } from "../../services/tenant-context.js";
-import { resolveAuthorizedTenantId } from "../../admin/security.js";
+import { requireAdminActor, resolveAuthorizedTenantId } from "../../admin/security.js";
 
 const GCHAT_DRAFT_KEYS = [
   "draftMode",
@@ -96,6 +96,10 @@ function applyDraft(
 
 function buildGChatWebhookEndpoint(baseUrl: string): string {
   return `${baseUrl}/webhooks/gchat`;
+}
+
+function buildGChatOauthCallback(baseUrl: string): string {
+  return `${baseUrl}/api/admin/integrations/gchat/oauth/callback`;
 }
 
 export class GChatProvider implements IntegrationProvider {
@@ -304,50 +308,20 @@ export class GChatProvider implements IntegrationProvider {
       }
 
       try {
-        // Exchange code for tokens using "postmessage" redirect_uri (GIS popup flow)
-        const tokenResponse = await fetch("https://oauth2.googleapis.com/token", {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams({
-            code,
-            client_id: clientId,
-            client_secret: clientSecret,
-            redirect_uri: redirectUri,
-            grant_type: "authorization_code",
-          }).toString(),
+        const tokenData = await this.exchangeOauthCode({
+          code,
+          clientId,
+          clientSecret,
+          redirectUri,
+          log,
         });
-
-        if (!tokenResponse.ok) {
-          const errorBody = await tokenResponse.text();
-          log.error({ status: tokenResponse.status, body: errorBody }, "Google token exchange failed");
-          return reply.status(400).send({ error: "Token exchange failed" });
-        }
-
-        const tokenData = (await tokenResponse.json()) as {
-          access_token: string;
-          refresh_token?: string;
-        };
-
-        const stored = await resolveStoredCredentials(this.credentialResolver, tenantId);
-        const credentials: Record<string, string> = {
-          ...stripDraftCredentials(stored),
-          googleAccessToken: tokenData.access_token,
-          oauthClientId: clientId,
-          oauthClientSecret: clientSecret,
-        };
-        if (stored.webhookToken) {
-          credentials.webhookToken = stored.webhookToken;
-        } else if (this.config.ALLOW_INSECURE_GCHAT_WEBHOOK_TOKEN) {
-          credentials.webhookToken = randomBytes(32).toString("hex");
-        }
-        const refreshToken = tokenData.refresh_token || stored.oauthRefreshToken || stored.googleRefreshToken;
-        if (refreshToken) {
-          credentials.oauthRefreshToken = refreshToken;
-        }
-
-        if (this.credentialResolver) {
-          await this.credentialResolver.store("gchat", tenantId, credentials);
-        }
+        const refreshToken = await this.persistOauthCredentials({
+          tenantId,
+          accessToken: tokenData.access_token,
+          refreshToken: tokenData.refresh_token,
+          clientId,
+          clientSecret,
+        });
 
         log.info({ tenantId }, "GChat OAuth completed via popup flow");
 
@@ -416,6 +390,166 @@ export class GChatProvider implements IntegrationProvider {
       }
     });
 
+    app.get("/api/admin/integrations/gchat/oauth/start", async (request, reply) => {
+      const query = request.query as { tenantId?: string } | undefined;
+      const tenantId = await resolveAuthorizedTenantId(
+        request,
+        this.db,
+        query?.tenantId ?? resolveConfiguredTenantId(this.config),
+      );
+      const stored = await resolveStoredCredentials(this.credentialResolver, tenantId);
+      const clientId = stored.draftOauthClientId || stored.oauthClientId;
+      const clientSecret = stored.draftOauthClientSecret || stored.oauthClientSecret;
+
+      if (!clientId || !clientSecret) {
+        return reply.redirect(
+          `/admin/?tab=webhooks&setup=gchat&status=error&message=${encodeURIComponent(
+            "Save the Google OAuth client ID and secret before continuing.",
+          )}`,
+        );
+      }
+
+      const state = randomBytes(16).toString("hex");
+      const baseUrl = this.config.SERVICE_BASE_URL ?? `http://localhost:${this.config.PORT}`;
+      const redirectUri = buildGChatOauthCallback(baseUrl);
+      await this.db.insert(setupSessions).values({
+        integrationId: "gchat",
+        tenantId,
+        state,
+        redirectUri,
+        metadata: {
+          mode: "redirect",
+        },
+        expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+      });
+
+      const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+      authUrl.searchParams.set("client_id", clientId);
+      authUrl.searchParams.set("redirect_uri", redirectUri);
+      authUrl.searchParams.set("response_type", "code");
+      authUrl.searchParams.set("scope", [
+        "https://www.googleapis.com/auth/cloud-platform",
+        "https://www.googleapis.com/auth/chat.messages.readonly",
+      ].join(" "));
+      authUrl.searchParams.set("access_type", "offline");
+      authUrl.searchParams.set("prompt", "consent");
+      authUrl.searchParams.set("include_granted_scopes", "true");
+      authUrl.searchParams.set("state", state);
+
+      return reply.redirect(authUrl.toString());
+    });
+
+    app.get("/api/admin/integrations/gchat/oauth/callback", async (request, reply) => {
+      const { code, state, error } = request.query as {
+        code?: string;
+        state?: string;
+        error?: string;
+      };
+      const log = logger.child({ integration: "gchat", flow: "oauth-callback" });
+
+      if (error) {
+        return reply.redirect(
+          `/admin/?tab=webhooks&setup=gchat&status=error&message=${encodeURIComponent(
+            `Google OAuth failed: ${error}`,
+          )}`,
+        );
+      }
+
+      if (!code || !state) {
+        return reply.redirect(
+          `/admin/?tab=webhooks&setup=gchat&status=error&message=${encodeURIComponent(
+            "Missing Google OAuth code or state.",
+          )}`,
+        );
+      }
+
+      const [session] = await this.db
+        .select()
+        .from(setupSessions)
+        .where(eq(setupSessions.state, state))
+        .limit(1);
+
+      if (!session || session.integrationId !== "gchat") {
+        return reply.redirect(
+          `/admin/?tab=webhooks&setup=gchat&status=error&message=${encodeURIComponent(
+            "Google OAuth session is invalid or expired.",
+          )}`,
+        );
+      }
+
+      if (session.expiresAt && session.expiresAt.getTime() < Date.now()) {
+        await this.db.delete(setupSessions).where(eq(setupSessions.state, state));
+        return reply.redirect(
+          `/admin/?tab=webhooks&setup=gchat&status=error&message=${encodeURIComponent(
+            "Google OAuth session is invalid or expired.",
+          )}`,
+        );
+      }
+
+      requireAdminActor(request);
+      const tenantId = await resolveAuthorizedTenantId(request, this.db, session.tenantId);
+      const stored = await resolveStoredCredentials(this.credentialResolver, tenantId);
+      const clientId = stored.draftOauthClientId || stored.oauthClientId;
+      const clientSecret = stored.draftOauthClientSecret || stored.oauthClientSecret;
+      const gcpProjectId = stored.draftGcpProjectId || stored.gcpProjectId;
+      const redirectUri = session.redirectUri || buildGChatOauthCallback(
+        this.config.SERVICE_BASE_URL ?? `http://localhost:${this.config.PORT}`,
+      );
+
+      if (!clientId || !clientSecret) {
+        await this.db.delete(setupSessions).where(eq(setupSessions.state, state));
+        return reply.redirect(
+          `/admin/?tab=webhooks&setup=gchat&status=error&message=${encodeURIComponent(
+            "Google OAuth client credentials are missing from the saved setup draft.",
+          )}`,
+        );
+      }
+
+      try {
+        const tokenData = await this.exchangeOauthCode({
+          code,
+          clientId,
+          clientSecret,
+          redirectUri,
+          log,
+        });
+        const refreshToken = await this.persistOauthCredentials({
+          tenantId,
+          accessToken: tokenData.access_token,
+          refreshToken: tokenData.refresh_token,
+          clientId,
+          clientSecret,
+        });
+
+        if (gcpProjectId) {
+          await this.automateGcpSetup(
+            tokenData.access_token,
+            gcpProjectId,
+            tenantId,
+            log,
+          );
+        }
+
+        await this.db.delete(setupSessions).where(eq(setupSessions.state, state));
+        return reply.redirect(
+          `/admin/?tab=webhooks&setup=gchat&status=success&message=${encodeURIComponent(
+            this.buildOauthSuccessMessage(
+              "Google Chat configured successfully.",
+              refreshToken ? "offline" : "session",
+            ),
+          )}`,
+        );
+      } catch (err) {
+        log.error({ error: err }, "GChat OAuth callback failed");
+        await this.db.delete(setupSessions).where(eq(setupSessions.state, state));
+        return reply.redirect(
+          `/admin/?tab=webhooks&setup=gchat&status=error&message=${encodeURIComponent(
+            err instanceof Error ? err.message : "Google OAuth callback failed",
+          )}`,
+        );
+      }
+    });
+
     // POST /api/admin/integrations/gchat/gcp-setup — automate GCP setup using OAuth token
     app.post("/api/admin/integrations/gchat/gcp-setup", async (request, reply) => {
       const body = request.body as { tenantId?: string; gcpProjectId?: string };
@@ -456,6 +590,81 @@ export class GChatProvider implements IntegrationProvider {
         });
       }
     });
+  }
+
+  private async exchangeOauthCode({
+    code,
+    clientId,
+    clientSecret,
+    redirectUri,
+    log,
+  }: {
+    code: string;
+    clientId: string;
+    clientSecret: string;
+    redirectUri: string;
+    log: Logger;
+  }): Promise<{ access_token: string; refresh_token?: string }> {
+    const tokenResponse = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        code,
+        client_id: clientId,
+        client_secret: clientSecret,
+        redirect_uri: redirectUri,
+        grant_type: "authorization_code",
+      }).toString(),
+    });
+
+    if (!tokenResponse.ok) {
+      const errorBody = await tokenResponse.text();
+      log.error({ status: tokenResponse.status, body: errorBody }, "Google token exchange failed");
+      throw new Error("Token exchange failed");
+    }
+
+    return (await tokenResponse.json()) as {
+      access_token: string;
+      refresh_token?: string;
+    };
+  }
+
+  private async persistOauthCredentials({
+    tenantId,
+    accessToken,
+    refreshToken,
+    clientId,
+    clientSecret,
+  }: {
+    tenantId: string;
+    accessToken: string;
+    refreshToken?: string;
+    clientId: string;
+    clientSecret: string;
+  }): Promise<string | undefined> {
+    const stored = await resolveStoredCredentials(this.credentialResolver, tenantId);
+    const credentials: Record<string, string> = {
+      ...stripDraftCredentials(stored),
+      googleAccessToken: accessToken,
+      oauthClientId: clientId,
+      oauthClientSecret: clientSecret,
+    };
+    if (stored.webhookToken) {
+      credentials.webhookToken = stored.webhookToken;
+    } else if (this.config.ALLOW_INSECURE_GCHAT_WEBHOOK_TOKEN) {
+      credentials.webhookToken = randomBytes(32).toString("hex");
+    }
+    const resolvedRefreshToken =
+      refreshToken || stored.oauthRefreshToken || stored.googleRefreshToken;
+    if (resolvedRefreshToken) {
+      credentials.oauthRefreshToken = resolvedRefreshToken;
+    }
+
+    if (this.credentialResolver) {
+      await this.credentialResolver.store("gchat", tenantId, credentials);
+    }
+
+    return resolvedRefreshToken;
   }
 
   private async automateGcpSetup(

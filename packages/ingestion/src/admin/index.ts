@@ -58,9 +58,12 @@ export async function registerAdminPlugin(
     if (request.url.startsWith("/api/admin/")) {
       logger.error({ url: request.url, error }, "Admin API error");
       if (!reply.sent) {
-        return reply.status(500).send({
-          statusCode: 500,
-          error: "Internal Server Error",
+        const statusCode = typeof (error as { statusCode?: unknown }).statusCode === "number"
+          ? Number((error as { statusCode: number }).statusCode)
+          : 500;
+        return reply.status(statusCode).send({
+          statusCode,
+          error: statusCode === 403 ? "FORBIDDEN" : "Internal Server Error",
           message: error.message ?? "An unexpected error occurred",
         });
       }

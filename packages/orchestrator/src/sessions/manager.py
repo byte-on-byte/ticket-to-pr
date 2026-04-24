@@ -94,6 +94,17 @@ class SessionManager:
         )
         logger.info("Session completed", session_id=session_id)
 
+    async def store_result(
+        self, session: AsyncSession, session_id: str, result: dict
+    ) -> None:
+        """Store JSON result without changing lifecycle status."""
+        await session.execute(
+            update(AgentSession)
+            .where(AgentSession.id == session_id)
+            .values(result=result)
+        )
+        logger.info("Stored session result", session_id=session_id)
+
     async def set_error(
         self, session: AsyncSession, session_id: str, error: str
     ) -> None:

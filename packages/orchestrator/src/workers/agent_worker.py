@@ -76,6 +76,64 @@ def _resolve_phase1_resume_run_id(data: dict, agent_session) -> str | None:
     return None
 
 
+def _build_repo_selection_resume_ticket(
+    original_ticket: dict,
+    pending_question: str | None,
+    user_answer: str,
+) -> dict:
+    updated_ticket = dict(original_ticket or {})
+    timestamp = datetime.now(timezone.utc).isoformat()
+    thread = list(updated_ticket.get("thread") or [])
+
+    if pending_question:
+        thread.append(
+            {
+                "author": "ticket-to-pr",
+                "body": pending_question,
+                "timestamp": timestamp,
+            }
+        )
+
+    thread.append(
+        {
+            "author": "user",
+            "body": user_answer,
+            "timestamp": timestamp,
+        }
+    )
+
+    first_line = next(
+        (line.strip() for line in user_answer.splitlines() if line.strip()),
+        "",
+    )
+    if first_line:
+        updated_ticket["title"] = first_line[:200]
+
+    updated_ticket["description"] = user_answer
+    updated_ticket["thread"] = thread
+    return updated_ticket
+
+
+def _build_phase1_payload(
+    queue_payload: dict,
+    *,
+    agent_credentials: dict,
+    environment_config: dict | None,
+) -> dict:
+    merged_environment_config = dict(queue_payload.get("environmentConfig") or {})
+    if environment_config:
+        merged_environment_config = {
+            **(environment_config.get("config") or {}),
+            **(queue_payload.get("environmentMetadata") or {}),
+        }
+
+    return {
+        **queue_payload,
+        "agentCredentials": dict(agent_credentials or {}),
+        "environmentConfig": merged_environment_config,
+    }
+
+
 async def _load_runtime_materials(data: dict, session_id: str):
     async with async_session_factory() as db_session:
         persisted_session = await session_mgr.get(db_session, session_id)
@@ -139,6 +197,15 @@ async def process_agent_execute(job, token):
             data,
             session_id,
         )
+
+        if (
+            _is_phase1_codex_path(data)
+            and not (agent_credentials.get("apiKey") or settings.codex_api_key)
+        ):
+            raise RuntimeError(
+                "Codex credentials are not available to the orchestrator. "
+                "Reconnect Codex or configure a valid OpenAI/Codex API key for the worker."
+            )
 
         # Reconnect to the provisioned environment
         # Merge metadata (contains sandbox_id, host info, etc.) into config
@@ -293,7 +360,11 @@ async def process_agent_execute(job, token):
 
             if _is_phase1_codex_path(data):
                 phase1_result = await execute_phase1_control_plane(
-                    payload=data,
+                    payload=_build_phase1_payload(
+                        data,
+                        agent_credentials=agent_credentials,
+                        environment_config=environment_record,
+                    ),
                     environment=environment,
                     on_chunk=_publish_both,
                     on_runtime_event=_publish_phase1_event,
@@ -576,6 +647,11 @@ async def process_agent_resume(job, token):
                 resume_data = agent_session.result or {}
                 original_ticket = resume_data.get("originalTicket", {})
                 follow_up_ctx = resume_data.get("followUpContext")
+                updated_ticket = _build_repo_selection_resume_ticket(
+                    original_ticket,
+                    agent_session.pending_question,
+                    user_answer,
+                )
 
                 # Mark session as completed
                 await session_mgr.update_status(db_session, session_id, "completed")
@@ -587,7 +663,7 @@ async def process_agent_resume(job, token):
                     {"connection": {"host": settings.redis_host, "port": settings.redis_port}},
                 )
                 await ticket_queue.add("ticket", {
-                    "ticket": original_ticket,
+                    "ticket": updated_ticket,
                     "tenantId": resume_data.get("tenantId", data.get("tenantId", "")),
                     "followUpContext": follow_up_ctx,
                     "repoSelectionHint": user_answer,
@@ -701,14 +777,18 @@ async def process_agent_resume(job, token):
                 and run_id
             ):
                 phase1_result = await execute_phase1_control_plane(
-                    payload={
-                        **data,
-                        "runId": run_id,
-                        "lastEventSequence": agent_session.last_event_sequence,
-                        "resumeCount": agent_session.resume_count + 1,
-                        "resumeSessionId": claude_session_id,
-                        "prompt": resume_prompt,
-                    },
+                    payload=_build_phase1_payload(
+                        {
+                            **data,
+                            "runId": run_id,
+                            "lastEventSequence": agent_session.last_event_sequence,
+                            "resumeCount": agent_session.resume_count + 1,
+                            "resumeSessionId": claude_session_id,
+                            "prompt": resume_prompt,
+                        },
+                        agent_credentials=agent_credentials,
+                        environment_config=environment_record,
+                    ),
                     environment=environment,
                     on_chunk=_publish_both,
                     on_runtime_event=_publish_phase1_event,

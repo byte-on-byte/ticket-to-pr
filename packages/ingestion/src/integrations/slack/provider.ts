@@ -17,7 +17,7 @@ export class SlackProvider implements IntegrationProvider {
     id: "slack",
     name: "Slack",
     description:
-      "Connect Slack to receive @mentions as tickets. Requires a Slack App with Event Subscriptions.",
+      "Connect Slack to receive @mentions as tickets and continue working from thread replies. Requires a Slack App with Event Subscriptions.",
     icon: "slack",
     category: "source",
     setupMethods: ["api_key"],
@@ -191,6 +191,8 @@ export class SlackProvider implements IntegrationProvider {
         manualSteps: [
           "Configure Event Subscriptions in your Slack App settings: https://api.slack.com/apps",
           `Set the Request URL to: ${baseUrl}/webhooks/slack`,
+          "Subscribe to bot events: app_mention, message.channels, message.groups, message.im, message.mpim",
+          "Invite the bot to the channels you want it to watch.",
         ],
       };
     } catch (err) {

@@ -68,6 +68,10 @@ async def test_run_phase1_runtime_persists_runtime_spec_and_events(
         "src.workflows.control_plane.load_runtime_profile",
         fake_load_runtime_profile,
     )
+    monkeypatch.setattr(
+        "src.workflows.control_plane.CredentialReader.get_credentials",
+        AsyncMock(return_value=None),
+    )
 
     streamed_chunks: list[StreamChunk] = []
 
@@ -137,6 +141,10 @@ async def test_run_phase1_runtime_surfaces_result_detection_events(
     monkeypatch.setattr(
         "src.workflows.control_plane.load_runtime_profile",
         fake_load_runtime_profile,
+    )
+    monkeypatch.setattr(
+        "src.workflows.control_plane.CredentialReader.get_credentials",
+        AsyncMock(return_value=None),
     )
 
     streamed_chunks: list[StreamChunk] = []
@@ -208,10 +216,58 @@ async def test_run_phase1_runtime_cleans_up_ephemeral_workspace(
     )
 
     assert not ephemeral_workspace.exists()
-    await run_phase1_runtime(
+
+
+@pytest.mark.asyncio
+async def test_run_phase1_runtime_surfaces_codex_auth_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from src.workflows.control_plane import run_phase1_runtime
+
+    codex_home = tmp_path / "codex-home-template"
+    (codex_home / "skills").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("src.workflows.control_plane.settings.codex_home_template", str(codex_home))
+
+    class AuthFailureEnvironment(FakePhase1Environment):
+        async def read_file(self, path: str) -> str:
+            raise RuntimeError(f"path '{self._working_dir}/{path}' does not exist")
+
+        async def run_command_streaming(self, _cmd: str, timeout: int = 1800):
+            yield StreamChunk(text='{"type":"thread.started","thread_id":"thread-1"}\n', stream="stdout")
+            yield StreamChunk(
+                text='{"type":"error","message":"unexpected status 401 Unauthorized: Missing bearer or basic authentication in header"}\n',
+                stream="stdout",
+            )
+            yield StreamChunk(text='{"type":"codex.exit","exit_code":1}\n', stream="stdout")
+
+    db_session = AsyncMock()
+    catalog = RuntimeCatalog.from_paths(skills_dir=codex_home / "skills")
+    environment = AuthFailureEnvironment(str(tmp_path / "workspace"))
+
+    async def fake_load_runtime_profile(_db_session, *, tenant_id: str, runtime_profile_id: str | None):
+        assert tenant_id == "tenant-1"
+        assert runtime_profile_id is None
+        return {
+            "id": "profile-1",
+            "runtimeProfileId": "profile-1",
+            "model": "gpt-5-codex",
+            "skillBundles": [],
+        }
+
+    monkeypatch.setattr(
+        "src.workflows.control_plane.load_runtime_profile",
+        fake_load_runtime_profile,
+    )
+    monkeypatch.setattr(
+        "src.workflows.control_plane.CredentialReader.get_credentials",
+        AsyncMock(return_value=None),
+    )
+
+    result = await run_phase1_runtime(
         job_data={
-            "runId": "33333333-3333-3333-3333-333333333333",
-            "sessionId": "44444444-4444-4444-4444-444444444444",
+            "runId": "77777777-7777-7777-7777-777777777777",
+            "sessionId": "88888888-8888-8888-8888-888888888888",
             "tenantId": "tenant-1",
             "environmentBackend": "local",
             "environmentConfig": {},
@@ -220,8 +276,70 @@ async def test_run_phase1_runtime_cleans_up_ephemeral_workspace(
         environment=environment,
         db_session=db_session,
         catalog=catalog,
-        prompt="Implement the fix and write _result.json",
+        prompt="Answer the question and write _result.json",
         attempt=0,
     )
 
-    assert not ephemeral_workspace.exists()
+    assert result.outcome["outcome"] == "failed"
+    assert "Codex authentication failed" in result.outcome["error"]
+    assert result.outcome["classification"] == "config_issue"
+
+
+@pytest.mark.asyncio
+async def test_run_phase1_runtime_uses_absolute_workspace_result_path_in_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from src.workflows.control_plane import run_phase1_runtime
+
+    codex_home = tmp_path / "codex-home-template"
+    (codex_home / "skills").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("src.workflows.control_plane.settings.codex_home_template", str(codex_home))
+
+    db_session = AsyncMock()
+    catalog = RuntimeCatalog.from_paths(skills_dir=codex_home / "skills")
+    environment = FakePhase1Environment(str(tmp_path / "workspace"))
+
+    async def fake_load_runtime_profile(_db_session, *, tenant_id: str, runtime_profile_id: str | None):
+        assert tenant_id == "tenant-1"
+        assert runtime_profile_id is None
+        return {
+            "id": "profile-1",
+            "runtimeProfileId": "profile-1",
+            "model": "gpt-5-codex",
+            "skillBundles": [],
+        }
+
+    monkeypatch.setattr(
+        "src.workflows.control_plane.load_runtime_profile",
+        fake_load_runtime_profile,
+    )
+    monkeypatch.setattr(
+        "src.workflows.control_plane.CredentialReader.get_credentials",
+        AsyncMock(return_value=None),
+    )
+
+    await run_phase1_runtime(
+        job_data={
+            "runId": "99999999-9999-9999-9999-999999999999",
+            "sessionId": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "tenantId": "tenant-1",
+            "environmentBackend": "local",
+            "environmentConfig": {},
+            "agentCredentials": {},
+        },
+        environment=environment,
+        db_session=db_session,
+        catalog=catalog,
+        prompt="Answer the question and write the result file",
+        attempt=0,
+    )
+
+    prompt_writes = [
+        content
+        for path, content in environment.write_calls
+        if path.endswith("/artifacts/prompt.md") and isinstance(content, str)
+    ]
+    assert prompt_writes, "expected prompt.md to be staged into the environment"
+    assert f"{environment.working_dir}/.ttpr/" in prompt_writes[-1]
+    assert "/artifacts/result.json" in prompt_writes[-1]

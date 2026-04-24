@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Sequence
 
@@ -43,22 +44,47 @@ async def detect_outcome(
     env: DevEnvironment,
     *,
     result_paths: Sequence[str] | None = None,
+    max_attempts: int = 5,
+    retry_delay_seconds: float = 0.25,
 ) -> dict:
     """Read a result file from the environment to detect the agent's outcome.
 
     Fail closed if no readable result file is present.
     """
-    result, _raw, matched_path = await load_result_file(env, result_paths=result_paths)
-    if result is not None:
-        logger.info(
-            "Outcome detected from result file",
+    attempts = max(1, max_attempts)
+    last_raw: str | None = None
+    last_matched_path: str | None = None
+
+    for attempt in range(1, attempts + 1):
+        result, raw, matched_path = await load_result_file(env, result_paths=result_paths)
+        if result is not None:
+            logger.info(
+                "Outcome detected from result file",
+                result_path=matched_path,
+                outcome=result.get("outcome"),
+                attempt=attempt,
+            )
+            return result
+
+        last_raw = raw
+        last_matched_path = matched_path
+
+        if attempt >= attempts:
+            break
+
+        logger.debug(
+            "Result file not readable yet, retrying",
+            attempt=attempt,
+            max_attempts=attempts,
             result_path=matched_path,
-            outcome=result.get("outcome"),
         )
-        return result
+        await asyncio.sleep(retry_delay_seconds)
+
     logger.warning(
         "Could not read result file, failing closed",
         result_paths=list(result_paths or ("_result.json",)),
+        matched_path=last_matched_path,
+        had_raw_content=last_raw is not None,
     )
     return {
         "outcome": "failed",

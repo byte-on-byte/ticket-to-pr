@@ -18,6 +18,7 @@ import {
   CredentialStoreUnavailableError,
   StoredCredentialsError,
 } from "../services/credential-resolver.js";
+import { buildRepoSyncJobId } from "../queue/repo-sync-producer.js";
 
 const redisFactoryState = vi.hoisted(() => ({
   queue: [] as any[],
@@ -338,6 +339,21 @@ function createAdminApp() {
   return app;
 }
 
+function createPlatformAdminApp() {
+  const app = fastify();
+  app.addHook("onRequest", async (request) => {
+    request.adminActor = {
+      id: "platform-admin",
+      email: "platform-admin@example.com",
+      displayName: "Platform Admin",
+      isPlatformAdmin: true,
+      tenantRoles: [],
+      authSource: "session",
+    };
+  });
+  return app;
+}
+
 beforeEach(() => {
   redisFactoryState.queue.length = 0;
 });
@@ -377,6 +393,63 @@ describe("registerAdminRoutes runtime endpoints", () => {
         accessibleTenantIds: ["acme"],
       },
     }));
+  });
+
+  it("keeps bootstrap admin routes readable before the first tenant exists", async () => {
+    const registry = {
+      getAllStatuses: vi.fn().mockResolvedValue([]),
+    } as any;
+
+    const app = createPlatformAdminApp();
+    registerAdminRoutes(
+      app,
+      createConfig({
+        ENABLE_PHASE1_RUNTIME_V2: true,
+      }),
+      registry,
+      {} as any,
+      createRouteDb(new Map()),
+    );
+
+    const [configResponse, integrationsResponse, setupResponse, runtimeProfilesResponse, codingAgentResponse, environmentsResponse, reposResponse, githubManageUrlResponse] = await Promise.all([
+      app.inject({ method: "GET", url: "/api/admin/config" }),
+      app.inject({ method: "GET", url: "/api/admin/integrations" }),
+      app.inject({ method: "GET", url: "/api/admin/setup-progress" }),
+      app.inject({ method: "GET", url: "/api/admin/runtime/profiles" }),
+      app.inject({ method: "GET", url: "/api/admin/coding-agent" }),
+      app.inject({ method: "GET", url: "/api/admin/environments" }),
+      app.inject({ method: "GET", url: "/api/admin/repos" }),
+      app.inject({ method: "GET", url: "/api/admin/repos/github-manage-url" }),
+    ]);
+
+    expect(configResponse.statusCode).toBe(200);
+    expect(configResponse.json()).toEqual(expect.objectContaining({
+      tenantScope: {
+        selectedTenantId: null,
+        accessibleTenantIds: [],
+      },
+    }));
+
+    expect(integrationsResponse.statusCode).toBe(200);
+    expect(setupResponse.statusCode).toBe(200);
+    expect(runtimeProfilesResponse.statusCode).toBe(200);
+    expect(runtimeProfilesResponse.json()).toEqual([]);
+    expect(codingAgentResponse.statusCode).toBe(200);
+    expect(codingAgentResponse.json()).toEqual({ activeCodingAgent: null });
+    expect(environmentsResponse.statusCode).toBe(200);
+    expect(environmentsResponse.json()).toEqual([]);
+    expect(reposResponse.statusCode).toBe(200);
+    expect(reposResponse.json()).toEqual({
+      repos: [],
+      filteredCount: 0,
+      totalCount: 0,
+      activeCount: 0,
+      selectedCount: 0,
+      profiledCount: 0,
+    });
+    expect(githubManageUrlResponse.statusCode).toBe(200);
+    expect(githubManageUrlResponse.json()).toEqual({ url: null });
+    expect(registry.getAllStatuses).toHaveBeenCalled();
   });
 
   it("serves runtime catalog from the configured codex home template", async () => {
@@ -1037,7 +1110,7 @@ describe("registerAdminRoutes runtime endpoints", () => {
           enqueuedAt: expect.any(String),
         },
         options: {
-          jobId: "repo-sync:acme:acme/web",
+          jobId: buildRepoSyncJobId("acme", "acme/web"),
         },
       },
     ]);

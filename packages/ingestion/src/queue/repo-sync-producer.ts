@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { Queue } from "bullmq";
 import { logger } from "../shared/logger.js";
 
@@ -32,8 +34,8 @@ export async function enqueueRepoSync(
   // Dedup key: full sync by tenant, or per-repo for targeted events
   const jobId =
     job.repos?.length === 1
-      ? `repo-sync:${job.tenantId}:${job.repos[0].fullName}`
-      : `repo-sync:${job.tenantId}`;
+      ? buildRepoSyncJobId(job.tenantId, job.repos[0].fullName)
+      : buildRepoSyncJobId(job.tenantId);
 
   const added = await queue.add("sync", job, { jobId });
 
@@ -43,6 +45,22 @@ export async function enqueueRepoSync(
   );
 
   return added.id!;
+}
+
+export function buildRepoSyncJobId(tenantId: string, repoFullName?: string): string {
+  const parts = repoFullName
+    ? [tenantId, repoFullName]
+    : [tenantId];
+  const rawKey = parts.join("|");
+  const digest = createHash("sha256").update(rawKey).digest("hex").slice(0, 12);
+  const label = parts
+    .map((value) => value.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, ""))
+    .filter(Boolean)
+    .join("-");
+
+  return label
+    ? `repo-sync-${label}-${digest}`
+    : `repo-sync-${digest}`;
 }
 
 export async function closeRepoSyncQueue() {

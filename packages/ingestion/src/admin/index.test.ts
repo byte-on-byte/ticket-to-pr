@@ -78,6 +78,11 @@ describe("registerAdminPlugin authentication", () => {
     staticState.registerAdminRoutes.mockImplementation((app: any) => {
       app.get("/api/admin/config", async () => ({ ok: true }));
       app.post("/api/admin/config", async () => ({ ok: true }));
+      app.get("/api/admin/forbidden", async () => {
+        const error = new Error("No tenant is available yet.") as Error & { statusCode?: number };
+        error.statusCode = 403;
+        throw error;
+      });
     });
   });
 
@@ -188,5 +193,28 @@ describe("registerAdminPlugin authentication", () => {
 
     expect(blocked.statusCode).toBe(403);
     expect(blocked.json()).toEqual({ error: "Cross-site admin request blocked" });
+  });
+
+  it("preserves route-level admin status codes instead of masking them as 500s", async () => {
+    const app = fastify();
+    await registerAdminPlugin(
+      app,
+      createConfig({ ADMIN_AUTH_MODE: "disabled" }),
+      {} as any,
+      {} as any,
+      createDb(),
+    );
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/api/admin/forbidden",
+    });
+
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({
+      statusCode: 403,
+      error: "Forbidden",
+      message: "No tenant is available yet.",
+    });
   });
 });

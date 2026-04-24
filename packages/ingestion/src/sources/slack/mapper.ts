@@ -23,11 +23,86 @@ export const slackEventEnvelopeSchema = z.object({
     user: z.string().optional(),
     bot_id: z.string().optional(),
     subtype: z.string().optional(),
+    message: z.object({
+      type: z.string().optional(),
+      channel: z.string().optional(),
+      ts: z.string().optional(),
+      text: z.string().optional(),
+      thread_ts: z.string().optional(),
+      user: z.string().optional(),
+      bot_id: z.string().optional(),
+      subtype: z.string().optional(),
+    }).optional(),
   }),
 });
 
 export type SlackUrlVerification = z.infer<typeof slackUrlVerificationSchema>;
 export type SlackEventEnvelope = z.infer<typeof slackEventEnvelopeSchema>;
+
+type SlackEffectiveEvent = Pick<
+  SlackEventEnvelope["event"],
+  "type" | "channel" | "ts" | "text" | "thread_ts" | "user" | "bot_id" | "subtype"
+>;
+
+export function getSlackEffectiveEvent(
+  envelope: SlackEventEnvelope,
+): SlackEffectiveEvent {
+  const event = envelope.event;
+  const nested = event.message;
+
+  return {
+    type: event.type,
+    channel: nested?.channel ?? event.channel,
+    ts: nested?.ts ?? event.ts,
+    text: event.text ?? nested?.text,
+    thread_ts: event.thread_ts ?? nested?.thread_ts,
+    user: event.user ?? nested?.user,
+    bot_id: event.bot_id ?? nested?.bot_id,
+    subtype: event.subtype ?? nested?.subtype,
+  };
+}
+
+export function slackTextHasBotMention(text: string): boolean {
+  return /^<@[A-Z0-9]+>(?:\s|$)/i.test(text.trim());
+}
+
+export function isSlackThreadReply(
+  event: Pick<SlackEventEnvelope["event"], "thread_ts" | "ts">,
+): boolean {
+  return Boolean(event.thread_ts && event.thread_ts !== event.ts);
+}
+
+export function shouldProcessSlackEvent(
+  envelope: SlackEventEnvelope,
+  options: {
+    trackedThreadExists?: boolean;
+  } = {},
+): boolean {
+  const event = getSlackEffectiveEvent(envelope);
+  const rawText = event.text ?? "";
+
+  if (event.bot_id || event.subtype === "bot_message" || !rawText.trim()) {
+    return false;
+  }
+
+  if (event.type === "app_mention") {
+    return true;
+  }
+
+  if (event.type !== "message") {
+    return false;
+  }
+
+  if (slackTextHasBotMention(rawText)) {
+    return true;
+  }
+
+  if (isSlackThreadReply(event) && options.trackedThreadExists) {
+    return true;
+  }
+
+  return false;
+}
 
 /**
  * Type guard: is this a url_verification challenge?
@@ -59,7 +134,7 @@ export function mapSlackToNormalized(
   tenantId: string,
   userName?: string,
 ): NormalizedTicket | null {
-  const event = envelope.event;
+  const event = getSlackEffectiveEvent(envelope);
 
   // Ignore bot messages to prevent loops
   if (event.bot_id || event.subtype === "bot_message") {

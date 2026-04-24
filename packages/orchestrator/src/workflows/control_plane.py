@@ -24,6 +24,7 @@ from src.runtime.catalog import RuntimeCatalog
 from src.runtime.codex_executor import run_codex
 from src.runtime.materializer import materialize_runtime
 from src.runtime.resolver import DEFAULT_MODEL, DEFAULT_OBSERVABILITY_POLICY, resolve_runtime_spec
+from src.services.credential_reader import CredentialReader
 from src.sessions.manager import SessionManager
 from src.stages.result_collection import detect_outcome, load_result_file
 
@@ -169,6 +170,19 @@ async def run_phase1_runtime(
     )
 
     try:
+        resolved_agent_credentials = dict(job_data.get("agentCredentials") or {})
+        if not resolved_agent_credentials.get("apiKey"):
+            stored_agent_credentials = await CredentialReader.get_credentials(
+                "codex",
+                tenant_id,
+                db_session,
+            )
+            if stored_agent_credentials:
+                resolved_agent_credentials = {
+                    **stored_agent_credentials,
+                    **resolved_agent_credentials,
+                }
+
         materialized_runtime = await _maybe_await(materialize_runtime(
             spec=runtime_spec,
             workspace_root=local_workspace_root,
@@ -183,9 +197,12 @@ async def run_phase1_runtime(
             materialized_runtime.workspace_relative_path(materialized_runtime.result_path),
             "_result.json",
         )
+        absolute_result_path = (
+            f"{environment.working_dir.rstrip('/')}/{result_paths[0]}"
+        )
         prompt_with_result_contract = _with_phase1_result_contract(
             prompt,
-            primary_result_path=result_paths[0],
+            primary_result_path=absolute_result_path,
         )
 
         sequence = int(job_data.get("lastEventSequence") or 0)
@@ -236,15 +253,20 @@ async def run_phase1_runtime(
             if on_runtime_event is not None:
                 await on_runtime_event(event_name, event_payload)
 
-        await run_codex(
+        execution_result = await run_codex(
             environment=environment,
             materialized_runtime=materialized_runtime,
             prompt=prompt_with_result_contract,
-            api_key=job_data.get("agentCredentials", {}).get("apiKey") or settings.codex_api_key or None,
+            api_key=resolved_agent_credentials.get("apiKey") or settings.codex_api_key or None,
             resume_session_id=job_data.get("resumeSessionId"),
             on_event=_handle_event,
         )
         outcome = await _maybe_await(detect_outcome(environment, result_paths=result_paths))
+        outcome = _refine_failed_outcome_from_codex_execution(
+            outcome,
+            jsonl_path=execution_result.jsonl_path,
+            stderr_path=execution_result.stderr_path,
+        )
         artifact_keys = []
         if runtime_spec.observability_policy.get("workflowArtifacts", True):
             artifact_keys = await _persist_artifacts(
@@ -285,6 +307,58 @@ async def run_phase1_runtime(
     finally:
         if owns_workspace_root and local_workspace_root.exists():
             shutil.rmtree(local_workspace_root, ignore_errors=True)
+
+
+def _refine_failed_outcome_from_codex_execution(
+    outcome: dict,
+    *,
+    jsonl_path: Path,
+    stderr_path: Path,
+) -> dict:
+    if outcome.get("outcome") != "failed":
+        return outcome
+
+    combined = "\n".join(
+        part
+        for part in (
+            _safe_read_text(jsonl_path),
+            _safe_read_text(stderr_path),
+        )
+        if part
+    )
+    if not combined:
+        return outcome
+
+    if _looks_like_codex_auth_failure(combined):
+        return {
+            **outcome,
+            "error": (
+                "Codex authentication failed. Reconnect Codex or configure a valid "
+                "OpenAI/Codex API key for the worker, then retry."
+            ),
+            "classification": "config_issue",
+        }
+
+    return outcome
+
+
+def _safe_read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def _looks_like_codex_auth_failure(text: str) -> bool:
+    lowered = text.lower()
+    auth_markers = (
+        "401 unauthorized",
+        "missing bearer or basic authentication",
+        "codex login failed",
+        "api key is required",
+        "invalid x-api-key",
+    )
+    return any(marker in lowered for marker in auth_markers)
 
 
 async def _persist_runtime_spec(db_session, runtime_spec) -> None:
@@ -514,9 +588,12 @@ def _with_phase1_result_contract(prompt: str, *, primary_result_path: str) -> st
     return (
         f"{prompt}\n\n"
         "## Phase 1 Runtime Result Contract\n"
-        f"For this run, write your final JSON outcome to `{primary_result_path}`.\n"
-        "You may also write `_result.json` as a compatibility fallback, but the phase-1 "
-        "control plane reads the runtime-managed path first.\n"
+        f"For this run, write your final JSON outcome to the absolute workspace path `{primary_result_path}`.\n"
+        "If you `cd` into a repo subdirectory while investigating, do not reinterpret that path "
+        "relative to the repo. Create the parent directories if they do not exist, then write the "
+        "JSON there.\n"
+        "Also write the same JSON to `_result.json` in your current working directory as a compatibility "
+        "fallback, but the phase-1 control plane reads the runtime-managed absolute path first.\n"
     )
 
 

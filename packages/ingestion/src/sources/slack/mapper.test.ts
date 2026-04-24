@@ -3,6 +3,10 @@ import {
   slackUrlVerificationSchema,
   slackEventEnvelopeSchema,
   isUrlVerification,
+  getSlackEffectiveEvent,
+  isSlackThreadReply,
+  shouldProcessSlackEvent,
+  slackTextHasBotMention,
   stripBotMention,
   mapSlackToNormalized,
 } from "./mapper.js";
@@ -80,6 +84,11 @@ describe("isUrlVerification", () => {
 });
 
 describe("stripBotMention", () => {
+  it("detects bot mentions", () => {
+    expect(slackTextHasBotMention("<@U99999> hello")).toBe(true);
+    expect(slackTextHasBotMention("hello there")).toBe(false);
+  });
+
   it("strips <@UBOTID> prefix", () => {
     expect(stripBotMention("<@U99999> fix the login bug")).toBe("fix the login bug");
   });
@@ -94,6 +103,81 @@ describe("stripBotMention", () => {
 
   it("strips lowercase user IDs", () => {
     expect(stripBotMention("<@u99999> hello")).toBe("hello");
+  });
+});
+
+describe("Slack event routing helpers", () => {
+  it("identifies thread replies", () => {
+    expect(isSlackThreadReply({
+      ts: "1700000000.000100",
+      thread_ts: "1700000000.000001",
+    })).toBe(true);
+    expect(isSlackThreadReply({
+      ts: "1700000000.000100",
+      thread_ts: undefined,
+    })).toBe(false);
+  });
+
+  it("keeps top-level ticket creation limited to app mentions", () => {
+    expect(shouldProcessSlackEvent(baseEnvelope)).toBe(true);
+    expect(shouldProcessSlackEvent({
+      ...baseEnvelope,
+      event: {
+        ...baseEnvelope.event,
+        type: "message",
+        text: "hello team",
+      },
+    })).toBe(false);
+  });
+
+  it("allows plain thread replies when the thread is already tracked", () => {
+    expect(shouldProcessSlackEvent({
+      ...baseEnvelope,
+      event: {
+        ...baseEnvelope.event,
+        type: "message",
+        thread_ts: "1700000000.000001",
+        text: "yes this repo only",
+      },
+    }, { trackedThreadExists: true })).toBe(true);
+  });
+
+  it("ignores plain thread replies for unrelated threads", () => {
+    expect(shouldProcessSlackEvent({
+      ...baseEnvelope,
+      event: {
+        ...baseEnvelope.event,
+        type: "message",
+        thread_ts: "1700000000.000001",
+        text: "random reply",
+      },
+    }, { trackedThreadExists: false })).toBe(false);
+  });
+
+  it("uses nested message payloads for threaded reply events", () => {
+    const envelope = {
+      ...baseEnvelope,
+      event: {
+        ...baseEnvelope.event,
+        type: "message",
+        text: undefined,
+        thread_ts: undefined,
+        message: {
+          type: "message",
+          ts: "1700000001.000200",
+          thread_ts: "1700000000.000100",
+          text: "yes this repo only",
+          user: "U11111",
+        },
+      },
+    };
+
+    expect(getSlackEffectiveEvent(envelope as any)).toMatchObject({
+      ts: "1700000001.000200",
+      thread_ts: "1700000000.000100",
+      text: "yes this repo only",
+    });
+    expect(shouldProcessSlackEvent(envelope as any, { trackedThreadExists: true })).toBe(true);
   });
 });
 
@@ -188,5 +272,29 @@ describe("mapSlackToNormalized", () => {
   it("falls back to user ID when no userName provided", () => {
     const result = mapSlackToNormalized(baseEnvelope, "tenant-1");
     expect(result!.thread[0].author).toBe("U11111");
+  });
+
+  it("maps nested threaded reply payloads when top-level text is absent", () => {
+    const envelope = {
+      ...baseEnvelope,
+      event: {
+        ...baseEnvelope.event,
+        type: "message",
+        text: undefined,
+        message: {
+          type: "message",
+          ts: "1700000001.000200",
+          thread_ts: "1700000000.000100",
+          text: "this is the repo",
+          user: "U11111",
+        },
+      },
+    };
+
+    const result = mapSlackToNormalized(envelope as any, "tenant-1");
+    expect(result).not.toBeNull();
+    expect(result!.externalId).toBe("C12345:1700000001.000200");
+    expect(result!.threadId).toBe("C12345:1700000000.000100");
+    expect(result!.description).toBe("this is the repo");
   });
 });

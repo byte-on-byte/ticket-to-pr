@@ -113,6 +113,52 @@ async def test_detect_outcome_prefers_explicit_phase1_result_path(mock_env):
     assert result["response"] == "phase1 ok"
 
 
+@pytest.mark.asyncio
+async def test_detect_outcome_retries_until_result_file_appears(mock_env):
+    attempts = 0
+
+    async def fake_read_file(path: str) -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise FileNotFoundError(path)
+        return json.dumps({"outcome": "answered", "response": "ready"})
+
+    mock_env.read_file.side_effect = fake_read_file
+
+    result = await detect_outcome(
+        mock_env,
+        retry_delay_seconds=0,
+    )
+
+    assert result["outcome"] == "answered"
+    assert result["response"] == "ready"
+    assert attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_detect_outcome_retries_until_partial_json_finishes_writing(mock_env):
+    attempts = 0
+
+    async def fake_read_file(path: str) -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return '{"outcome":"answered","response":"partial'
+        return json.dumps({"outcome": "answered", "response": "complete"})
+
+    mock_env.read_file.side_effect = fake_read_file
+
+    result = await detect_outcome(
+        mock_env,
+        retry_delay_seconds=0,
+    )
+
+    assert result["outcome"] == "answered"
+    assert result["response"] == "complete"
+    assert attempts == 2
+
+
 # ── collect_pr_details ────────────────────────────────────────────────
 
 @pytest.mark.asyncio

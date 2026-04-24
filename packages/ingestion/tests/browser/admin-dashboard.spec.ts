@@ -217,6 +217,48 @@ test("shows setup progress and lets Configure buttons switch onboarding tabs", a
   await expect(page.getByText("Slack", { exact: true })).toBeVisible();
 });
 
+test("shows a clean GitHub onboarding screen when no tenant exists yet", async ({ page }) => {
+  await mockAdminBootstrap(page, {
+    integrations: [
+      {
+        id: "github",
+        status: "not_configured",
+        manifest: {
+          id: "github",
+          name: "GitHub",
+          description: "Connect GitHub",
+          category: "source",
+        },
+      },
+    ],
+    setupProgress: {
+      completed: 0,
+      total: 3,
+      steps: [
+        { key: "github", label: "Connect GitHub App", done: false, tab: "github" },
+        { key: "agent", label: "Configure a coding agent", done: false, tab: "agents" },
+        { key: "webhook", label: "Connect a ticket source", done: false, tab: "webhooks" },
+      ],
+    },
+  });
+  await mockApi(page, "**/api/admin/repos?*", {
+    repos: [],
+    filteredCount: 0,
+    totalCount: 0,
+    activeCount: 0,
+    selectedCount: 0,
+    profiledCount: 0,
+  });
+  await mockApi(page, "**/api/admin/repos/github-manage-url", { url: null });
+
+  await page.goto("/admin/");
+
+  await expect(page.getByText("Failed to load integrations")).toHaveCount(0);
+  await expect(page.getByText("Failed to load repos")).toHaveCount(0);
+  await expect(page.getByText("No repositories found.")).toBeVisible();
+  await expect(page.getByText("Connect GitHub App")).toBeVisible();
+});
+
 test("opens the GitHub install step after an app_created redirect", async ({ page }) => {
   await mockAdminBootstrap(page, {
     integrations: [
@@ -686,6 +728,183 @@ test("persists Google Chat guided setup progress across modal reopen", async ({ 
 
   await expect(page.getByText("Step 2: OAuth Consent Screen")).toBeVisible();
   await expect(page.getByText("byteonbyte")).toBeVisible();
+});
+
+test("opens the Google Chat popup without waiting for draft persistence", async ({ page }) => {
+  let releaseDraftSave = () => {};
+  const draftSaveBlocked = new Promise<void>((resolve) => {
+    releaseDraftSave = resolve;
+  });
+
+  await page.addInitScript(() => {
+    (window as any).__gchatRequestCodeCalls = 0;
+    (window as any).google = {
+      accounts: {
+        oauth2: {
+          initCodeClient() {
+            return {
+              requestCode() {
+                (window as any).__gchatRequestCodeCalls += 1;
+              },
+            };
+          },
+        },
+      },
+    };
+  });
+
+  await mockAdminBootstrap(page, {
+    integrations: [
+      {
+        id: "gchat",
+        status: "not_configured",
+        manifest: {
+          id: "gchat",
+          name: "Google Chat",
+          description: "Google Chat tickets",
+          category: "source",
+        },
+      },
+    ],
+  });
+
+  await page.route("**/api/admin/integrations/gchat/draft?*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        draft: {
+          mode: "guided",
+          step: 4,
+          gcpProjectId: "byteonbyte",
+          oauthClientId: "client-id",
+          oauthClientSecret: "client-secret",
+        },
+      }),
+    });
+  });
+
+  await page.route("**/api/admin/integrations/gchat/draft", async (route) => {
+    await draftSaveBlocked;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ success: true, draft: route.request().postDataJSON() }),
+    });
+  });
+
+  await page.goto("/admin/?tab=webhooks");
+  await page.getByRole("button", { name: "Connect" }).click();
+  await page.evaluate(() => {
+    const root = document.querySelector('[x-data="gchatSetup"]') as any;
+    const component = root?.__x?.$data ?? root?._x_dataStack?.[0];
+    if (!component) {
+      throw new Error("Google Chat setup component was not initialized");
+    }
+    component.mode = "guided";
+    component.step = 4;
+    component.gcpProjectId = "byteonbyte";
+    component.oauthClientId = "client-id";
+    component.oauthClientSecret = "client-secret";
+  });
+  await page.evaluate(() => {
+    (window as any).__gchatRequestCodeCalls = 0;
+    (window as any).google = {
+      accounts: {
+        oauth2: {
+          initCodeClient() {
+            return {
+              requestCode() {
+                (window as any).__gchatRequestCodeCalls += 1;
+              },
+            };
+          },
+        },
+      },
+    };
+  });
+  await page.getByRole("button", { name: "Connect with Google" }).click();
+
+  await expect.poll(async () => page.evaluate(() => (window as any).__gchatRequestCodeCalls)).toBe(1);
+
+  releaseDraftSave();
+});
+
+test("shows actionable guidance when the Google Chat popup is closed", async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as any).google = {
+      accounts: {
+        oauth2: {
+          initCodeClient(options: any) {
+            return {
+              requestCode() {
+                options.error_callback?.({ type: "popup_closed" });
+              },
+            };
+          },
+        },
+      },
+    };
+  });
+
+  await mockAdminBootstrap(page, {
+    integrations: [
+      {
+        id: "gchat",
+        status: "not_configured",
+        manifest: {
+          id: "gchat",
+          name: "Google Chat",
+          description: "Google Chat tickets",
+          category: "source",
+        },
+      },
+    ],
+  });
+
+  await page.route("**/api/admin/integrations/gchat/draft?*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        draft: {
+          mode: "guided",
+          step: 4,
+          gcpProjectId: "byteonbyte",
+          oauthClientId: "client-id",
+          oauthClientSecret: "client-secret",
+        },
+      }),
+    });
+  });
+
+  await page.route("**/api/admin/integrations/gchat/draft", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ success: true, draft: route.request().postDataJSON() }),
+    });
+  });
+
+  await page.goto("/admin/?tab=webhooks");
+  await page.getByRole("button", { name: "Connect" }).click();
+  await page.evaluate(() => {
+    const root = document.querySelector('[x-data="gchatSetup"]') as any;
+    const component = root?.__x?.$data ?? root?._x_dataStack?.[0];
+    if (!component) {
+      throw new Error("Google Chat setup component was not initialized");
+    }
+    component.mode = "guided";
+    component.step = 4;
+    component.gcpProjectId = "byteonbyte";
+    component.oauthClientId = "client-id";
+    component.oauthClientSecret = "client-secret";
+  });
+  await page.getByRole("button", { name: "Connect with Google" }).click();
+
+  await expect(page.getByText(/Allow popups for this site/)).toBeVisible();
+  await expect(page.getByText(/authorized JavaScript origin/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Continue in this tab" })).toBeVisible();
 });
 
 test("lets operators select repos for indexing from the GitHub tab", async ({ page }) => {

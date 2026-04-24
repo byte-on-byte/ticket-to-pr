@@ -282,6 +282,47 @@ describe("GChatProvider draft routes", () => {
     });
   });
 
+  it("starts a same-tab OAuth fallback flow with a stored draft", async () => {
+    const insertValues = vi.fn().mockResolvedValue(undefined);
+    const provider = new GChatProvider(
+      {
+        SERVICE_BASE_URL: "http://localhost:3000",
+      } as any,
+      {
+        insert: vi.fn(() => ({
+          values: insertValues,
+        })),
+      } as any,
+    );
+    const credentialResolver = {
+      resolveStored: vi.fn().mockResolvedValue({
+        draftOauthClientId: "client-id",
+        draftOauthClientSecret: "client-secret",
+      }),
+    };
+    provider.setCredentialResolver(credentialResolver as any);
+    provider.registerRoutes(app);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/api/admin/integrations/gchat/oauth/start?tenantId=tenant-1",
+    });
+
+    expect(response.statusCode).toBe(302);
+    expect(insertValues).toHaveBeenCalledWith(
+      expect.objectContaining({
+        integrationId: "gchat",
+        tenantId: "tenant-1",
+        redirectUri: "http://localhost:3000/api/admin/integrations/gchat/oauth/callback",
+      }),
+    );
+    expect(response.headers.location).toContain("https://accounts.google.com/o/oauth2/v2/auth");
+    expect(response.headers.location).toContain("client_id=client-id");
+    expect(response.headers.location).toContain(
+      encodeURIComponent("http://localhost:3000/api/admin/integrations/gchat/oauth/callback"),
+    );
+  });
+
   it("reports temporary thread-history access when only a user access token is stored", async () => {
     const provider = new GChatProvider({} as any, {} as any);
     const credentialResolver = {

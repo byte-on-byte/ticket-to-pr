@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   ForbiddenTenantAccessError,
   type AdminActor,
+  resolveOptionalTenantForActor,
   resolveTenantForActor,
 } from "./authz.js";
 
@@ -53,5 +54,14 @@ describe("resolveTenantForActor", () => {
       requestedTenantId: "tenant-b",
       accessibleTenantIds: ["tenant-a"],
     })).toThrow(ForbiddenTenantAccessError);
+  });
+
+  it("allows platform admins to operate without a tenant during bootstrap", () => {
+    const actor = createActor({ isPlatformAdmin: true });
+
+    expect(resolveOptionalTenantForActor({
+      actor,
+      accessibleTenantIds: [],
+    })).toBeNull();
   });
 });

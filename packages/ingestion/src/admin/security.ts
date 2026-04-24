@@ -9,6 +9,7 @@ import { tenants, userTenantRoles, users } from "../db/schema.js";
 import {
   type AdminActor,
   type TenantAdminRole,
+  resolveOptionalTenantForActor,
   resolveTenantForActor,
 } from "./authz.js";
 
@@ -237,6 +238,20 @@ export async function resolveAuthorizedTenantId(
   const actor = requireAdminActor(request);
   const accessibleTenantIds = await listAccessibleTenantIds(db, actor);
   return resolveTenantForActor({
+    actor,
+    requestedTenantId,
+    accessibleTenantIds,
+  });
+}
+
+export async function resolveAuthorizedTenantIdOrNull(
+  request: FastifyRequest,
+  db: NodePgDatabase<any>,
+  requestedTenantId?: string | null,
+): Promise<string | null> {
+  const actor = requireAdminActor(request);
+  const accessibleTenantIds = await listAccessibleTenantIds(db, actor);
+  return resolveOptionalTenantForActor({
     actor,
     requestedTenantId,
     accessibleTenantIds,

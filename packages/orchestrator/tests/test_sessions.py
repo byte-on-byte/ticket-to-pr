@@ -1,12 +1,13 @@
 import pytest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from src.sessions.manager import SessionManager
 
 
 @pytest.fixture
 def mock_db_session():
-    session = AsyncMock()
+    session = Mock()
+    session.add = Mock()
     session.flush = AsyncMock()
     session.execute = AsyncMock()
     return session
@@ -49,6 +50,13 @@ async def test_record_heartbeat(session_mgr, mock_db_session):
 async def test_set_result(session_mgr, mock_db_session):
     result = {"outcome": "pr_created", "prUrl": "https://github.com/org/repo/pull/1"}
     await session_mgr.set_result(mock_db_session, "session-123", result)
+    mock_db_session.execute.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_store_result_without_status_change(session_mgr, mock_db_session):
+    result = {"agentPhase": "repo_selection"}
+    await session_mgr.store_result(mock_db_session, "session-123", result)
     mock_db_session.execute.assert_called_once()
 
 

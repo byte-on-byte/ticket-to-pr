@@ -309,6 +309,32 @@ class TestRepoResolverStage:
         assert result.needs_input is False
 
     @pytest.mark.asyncio
+    async def test_user_hint_skips_follow_up_repo_clarification(self):
+        """A direct repo-selection reply should not trigger the same clarification again."""
+        stage = RepoResolverStage()
+        ctx = PipelineContext(
+            ticket_id="test-hint-clarified",
+            tenant_id="acme",
+            classification=TicketClassification.BUG,
+            title="hi",
+            description="can you help?",
+            repo_selection_hint="use acme/web-app only",
+        )
+
+        mock_registry = _make_mock_registry()
+        mock_registry.llm_resolve_multi.return_value = [
+            ("acme/web-app", 0.95),
+            ("acme/api-server", 0.2),
+        ]
+
+        with patch("src.stages.repo_resolver.RepoRegistry") as MockRegistry:
+            MockRegistry.return_value = mock_registry
+            result = await stage.execute(ctx)
+
+        assert result.needs_input is False
+        assert result.target_repos == ["acme/web-app"]
+
+    @pytest.mark.asyncio
     async def test_user_hint_still_validates_confidence(self):
         """Even with a user hint, low confidence still triggers needs_input."""
         stage = RepoResolverStage()

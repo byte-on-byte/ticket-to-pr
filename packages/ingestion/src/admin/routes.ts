@@ -39,7 +39,10 @@ import {
   listAccessibleTenantIds,
   requireAdminActor,
   resolveAuthorizedTenantId,
+  resolveAuthorizedTenantIdOrNull,
 } from "./security.js";
+
+const ADMIN_BOOTSTRAP_TENANT_ID = "__bootstrap__";
 
 type RedisLike = {
   lrange?: (key: string, start: number, stop: number) => Promise<string[]>;
@@ -186,6 +189,12 @@ export function registerAdminRoutes(
     return resolveAuthorizedTenantId(request as any, db, getRequestedTenantIdFromQuery(request));
   }
 
+  async function resolveOptionalTenantIdFromQuery(
+    request: { query?: unknown; adminActor?: unknown },
+  ): Promise<string | null> {
+    return resolveAuthorizedTenantIdOrNull(request as any, db, getRequestedTenantIdFromQuery(request));
+  }
+
   async function resolveTenantIdFromBody(
     request: { adminActor?: unknown },
     body?: { tenantId?: string } | Record<string, unknown>,
@@ -256,7 +265,7 @@ export function registerAdminRoutes(
   app.get("/api/admin/config", async (request) => {
     const actor = requireAdminActor(request);
     const accessibleTenantIds = await getAccessibleTenantIdsForRequest(request);
-    const selectedTenantId = await resolveTenantIdFromQuery(request);
+    const selectedTenantId = await resolveOptionalTenantIdFromQuery(request);
     return {
       serviceBaseUrl: config.SERVICE_BASE_URL ?? `http://localhost:${config.PORT}`,
       featureFlags: {
@@ -277,9 +286,10 @@ export function registerAdminRoutes(
 
   // GET /api/admin/setup-progress — tracks onboarding completion
   app.get("/api/admin/setup-progress", async (request) => {
-    const tenantId = await resolveTenantIdFromQuery(request);
-    const statuses = await registry.getAllStatuses(tenantId, credentialResolver);
+    const tenantId = await resolveOptionalTenantIdFromQuery(request);
+    const statuses = await registry.getAllStatuses(tenantId ?? ADMIN_BOOTSTRAP_TENANT_ID, credentialResolver);
     const runtimeProfiles = config.ENABLE_PHASE1_RUNTIME_V2
+      && tenantId
       ? await db
           .select({
             id: tenantRuntimeProfiles.id,
@@ -324,16 +334,16 @@ export function registerAdminRoutes(
 
   // GET /api/admin/integrations — list all integrations with status
   app.get("/api/admin/integrations", async (request) => {
-    const tenantId = await resolveTenantIdFromQuery(request);
-    return registry.getAllStatuses(tenantId, credentialResolver);
+    const tenantId = await resolveOptionalTenantIdFromQuery(request);
+    return registry.getAllStatuses(tenantId ?? ADMIN_BOOTSTRAP_TENANT_ID, credentialResolver);
   });
 
   // GET /api/admin/integrations/:id — single integration status
   app.get("/api/admin/integrations/:id", async (request, reply) => {
     const { id } = request.params as { id: IntegrationId };
-    const tenantId = await resolveTenantIdFromQuery(request);
+    const tenantId = await resolveOptionalTenantIdFromQuery(request);
 
-    const status = await registry.getStatus(id, tenantId, credentialResolver);
+    const status = await registry.getStatus(id, tenantId ?? ADMIN_BOOTSTRAP_TENANT_ID, credentialResolver);
     if (!status) {
       return reply.status(404).send({ error: `Unknown integration: ${id}` });
     }
@@ -633,7 +643,10 @@ export function registerAdminRoutes(
 
   // GET /api/admin/coding-agent — get active coding agent for tenant
   app.get("/api/admin/coding-agent", async (request) => {
-    const tenantId = await resolveTenantIdFromQuery(request);
+    const tenantId = await resolveOptionalTenantIdFromQuery(request);
+    if (!tenantId) {
+      return { activeCodingAgent: null };
+    }
 
     const [tenant] = await db
       .select({ activeCodingAgent: tenants.activeCodingAgent })
@@ -693,7 +706,10 @@ export function registerAdminRoutes(
 
   // GET /api/admin/environments — list environment configs for tenant
   app.get("/api/admin/environments", async (request) => {
-    const tenantId = await resolveTenantIdFromQuery(request);
+    const tenantId = await resolveOptionalTenantIdFromQuery(request);
+    if (!tenantId) {
+      return [];
+    }
 
     const configs = await db
       .select()
@@ -705,8 +721,8 @@ export function registerAdminRoutes(
 
   // GET /api/admin/runtime/catalog — list runtime bundles available to the admin UI
   app.get("/api/admin/runtime/catalog", async (request) => {
-    const tenantId = await resolveTenantIdFromQuery(request);
-    return getRuntimeCatalog(db, config, tenantId);
+    const tenantId = await resolveOptionalTenantIdFromQuery(request);
+    return getRuntimeCatalog(db, config, tenantId ?? undefined);
   });
 
   app.post("/api/admin/runtime/bundles/install", async (request, reply) => {
@@ -831,7 +847,10 @@ export function registerAdminRoutes(
 
   // GET /api/admin/runtime/profiles — list runtime profiles for tenant
   app.get("/api/admin/runtime/profiles", async (request) => {
-    const tenantId = await resolveTenantIdFromQuery(request);
+    const tenantId = await resolveOptionalTenantIdFromQuery(request);
+    if (!tenantId) {
+      return [];
+    }
 
     return listProfiles(db, tenantId);
   });
@@ -1326,7 +1345,17 @@ export function registerAdminRoutes(
   // GET /api/admin/repos — paginated repo profiles for the default tenant
   app.get("/api/admin/repos", async (request) => {
     const query = request.query as Record<string, string>;
-    const tenantId = await resolveTenantIdFromQuery(request);
+    const tenantId = await resolveOptionalTenantIdFromQuery(request);
+    if (!tenantId) {
+      return {
+        repos: [],
+        filteredCount: 0,
+        totalCount: 0,
+        activeCount: 0,
+        selectedCount: 0,
+        profiledCount: 0,
+      };
+    }
     const limit = Math.min(parseInt(query?.limit ?? "20", 10), 100);
     const offset = parseInt(query?.offset ?? "0", 10);
     const search = query?.search?.trim() ?? "";
@@ -1480,7 +1509,10 @@ export function registerAdminRoutes(
 
   // GET /api/admin/repos/github-manage-url — get the GitHub App installation management URL
   app.get("/api/admin/repos/github-manage-url", async (request) => {
-    const tenantId = await resolveTenantIdFromQuery(request);
+    const tenantId = await resolveOptionalTenantIdFromQuery(request);
+    if (!tenantId) {
+      return { url: null };
+    }
     try {
       const creds = await credentialResolver.resolve("github" as IntegrationId, tenantId);
       if (creds?.appSlug) {

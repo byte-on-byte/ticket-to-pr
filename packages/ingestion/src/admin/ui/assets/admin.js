@@ -172,6 +172,7 @@ document.addEventListener("alpine:init", () => {
       // Check URL params for setup status
       const setup = params.get("setup");
       const status = params.get("status");
+      const setupMessageText = params.get("message");
       if (setup && status) {
         // GitHub app_created is handled by the githubSetup component (step 3)
         if (setup === "github" && status === "app_created") {
@@ -181,9 +182,10 @@ document.addEventListener("alpine:init", () => {
           this.setupMessage = {
             type: status === "success" ? "success" : "error",
             text:
-              status === "success"
+              setupMessageText ||
+              (status === "success"
                 ? `${setup} connected successfully!`
-                : `${setup} setup failed. Please try again.`,
+                : `${setup} setup failed. Please try again.`),
           };
           window.history.replaceState({}, "", "/admin/");
         }
@@ -940,6 +942,10 @@ document.addEventListener("alpine:init", () => {
       return this.$data?.serviceBaseUrl || window.location.origin;
     },
 
+    get oauthRedirectUri() {
+      return `${this.webhookBaseUrl}/api/admin/integrations/gchat/oauth/callback`;
+    },
+
     get consentScreenUrl() {
       const p = this.gcpProjectId;
       return p
@@ -1082,11 +1088,25 @@ document.addEventListener("alpine:init", () => {
       this.loading = true;
       this.error = null;
       try {
-        await this.saveDraft();
+        void this.saveDraft();
         const scopes = [
           "https://www.googleapis.com/auth/cloud-platform",
           "https://www.googleapis.com/auth/chat.messages.readonly",
         ].join(" ");
+        const formatGoogleOauthError = (errorType) => {
+          if (errorType === "popup_closed") {
+            return `Google sign-in popup was closed before authorization finished. Allow popups for this site, verify that ${window.location.origin} is an authorized JavaScript origin in Google Cloud, or use Continue in this tab.`;
+          }
+          if (errorType === "popup_failed_to_open") {
+            return `Google sign-in popup could not open. Allow popups for this site, verify that ${window.location.origin} is an authorized JavaScript origin in Google Cloud, or use Continue in this tab.`;
+          }
+          if (errorType === "access_denied") {
+            return "Google access was denied before setup completed. Try again and approve the requested permissions, or use Continue in this tab.";
+          }
+          return errorType
+            ? `Google OAuth error: ${errorType}`
+            : "Google OAuth popup failed";
+        };
 
         // Use Google Identity Services popup — no redirect URI needed
         const codeClient = google.accounts.oauth2.initCodeClient({
@@ -1097,7 +1117,7 @@ document.addEventListener("alpine:init", () => {
           select_account: true,
           callback: async (response) => {
             if (response.error) {
-              this.error = `Google OAuth error: ${response.error}`;
+              this.error = formatGoogleOauthError(response.error);
               this.loading = false;
               return;
             }
@@ -1133,13 +1153,23 @@ document.addEventListener("alpine:init", () => {
             }
           },
           error_callback: (error) => {
-            this.error = error?.type
-              ? `Google OAuth error: ${error.type}`
-              : "Google OAuth popup failed";
+            this.error = formatGoogleOauthError(error?.type);
             this.loading = false;
           },
         });
         codeClient.requestCode();
+      } catch (err) {
+        this.error = err.message;
+        this.loading = false;
+      }
+    },
+
+    async connectWithGoogleInCurrentTab() {
+      this.loading = true;
+      this.error = null;
+      try {
+        await this.saveDraft();
+        window.location.assign("/api/admin/integrations/gchat/oauth/start");
       } catch (err) {
         this.error = err.message;
         this.loading = false;
@@ -1191,7 +1221,13 @@ document.addEventListener("alpine:init", () => {
         settings: {
           event_subscriptions: {
             request_url: `${baseUrl}/webhooks/slack`,
-            bot_events: ["app_mention"],
+            bot_events: [
+              "app_mention",
+              "message.channels",
+              "message.groups",
+              "message.im",
+              "message.mpim",
+            ],
           },
           org_deploy_enabled: false,
           socket_mode_enabled: false,

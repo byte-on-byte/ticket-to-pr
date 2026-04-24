@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { Queue } from "bullmq";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
-import { eq, and } from "drizzle-orm";
+import { eq, and, desc, sql } from "drizzle-orm";
 import type { TicketSource, ThreadMessage } from "../types.js";
 import type { Config } from "../../config.js";
 import { tickets, agentSessions, environmentConfigs } from "../../db/schema.js";
@@ -10,7 +10,9 @@ import { enqueueTicket } from "../../queue/producer.js";
 import { logger } from "../../shared/logger.js";
 import { WebhookVerificationError } from "../../shared/errors.js";
 import {
+  isSlackThreadReply,
   slackEventEnvelopeSchema,
+  shouldProcessSlackEvent,
   slackUrlVerificationSchema,
   isUrlVerification,
   mapSlackToNormalized,
@@ -199,6 +201,17 @@ export class SlackSource implements TicketSource {
       // Ensure we have a Slack client for this tenant (lazy init from DB creds)
       const client = await this.ensureClient(resolved.tenantId);
 
+      const trackedThreadExists = isSlackThreadReply(envelope.event)
+        ? await this.hasTrackedThread(
+          resolved.tenantId,
+          `${envelope.event.channel}:${envelope.event.thread_ts ?? envelope.event.ts}`,
+        )
+        : false;
+
+      if (!shouldProcessSlackEvent(envelope, { trackedThreadExists })) {
+        return reply.status(200).send();
+      }
+
       // Resolve user name
       let userName: string | undefined;
       if (client && envelope.event.user) {
@@ -279,22 +292,7 @@ export class SlackSource implements TicketSource {
         thread_context_source: threadContextSource,
       };
 
-      // Persist
-      await this.db.insert(tickets).values({
-        id: normalized.id,
-        tenantId: normalized.tenantId,
-        source: normalized.source,
-        externalId: normalized.externalId,
-        title: normalized.title,
-        description: normalized.description,
-        tags: normalized.tags,
-        thread: normalized.thread,
-        threadId: normalized.threadId,
-        replyMetadata: normalized.replyMetadata,
-        createdAt: sourceCreatedAtOrNow(normalized.createdAt),
-      }).onConflictDoNothing();
-
-      // Check for awaiting_input session (resume flow)
+      // Resume an awaiting-input thread before creating a new ticket row.
       if (normalized.threadId) {
         const awaitingSession = await this.checkAwaitingInput(normalized.tenantId, normalized.threadId);
         if (awaitingSession) {
@@ -323,6 +321,21 @@ export class SlackSource implements TicketSource {
           return reply.status(200).send();
         }
       }
+
+      // Persist
+      await this.db.insert(tickets).values({
+        id: normalized.id,
+        tenantId: normalized.tenantId,
+        source: normalized.source,
+        externalId: normalized.externalId,
+        title: normalized.title,
+        description: normalized.description,
+        tags: normalized.tags,
+        thread: normalized.thread,
+        threadId: normalized.threadId,
+        replyMetadata: normalized.replyMetadata,
+        createdAt: sourceCreatedAtOrNow(normalized.createdAt),
+      }).onConflictDoNothing();
 
       // Detect follow-up
       const followUpContext = this.config.ENABLE_FOLLOW_UPS && normalized.threadId
@@ -421,27 +434,14 @@ export class SlackSource implements TicketSource {
     branchName: string;
   } | null> {
     try {
-      const [awaitingTicket] = await this.db
-        .select({ ticketId: tickets.id })
-        .from(tickets)
-        .where(
-          and(
-            eq(tickets.tenantId, tenantId),
-            eq(tickets.source, "slack"),
-            eq(tickets.threadId, threadId),
-            eq(tickets.status, "awaiting_input"),
-          ),
-        )
-        .limit(1);
-
-      if (!awaitingTicket) return null;
-
       const [session] = await this.db
         .select({
+          ticketId: agentSessions.ticketId,
           sessionId: agentSessions.id,
+          status: agentSessions.status,
+          pendingQuestion: agentSessions.pendingQuestion,
           agentBackend: agentSessions.agentBackend,
           environmentId: agentSessions.environmentId,
-          environmentConfigId: agentSessions.environmentConfigId,
           result: agentSessions.result,
           envBackend: environmentConfigs.backend,
           envConfig: environmentConfigs.config,
@@ -453,19 +453,29 @@ export class SlackSource implements TicketSource {
         )
         .where(
           and(
-            eq(agentSessions.ticketId, awaitingTicket.ticketId),
-            eq(agentSessions.status, "awaiting_input"),
+            eq(agentSessions.tenantId, tenantId),
+            sql`${agentSessions.ticketId} in (
+              select cast(${tickets.id} as text)
+              from ${tickets}
+              where ${tickets.tenantId} = ${tenantId}
+                and ${tickets.source} = 'slack'
+                and ${tickets.threadId} = ${threadId}
+            )`,
           ),
         )
+        .orderBy(desc(agentSessions.createdAt))
         .limit(1);
 
       if (!session) return null;
+      if (session.status !== "awaiting_input" && !session.pendingQuestion) {
+        return null;
+      }
 
       const resumeData = (session.result ?? {}) as Record<string, unknown>;
 
       return {
         sessionId: session.sessionId,
-        ticketId: awaitingTicket.ticketId,
+        ticketId: session.ticketId,
         agentBackend: session.agentBackend ?? "codex",
         environmentBackend: session.envBackend ?? "local",
         environmentId: session.environmentId ?? "",
@@ -477,5 +487,21 @@ export class SlackSource implements TicketSource {
       logger.warn({ error: err, threadId }, "Failed to check awaiting_input status");
       return null;
     }
+  }
+
+  private async hasTrackedThread(tenantId: string, threadId: string): Promise<boolean> {
+    const [existingTicket] = await this.db
+      .select({ ticketId: tickets.id })
+      .from(tickets)
+      .where(
+        and(
+          eq(tickets.tenantId, tenantId),
+          eq(tickets.source, "slack"),
+          eq(tickets.threadId, threadId),
+        ),
+      )
+      .limit(1);
+
+    return Boolean(existingTicket);
   }
 }

@@ -190,6 +190,10 @@ async function storeAndFinish(
   console.log();
   info("Subscribe to bot events:");
   console.log("    app_mention");
+  console.log("    message.channels");
+  console.log("    message.groups");
+  console.log("    message.im");
+  console.log("    message.mpim");
   console.log();
   info("Invite the bot to channels:");
   console.log("    /invite @YourBotName");
@@ -221,7 +225,9 @@ function buildSlackManifest(appName: string, baseUrl: string): Record<string, un
         bot: [
           "app_mentions:read",
           "chat:write",
+          "channels:join",
           "channels:history",
+          "files:read",
           "groups:history",
           "im:history",
           "mpim:history",
@@ -232,7 +238,13 @@ function buildSlackManifest(appName: string, baseUrl: string): Record<string, un
     settings: {
       event_subscriptions: {
         request_url: `${baseUrl}/webhooks/slack`,
-        bot_events: ["app_mention"],
+        bot_events: [
+          "app_mention",
+          "message.channels",
+          "message.groups",
+          "message.im",
+          "message.mpim",
+        ],
       },
       org_deploy_enabled: false,
       socket_mode_enabled: false,

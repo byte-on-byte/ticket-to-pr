@@ -131,6 +131,9 @@ class RepoResolverStage(PipelineStage):
         registry: RepoRegistry,
         accepted: list[tuple[str, float]],
     ) -> bool:
+        if ctx.repo_selection_hint:
+            return False
+
         if len(registry.repos) <= 1:
             return False
 
